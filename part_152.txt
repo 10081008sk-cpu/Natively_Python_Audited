@@ -1,0 +1,2066 @@
+===== FILE: native-module/src/lib.rs | total lines: 593 =====
+    1 | #![deny(clippy::all)]
+    2 | 
+    3 | #[macro_use]
+    4 | extern crate napi_derive;
+    5 | 
+    6 | use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    7 | use std::sync::Arc;
+    8 | use std::thread;
+    9 | use std::time::Duration;
+   10 | 
+   11 | use napi::bindgen_prelude::*;
+   12 | use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
+   13 | use ringbuf::traits::Consumer;
+   14 | 
+   15 | pub mod audio_config;
+   16 | pub mod license;
+   17 | pub mod microphone;
+   18 | pub mod silence_suppression;
+   19 | pub mod speaker;
+   20 | 
+   21 | #[cfg(target_os = "macos")]
+   22 | pub mod stealth_window;
+   23 | 
+   24 | #[cfg(target_os = "macos")]
+   25 | pub mod keyboard_tap;
+   26 | 
+   27 | use crate::audio_config::{CHUNK_BATCH_COUNT, CHUNK_BATCH_TIMEOUT_MS, DSP_POLL_MS};
+   28 | use crate::silence_suppression::{FrameAction, SilenceSuppressionConfig, SilenceSuppressor};
+   29 | use std::time::Instant;
+   30 | 
+   31 | // ============================================================================
+   32 | // HELPERS — i16 slice → zero-copy LE bytes
+   33 | // ============================================================================
+   34 | 
+   35 | /// Convert an i16 slice to little-endian bytes.
+   36 | ///
+   37 | /// All targets supported by Natively (macOS x64/arm64, Windows x64, Linux x64)
+   38 | /// are little-endian, so `i16` in memory IS the little-endian byte
+   39 | /// representation. `bytemuck::cast_slice` produces a `&[u8]` view of the same
+   40 | /// memory in O(1) with no per-sample work; we then `to_vec` once into the
+   41 | /// owned buffer napi requires for `Buffer::from(Vec<u8>)`.
+   42 | ///
+   43 | /// Replaces the previous per-sample `extend_from_slice(&s.to_le_bytes())` loop,
+   44 | /// which did 960 sequential 2-byte appends per 20ms chunk × 50 chunks/sec.
+   45 | #[inline]
+   46 | fn i16_slice_to_le_bytes(samples: &[i16]) -> Vec<u8> {
+   47 |     bytemuck::cast_slice::<i16, u8>(samples).to_vec()
+   48 | }
+   49 | 
+   50 | /// Coalesces up to `CHUNK_BATCH_COUNT` Send/SendSilence DSP frames into a
+   51 | /// single tsfn (V8 boundary) call. Each tsfn invocation traverses the napi
+   52 | /// scheduler, allocates a JS Buffer wrapper, and dispatches an event-loop
+   53 | /// task — non-trivial overhead per ~1.9 KB chunk. Coalescing 3 frames cuts
+   54 | /// boundary crossings 3× while keeping latency below STT framing thresholds
+   55 | /// (Google / Soniox / Deepgram all accept 60–100 ms framing).
+   56 | ///
+   57 | /// Flush triggers:
+   58 | ///   - `frames` == CHUNK_BATCH_COUNT (capacity reached), or
+   59 | ///   - `(now - first_push_at) > CHUNK_BATCH_TIMEOUT_MS` (timeout for trailing
+   60 | ///     speech in light traffic), or
+   61 | ///   - explicit `flush()` (DSP loop exit).
+   62 | struct BatchEmitter {
+   63 |     buffer: Vec<u8>,
+   64 |     frames: usize,
+   65 |     first_push_at: Option<Instant>,
+   66 | }
+   67 | impl BatchEmitter {
+   68 |     fn new(estimated_chunk_bytes: usize) -> Self {
+   69 |         Self {
+   70 |             buffer: Vec::with_capacity(estimated_chunk_bytes * CHUNK_BATCH_COUNT),
+   71 |             frames: 0,
+   72 |             first_push_at: None,
+   73 |         }
+   74 |     }
+   75 |     fn push(&mut self, bytes: &[u8], tsfn: &ThreadsafeFunction<Buffer>) {
+   76 |         if self.first_push_at.is_none() {
+   77 |             self.first_push_at = Some(Instant::now());
+   78 |         }
+   79 |         self.buffer.extend_from_slice(bytes);
+   80 |         self.frames += 1;
+   81 |         if self.frames >= CHUNK_BATCH_COUNT {
+   82 |             self.flush(tsfn);
+   83 |         }
+   84 |     }
+   85 |     fn maybe_flush_timeout(&mut self, tsfn: &ThreadsafeFunction<Buffer>) {
+   86 |         if let Some(t) = self.first_push_at {
+   87 |             if t.elapsed().as_millis() >= CHUNK_BATCH_TIMEOUT_MS {
+   88 |                 self.flush(tsfn);
+   89 |             }
+   90 |         }
+   91 |     }
+   92 |     fn flush(&mut self, tsfn: &ThreadsafeFunction<Buffer>) {
+   93 |         if self.buffer.is_empty() {
+   94 |             self.first_push_at = None;
+   95 |             self.frames = 0;
+   96 |             return;
+   97 |         }
+   98 |         // Move buffer's contents out into a fresh Vec for the napi Buffer.
+   99 |         // Keep the original allocation for the next batch.
+  100 |         let take = std::mem::take(&mut self.buffer);
+  101 |         self.buffer.reserve(take.capacity());
+  102 |         tsfn.call(
+  103 |             Ok(Buffer::from(take)),
+  104 |             ThreadsafeFunctionCallMode::NonBlocking,
+  105 |         );
+  106 |         self.frames = 0;
+  107 |         self.first_push_at = None;
+  108 |     }
+  109 | }
+  110 | 
+  111 | // ============================================================================
+  112 | // SYSTEM AUDIO CAPTURE (CoreAudio Tap / ScreenCaptureKit on macOS)
+  113 | // ============================================================================
+  114 | 
+  115 | #[napi]
+  116 | pub struct SystemAudioCapture {
+  117 |     stop_signal: Arc<AtomicBool>,
+  118 |     capture_thread: Option<thread::JoinHandle<()>>,
+  119 |     /// Shared atomic sample rate — updated by the background thread once the
+  120 |     /// native device is initialized. Callers always get the real hardware rate.
+  121 |     sample_rate: Arc<AtomicU32>,
+  122 |     device_id: Option<String>,
+  123 | }
+  124 | 
+  125 | #[napi]
+  126 | impl SystemAudioCapture {
+  127 |     #[napi(constructor)]
+  128 |     pub fn new(device_id: Option<String>) -> napi::Result<Self> {
+  129 |         println!("[SystemAudioCapture] Created (device: {:?})", device_id);
+  130 | 
+  131 |         Ok(SystemAudioCapture {
+  132 |             stop_signal: Arc::new(AtomicBool::new(false)),
+  133 |             capture_thread: None,
+  134 |             // Default to 48000 until the background thread reports the real rate.
+  135 |             // 48kHz is the standard macOS CoreAudio rate.
+  136 |             sample_rate: Arc::new(AtomicU32::new(48000)),
+  137 |             device_id,
+  138 |         })
+  139 |     }
+  140 | 
+  141 |     #[napi]
+  142 |     pub fn get_sample_rate(&self) -> u32 {
+  143 |         self.sample_rate.load(Ordering::Acquire)
+  144 |     }
+  145 | 
+  146 |     #[napi]
+  147 |     pub fn start(
+  148 |         &mut self,
+  149 |         callback: ThreadsafeFunction<Buffer>,
+  150 |         on_speech_ended: Option<ThreadsafeFunction<bool>>,
+  151 |     ) -> napi::Result<()> {
+  152 |         // Guard against double-start — prevents spawning concurrent threads
+  153 |         if self.capture_thread.is_some() {
+  154 |             return Err(napi::Error::from_reason("Capture already running"));
+  155 |         }
+  156 | 
+  157 |         let tsfn = callback;
+  158 |         let speech_ended_tsfn = on_speech_ended;
+  159 | 
+  160 |         self.stop_signal.store(false, Ordering::SeqCst);
+  161 |         let stop_signal = self.stop_signal.clone();
+  162 |         let sample_rate_shared = self.sample_rate.clone();
+  163 |         let device_id = self.device_id.clone();
+  164 | 
+  165 |         // ALL init + DSP runs in background thread — start() returns INSTANTLY
+  166 |         self.capture_thread = Some(thread::spawn(move || {
+  167 |             // 1. SpeakerInput Init (takes 5-7 seconds — runs OFF main thread)
+  168 |             println!("[SystemAudioCapture] Background init starting...");
+  169 |             let input = match speaker::SpeakerInput::new(device_id.clone()) {
+  170 |                 Ok(i) => i,
+  171 |                 Err(e) => {
+  172 |                     println!("[SystemAudioCapture] Init failed: {}. Trying default...", e);
+  173 |                     match speaker::SpeakerInput::new(None) {
+  174 |                         Ok(i) => i,
+  175 |                         Err(e2) => {
+  176 |                             let msg = format!(
+  177 |                                 "[SystemAudioCapture] FATAL: All init attempts failed: {}",
+  178 |                                 e2
+  179 |                             );
+  180 |                             eprintln!("{}", msg);
+  181 |                             // Notify JS so it can emit 'error' and reset isRecording
+  182 |                             tsfn.call(
+  183 |                                 Err(napi::Error::from_reason(msg)),
+  184 |                                 ThreadsafeFunctionCallMode::NonBlocking,
+  185 |                             );
+  186 |                             return;
+  187 |                         }
+  188 |                     }
+  189 |                 }
+  190 |             };
+  191 | 
+  192 |             let mut stream = match input.stream() {
+  193 |                 Ok(s) => s,
+  194 |                 Err(e) => {
+  195 |                     let msg = format!(
+  196 |                         "[SystemAudioCapture] FATAL: stream() failed: {}",
+  197 |                         e
+  198 |                     );
+  199 |                     eprintln!("{}", msg);
+  200 |                     tsfn.call(
+  201 |                         Err(napi::Error::from_reason(msg)),
+  202 |                         ThreadsafeFunctionCallMode::NonBlocking,
+  203 |                     );
+  204 |                     return;
+  205 |                 }
+  206 |             };
+  207 |             let mut consumer = match stream.take_consumer() {
+  208 |                 Some(c) => c,
+  209 |                 None => {
+  210 |                     let msg = "[SystemAudioCapture] FATAL: Failed to get consumer".to_string();
+  211 |                     eprintln!("{}", msg);
+  212 |                     tsfn.call(
+  213 |                         Err(napi::Error::from_reason(msg)),
+  214 |                         ThreadsafeFunctionCallMode::NonBlocking,
+  215 |                     );
+  216 |                     return;
+  217 |                 }
+  218 |             };
+  219 | 
+  220 |             let native_rate = stream.sample_rate();
+  221 |             // Publish the real native rate so JS can read it via get_sample_rate()
+  222 |             sample_rate_shared.store(native_rate, Ordering::Release);
+  223 |             println!(
+  224 |                 "[SystemAudioCapture] Background init complete. Initial Rate: {}Hz. DSP starting.",
+  225 |                 native_rate
+  226 |             );
+  227 | 
+  228 |             // 2. DSP loop with silence suppression + WebRTC VAD
+  229 |             let mut suppressor = SilenceSuppressor::new(SilenceSuppressionConfig {
+  230 |                 native_sample_rate: native_rate,
+  231 |                 ..SilenceSuppressionConfig::for_system_audio()
+  232 |             });
+  233 | 
+  234 |             // 20ms chunks at native rate (e.g. 960 samples at 48kHz)
+  235 |             let chunk_size = (native_rate as usize / 1000) * 20;
+  236 |             let mut frame_buffer: Vec<i16> = Vec::with_capacity(chunk_size * 4);
+  237 |             let mut raw_batch: Vec<f32> = Vec::with_capacity(4096);
+  238 |             // PERF: pre-allocated frame scratch (avoids per-chunk Vec alloc).
+  239 |             let mut frame_scratch: Vec<i16> = Vec::with_capacity(chunk_size);
+  240 |             // PERF: coalesce up to CHUNK_BATCH_COUNT frames into one tsfn call.
+  241 |             // Cuts V8 boundary crossings 3× with no perceptible STT-side latency.
+  242 |             let mut emitter = BatchEmitter::new(chunk_size * 2);
+  243 | 
+  244 |             loop {
+  245 |                 if stop_signal.load(Ordering::Relaxed) {
+  246 |                     break;
+  247 |                 }
+  248 | 
+  249 |                 // Drain ALL available samples from ring buffer (lock-free)
+  250 |                 while let Some(sample) = consumer.try_pop() {
+  251 |                     raw_batch.push(sample);
+  252 |                 }
+  253 | 
+  254 |                 // Convert f32 -> i16 at native sample rate
+  255 |                 if !raw_batch.is_empty() {
+  256 |                     for &f in &raw_batch {
+  257 |                         let scaled = (f * 32767.0).clamp(-32768.0, 32767.0);
+  258 |                         frame_buffer.push(scaled as i16);
+  259 |                     }
+  260 |                     raw_batch.clear();
+  261 |                 }
+  262 | 
+  263 |                 // Process in 20ms chunks through the two-stage gate
+  264 |                 while frame_buffer.len() >= chunk_size {
+  265 |                     frame_scratch.clear();
+  266 |                     frame_scratch.extend(frame_buffer.drain(0..chunk_size));
+  267 | 
+  268 |                     let (action, speech_ended) = suppressor.process(&frame_scratch);
+  269 | 
+  270 |                     match action {
+  271 |                         FrameAction::Send(data) => {
+  272 |                             let bytes = i16_slice_to_le_bytes(&data);
+  273 |                             emitter.push(&bytes, &tsfn);
+  274 |                         }
+  275 |                         FrameAction::SendSilence => {
+  276 |                             // Zero-filled bytes to keep streaming APIs alive.
+  277 |                             let silence = vec![0u8; chunk_size * 2];
+  278 |                             emitter.push(&silence, &tsfn);
+  279 |                         }
+  280 |                         FrameAction::Suppress => {
+  281 |                             // Do nothing — bandwidth saving. A pending partial
+  282 |                             // batch can age out via the timeout check below.
+  283 |                         }
+  284 |                     }
+  285 | 
+  286 |                     // Fire speech_ended callback on the exact transition frame.
+  287 |                     // Flush any pending batch FIRST so STT sees the trailing audio
+  288 |                     // before being told the utterance ended.
+  289 |                     if speech_ended {
+  290 |                         emitter.flush(&tsfn);
+  291 |                         if let Some(ref se_tsfn) = speech_ended_tsfn {
+  292 |                             se_tsfn.call(Ok(true), ThreadsafeFunctionCallMode::NonBlocking);
+  293 |                         }
+  294 |                     }
+  295 |                 }
+  296 | 
+  297 |                 // Flush partial batch on timeout so trailing speech in light
+  298 |                 // traffic isn't held up.
+  299 |                 emitter.maybe_flush_timeout(&tsfn);
+  300 | 
+  301 |                 // Keep the sleep small so we quickly read the ring buffer
+  302 |                 thread::sleep(Duration::from_millis(DSP_POLL_MS));
+  303 |             }
+  304 | 
+  305 |             // Flush any remaining batched audio before exit.
+  306 |             emitter.flush(&tsfn);
+  307 |             println!("[SystemAudioCapture] DSP thread stopped.");
+  308 |             // stream is dropped here → SpeakerStream::Drop calls stop_with_ch
+  309 |         }));
+  310 | 
+  311 |         Ok(())
+  312 |     }
+  313 | 
+  314 |     #[napi]
+  315 |     pub fn stop(&mut self) {
+  316 |         self.stop_signal.store(true, Ordering::SeqCst);
+  317 |         if let Some(handle) = self.capture_thread.take() {
+  318 |             let _ = handle.join();
+  319 |         }
+  320 |     }
+  321 | }
+  322 | 
+  323 | impl Drop for SystemAudioCapture {
+  324 |     fn drop(&mut self) {
+  325 |         self.stop();
+  326 |     }
+  327 | }
+  328 | 
+  329 | // ============================================================================
+  330 | // MICROPHONE CAPTURE (CPAL)
+  331 | //
+  332 | // Design: The MicrophoneStream (CPAL handle) is recreated on every start()
+  333 | // call. This guarantees the ring buffer consumer is always fresh, allowing
+  334 | // seamless stop→start restart cycles (e.g. between meetings).
+  335 | // ============================================================================
+  336 | 
+  337 | #[napi]
+  338 | pub struct MicrophoneCapture {
+  339 |     stop_signal: Arc<AtomicBool>,
+  340 |     capture_thread: Option<thread::JoinHandle<()>>,
+  341 |     /// Shared atomic sample rate — updated once the CPAL device is opened.
+  342 |     sample_rate: Arc<AtomicU32>,
+  343 |     /// Stores the requested device ID for recreation on restart.
+  344 |     device_id: Option<String>,
+  345 |     /// Holds the live CPAL stream. Recreated on each start().
+  346 |     input: Option<microphone::MicrophoneStream>,
+  347 | }
+  348 | 
+  349 | #[napi]
+  350 | impl MicrophoneCapture {
+  351 |     #[napi(constructor)]
+  352 |     pub fn new(device_id: Option<String>) -> napi::Result<Self> {
+  353 |         // Eagerly create the stream to detect device errors early and read the
+  354 |         // native sample rate.
+  355 |         let input = match microphone::MicrophoneStream::new(device_id.clone()) {
+  356 |             Ok(i) => i,
+  357 |             Err(e) => return Err(napi::Error::from_reason(format!("Failed: {}", e))),
+  358 |         };
+  359 | 
+  360 |         let native_rate = input.sample_rate();
+  361 |         println!(
+  362 |             "[MicrophoneCapture] Initialized. Device: {:?}, Rate: {}Hz",
+  363 |             device_id, native_rate
+  364 |         );
+  365 | 
+  366 |         Ok(MicrophoneCapture {
+  367 |             stop_signal: Arc::new(AtomicBool::new(false)),
+  368 |             capture_thread: None,
+  369 |             sample_rate: Arc::new(AtomicU32::new(native_rate)),
+  370 |             device_id,
+  371 |             input: Some(input),
+  372 |         })
+  373 |     }
+  374 | 
+  375 |     #[napi]
+  376 |     pub fn get_sample_rate(&self) -> u32 {
+  377 |         self.sample_rate.load(Ordering::Acquire)
+  378 |     }
+  379 | 
+  380 |     #[napi]
+  381 |     pub fn start(
+  382 |         &mut self,
+  383 |         callback: ThreadsafeFunction<Buffer>,
+  384 |         on_speech_ended: Option<ThreadsafeFunction<bool>>,
+  385 |     ) -> napi::Result<()> {
+  386 |         let tsfn = callback;
+  387 |         let speech_ended_tsfn = on_speech_ended;
+  388 | 
+  389 |         self.stop_signal.store(false, Ordering::SeqCst);
+  390 |         let stop_signal = self.stop_signal.clone();
+  391 | 
+  392 |         // If the stream was consumed by a previous start() cycle, recreate it.
+  393 |         // This is the fix for the one-shot take_consumer() bug.
+  394 |         if self.input.is_none() {
+  395 |             println!("[MicrophoneCapture] Recreating CPAL stream for restart...");
+  396 |             match microphone::MicrophoneStream::new(self.device_id.clone()) {
+  397 |                 Ok(i) => {
+  398 |                     let rate = i.sample_rate();
+  399 |                     self.sample_rate.store(rate, Ordering::Release);
+  400 |                     self.input = Some(i);
+  401 |                 }
+  402 |                 Err(e) => {
+  403 |                     return Err(napi::Error::from_reason(format!(
+  404 |                         "[MicrophoneCapture] Failed to recreate stream: {}",
+  405 |                         e
+  406 |                     )));
+  407 |                 }
+  408 |             }
+  409 |         }
+  410 | 
+  411 |         let input_ref = self
+  412 |             .input
+  413 |             .as_mut()
+  414 |             .ok_or_else(|| napi::Error::from_reason("Input missing"))?;
+  415 | 
+  416 |         input_ref
+  417 |             .play()
+  418 |             .map_err(|e| napi::Error::from_reason(format!("{}", e)))?;
+  419 | 
+  420 |         let native_rate = input_ref.sample_rate();
+  421 |         self.sample_rate.store(native_rate, Ordering::Release);
+  422 | 
+  423 |         let mut consumer = input_ref
+  424 |             .take_consumer()
+  425 |             .ok_or_else(|| napi::Error::from_reason("Failed to get consumer"))?;
+  426 | 
+  427 |         // Hand the DSP thread a clone of the err_signal so we can surface
+  428 |         // CPAL callback-thread errors (USB unplug, device reset, exclusive-
+  429 |         // mode steal) to the JS layer instead of just logging to stderr.
+  430 |         let err_signal = input_ref.err_signal();
+  431 | 
+  432 |         // DSP thread with silence suppression + WebRTC VAD
+  433 |         self.capture_thread = Some(thread::spawn(move || {
+  434 |             let mut suppressor = SilenceSuppressor::new(SilenceSuppressionConfig {
+  435 |                 native_sample_rate: native_rate,
+  436 |                 ..SilenceSuppressionConfig::for_microphone()
+  437 |             });
+  438 | 
+  439 |             // 20ms chunks at native rate
+  440 |             let chunk_size = (native_rate as usize / 1000) * 20;
+  441 |             let mut frame_buffer: Vec<i16> = Vec::with_capacity(chunk_size * 4);
+  442 |             let mut raw_batch: Vec<f32> = Vec::with_capacity(4096);
+  443 |             // PERF: pre-allocated scratch — see SystemAudioCapture for rationale.
+  444 |             let mut frame_scratch: Vec<i16> = Vec::with_capacity(chunk_size);
+  445 |             // PERF: coalesce up to CHUNK_BATCH_COUNT frames into one tsfn call.
+  446 |             let mut emitter = BatchEmitter::new(chunk_size * 2);
+  447 | 
+  448 |             println!("[MicrophoneCapture] DSP thread started (VAD + suppression active, rate={}Hz, chunk={})", native_rate, chunk_size);
+  449 | 
+  450 |             loop {
+  451 |                 if stop_signal.load(Ordering::Relaxed) {
+  452 |                     break;
+  453 |                 }
+  454 | 
+  455 |                 // Surface any callback-thread error to JS exactly once. After
+  456 |                 // reporting, we keep looping so a subsequent device recovery
+  457 |                 // (e.g. user re-plugged the USB mic) is still observed via the
+  458 |                 // ringbuf — but main.ts will typically destroy + recreate this
+  459 |                 // capture on receiving the error. Flush any batched audio first
+  460 |                 // so partial trailing speech reaches STT before the error event.
+  461 |                 if let Ok(mut slot) = err_signal.lock() {
+  462 |                     if let Some(msg) = slot.take() {
+  463 |                         let full = format!("[MicrophoneCapture] CPAL error: {}", msg);
+  464 |                         eprintln!("{}", full);
+  465 |                         emitter.flush(&tsfn);
+  466 |                         tsfn.call(
+  467 |                             Err(napi::Error::from_reason(full)),
+  468 |                             ThreadsafeFunctionCallMode::NonBlocking,
+  469 |                         );
+  470 |                     }
+  471 |                 }
+  472 | 
+  473 |                 // 1. Drain ALL available samples from ring buffer (lock-free)
+  474 |                 while let Some(sample) = consumer.try_pop() {
+  475 |                     raw_batch.push(sample);
+  476 |                 }
+  477 | 
+  478 |                 // 2. Convert f32 -> i16 at native sample rate
+  479 |                 if !raw_batch.is_empty() {
+  480 |                     for &f in &raw_batch {
+  481 |                         let scaled = (f * 32767.0).clamp(-32768.0, 32767.0);
+  482 |                         frame_buffer.push(scaled as i16);
+  483 |                     }
+  484 |                     raw_batch.clear();
+  485 |                 }
+  486 | 
+  487 |                 // 3. Process in 20ms chunks through the two-stage gate
+  488 |                 while frame_buffer.len() >= chunk_size {
+  489 |                     frame_scratch.clear();
+  490 |                     frame_scratch.extend(frame_buffer.drain(0..chunk_size));
+  491 | 
+  492 |                     let (action, speech_ended) = suppressor.process(&frame_scratch);
+  493 | 
+  494 |                     match action {
+  495 |                         FrameAction::Send(data) => {
+  496 |                             let bytes = i16_slice_to_le_bytes(&data);
+  497 |                             emitter.push(&bytes, &tsfn);
+  498 |                         }
+  499 |                         FrameAction::SendSilence => {
+  500 |                             let silence = vec![0u8; chunk_size * 2];
+  501 |                             emitter.push(&silence, &tsfn);
+  502 |                         }
+  503 |                         FrameAction::Suppress => {
+  504 |                             // Do nothing — partial batch can age out via timeout.
+  505 |                         }
+  506 |                     }
+  507 | 
+  508 |                     if speech_ended {
+  509 |                         emitter.flush(&tsfn);
+  510 |                         if let Some(ref se_tsfn) = speech_ended_tsfn {
+  511 |                             se_tsfn.call(Ok(true), ThreadsafeFunctionCallMode::NonBlocking);
+  512 |                         }
+  513 |                     }
+  514 |                 }
+  515 | 
+  516 |                 emitter.maybe_flush_timeout(&tsfn);
+  517 | 
+  518 |                 // 4. Short sleep
+  519 |                 thread::sleep(Duration::from_millis(DSP_POLL_MS));
+  520 |             }
+  521 | 
+  522 |             emitter.flush(&tsfn);
+  523 |             println!("[MicrophoneCapture] DSP thread stopped.");
+  524 |         }));
+  525 | 
+  526 |         Ok(())
+  527 |     }
+  528 | 
+  529 |     #[napi]
+  530 |     pub fn stop(&mut self) {
+  531 |         self.stop_signal.store(true, Ordering::SeqCst);
+  532 |         if let Some(handle) = self.capture_thread.take() {
+  533 |             let _ = handle.join();
+  534 |         }
+  535 |         // Pause and destroy the CPAL stream so start() recreates it fresh.
+  536 |         if let Some(ref input) = self.input {
+  537 |             let _ = input.pause();
+  538 |         }
+  539 |         self.input = None;
+  540 |     }
+  541 | }
+  542 | 
+  543 | // ============================================================================
+  544 | // DEVICE ENUMERATION
+  545 | // ============================================================================
+  546 | 
+  547 | #[napi(object)]
+  548 | pub struct AudioDeviceInfo {
+  549 |     pub id: String,
+  550 |     pub name: String,
+  551 | }
+  552 | 
+  553 | #[napi]
+  554 | pub fn get_input_devices() -> Vec<AudioDeviceInfo> {
+  555 |     match microphone::list_input_devices() {
+  556 |         Ok(devs) => devs
+  557 |             .into_iter()
+  558 |             .map(|(id, name)| AudioDeviceInfo { id, name })
+  559 |             .collect(),
+  560 |         Err(e) => {
+  561 |             eprintln!("[get_input_devices] Error: {}", e);
+  562 |             Vec::new()
+  563 |         }
+  564 |     }
+  565 | }
+  566 | 
+  567 | #[napi]
+  568 | pub fn get_output_devices() -> Vec<AudioDeviceInfo> {
+  569 |     match speaker::list_output_devices() {
+  570 |         Ok(devs) => devs
+  571 |             .into_iter()
+  572 |             .map(|(id, name)| AudioDeviceInfo { id, name })
+  573 |             .collect(),
+  574 |         Err(e) => {
+  575 |             eprintln!("[get_output_devices] Error: {}", e);
+  576 |             Vec::new()
+  577 |         }
+  578 |     }
+  579 | }
+  580 | 
+  581 | /// Returns the platform-native ID of the current default output device.
+  582 | /// macOS: CoreAudio device UID. Windows: WASAPI device id (eMultimedia/eConsole role).
+  583 | /// Empty string on error or unsupported platform.
+  584 | ///
+  585 | /// JS polls this every few seconds during an active meeting; when the value
+  586 | /// changes, main.ts recreates SystemAudioCapture so the CoreAudio Tap follows
+  587 | /// the new output route. Without this, switching output devices mid-meeting
+  588 | /// (plug in headphones, swap AirPods, route to virtual cable) leaves the tap
+  589 | /// bound to the original device, capturing silence.
+  590 | #[napi]
+  591 | pub fn get_default_output_device_id() -> String {
+  592 |     speaker::default_output_device_uid()
+  593 | }
+
+===== FILE: native-module/src/license.rs | total lines: 466 =====
+    1 | use sha2::{Digest, Sha256};
+    2 | 
+    3 | /// Returns a deterministic hardware fingerprint (SHA-256 hash of the machine UID).
+    4 | /// This is used to lock license keys to a specific physical device.
+    5 | #[napi]
+    6 | pub fn get_hardware_id() -> String {
+    7 |     let raw_id = machine_uid::get().unwrap_or_else(|_| {
+    8 |         // Fallback: use hostname if hardware UID unavailable
+    9 |         hostname_fallback()
+   10 |     });
+   11 | 
+   12 |     let mut hasher = Sha256::new();
+   13 |     hasher.update(raw_id.as_bytes());
+   14 |     format!("{:x}", hasher.finalize())
+   15 | }
+   16 | 
+   17 | use napi::bindgen_prelude::*;
+   18 | use napi::Task;
+   19 | 
+   20 | // ─── Gumroad ─────────────────────────────────────────────────────────────────
+   21 | 
+   22 | /// Background task that verifies a Gumroad license key via HTTP.
+   23 | /// Runs on a libuv worker thread — does NOT block the Node.js event loop.
+   24 | pub struct VerifyGumroadTask {
+   25 |     license_key: String,
+   26 | }
+   27 | 
+   28 | impl Task for VerifyGumroadTask {
+   29 |     type Output = String;
+   30 |     type JsValue = String;
+   31 | 
+   32 |     fn compute(&mut self) -> napi::Result<Self::Output> {
+   33 |         let client = reqwest::blocking::Client::builder()
+   34 |             .timeout(std::time::Duration::from_secs(15))
+   35 |             .build()
+   36 |             .map_err(|e| napi::Error::from_reason(format!("ERR:client:{}", e)))?;
+   37 | 
+   38 |         // Try both product identifiers (product_id for new products, permalink for old ones)
+   39 |         let product_ids = ["1HETxGKGYYf6DNDp5SnWVw==", "mzhzpt"];
+   40 |         let mut last_error = String::new();
+   41 | 
+   42 |         for (i, pid) in product_ids.iter().enumerate() {
+   43 |             // Only increment the use count on the canonical (first) attempt.
+   44 |             // Retry attempts against the legacy permalink should not double-count.
+   45 |             let increment = if i == 0 { "true" } else { "false" };
+   46 | 
+   47 |             let res = client
+   48 |                 .post("https://api.gumroad.com/v2/licenses/verify")
+   49 |                 .form(&[
+   50 |                     ("product_id", *pid),
+   51 |                     ("license_key", self.license_key.as_str()),
+   52 |                     ("increment_uses_count", increment),
+   53 |                 ])
+   54 |                 .send();
+   55 | 
+   56 |             match res {
+   57 |                 Ok(response) => {
+   58 |                     let body = response.text().unwrap_or_else(|_| "no body".to_string());
+   59 |                     // Parse first, log only the success/error fields (never log the full body
+   60 |                     // as it may contain the license key in plaintext)
+   61 |                     if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
+   62 |                         let success = json["success"].as_bool().unwrap_or(false);
+   63 |                         let msg = json["message"].as_str().unwrap_or("");
+   64 |                         println!(
+   65 |                             "[LicenseRust] Gumroad response (pid={}): success={}, msg={}",
+   66 |                             pid, success, msg
+   67 |                         );
+   68 |                         if success {
+   69 |                             return Ok("OK".to_string());
+   70 |                         }
+   71 |                         last_error = msg.to_string();
+   72 |                     } else {
+   73 |                         println!("[LicenseRust] Gumroad response (pid={}): parse error", pid);
+   74 |                         last_error = "parse error".to_string();
+   75 |                     }
+   76 |                 }
+   77 |                 Err(e) => {
+   78 |                     last_error = format!("network: {}", e);
+   79 |                 }
+   80 |             }
+   81 |         }
+   82 | 
+   83 |         Ok(format!("ERR:gumroad:{}", last_error))
+   84 |     }
+   85 | 
+   86 |     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+   87 |         Ok(output)
+   88 |     }
+   89 | }
+   90 | 
+   91 | /// Validates a Gumroad license key by calling the Gumroad Licenses API.
+   92 | /// Returns a Promise that resolves to "OK" on success, or an error message string on failure.
+   93 | /// The HTTP call runs on a libuv worker thread to prevent blocking the Node.js event loop.
+   94 | #[napi]
+   95 | pub fn verify_gumroad_key(license_key: String) -> AsyncTask<VerifyGumroadTask> {
+   96 |     AsyncTask::new(VerifyGumroadTask { license_key })
+   97 | }
+   98 | 
+   99 | // ─── Dodo Payments — Activate ────────────────────────────────────────────────
+  100 | 
+  101 | /// Background task that activates a Dodo Payments license key via HTTP.
+  102 | ///
+  103 | /// Security properties (identical to Gumroad path):
+  104 | ///   - Runs on a libuv worker thread — never blocks the JS event loop
+  105 | ///   - Compiled to machine code — not patchable from JS memory
+  106 | ///   - Binds to the device HWID at storage time (LicenseManager.storeLicense)
+  107 | ///   - Never logs the raw license key
+  108 | ///   - Returns "OK:<instance_id>" on success, "ERR:dodo:<reason>" on failure
+  109 | ///   - Handles 409 Conflict (duplicate activation) as a recoverable success path
+  110 | ///
+  111 | /// Endpoint: POST https://live.dodopayments.com/licenses/activate
+  112 | /// Auth: None required — this is a public Dodo endpoint.
+  113 | pub struct VerifyDodoTask {
+  114 |     license_key: String,
+  115 |     /// Short device label sent to Dodo so the merchant can see activations in their dashboard.
+  116 |     /// This is the first 32 chars of the SHA-256 HWID — not sensitive.
+  117 |     device_label: String,
+  118 | }
+  119 | 
+  120 | impl Task for VerifyDodoTask {
+  121 |     type Output = String;
+  122 |     type JsValue = String;
+  123 | 
+  124 |     fn compute(&mut self) -> napi::Result<Self::Output> {
+  125 |         let client = reqwest::blocking::Client::builder()
+  126 |             .timeout(std::time::Duration::from_secs(15))
+  127 |             .user_agent("Natively/1.0 (license-check)")
+  128 |             .build()
+  129 |             .map_err(|e| napi::Error::from_reason(format!("ERR:client:{}", e)))?;
+  130 | 
+  131 |         // Build the JSON body — never include the raw key in log output
+  132 |         let body = serde_json::json!({
+  133 |             "license_key": self.license_key,
+  134 |             "name": self.device_label,
+  135 |         });
+  136 | 
+  137 |         let res = client
+  138 |             .post("https://live.dodopayments.com/licenses/activate")
+  139 |             .header("Content-Type", "application/json")
+  140 |             .body(body.to_string())
+  141 |             .send();
+  142 | 
+  143 |         match res {
+  144 |             Ok(response) => {
+  145 |                 let status = response.status().as_u16();
+  146 |                 let body_text = response.text().unwrap_or_else(|_| "no body".to_string());
+  147 | 
+  148 |                 // Parse but never log the full body (may contain key material)
+  149 |                 match serde_json::from_str::<serde_json::Value>(&body_text) {
+  150 |                     Ok(json) => {
+  151 |                         // Dodo returns { "id": "lki_xxx", "license_key": "...", ... } on success
+  152 |                         if status == 200 || status == 201 {
+  153 |                             if let Some(instance_id) = json["id"].as_str() {
+  154 |                                 println!(
+  155 |                                     "[LicenseRust] Dodo activation success (status={}, instance_id present)",
+  156 |                                     status
+  157 |                                 );
+  158 |                                 // Return instance_id so LicenseManager can persist it for
+  159 |                                 // future validate/deactivate calls.
+  160 |                                 return Ok(format!("OK:{}", instance_id));
+  161 |                             }
+  162 |                         }
+  163 | 
+  164 |                         // 409 = key already activated on this (or another) device.
+  165 |                         // Dodo may return the existing instance_id in the error body.
+  166 |                         // We treat this as a retriable error so LicenseManager can handle
+  167 |                         // the duplicate flow (show "already activated" message).
+  168 |                         if status == 409 {
+  169 |                             println!(
+  170 |                                 "[LicenseRust] Dodo activation: 409 conflict (duplicate activation)"
+  171 |                             );
+  172 |                             // Return the instance_id from the conflict body if available,
+  173 |                             // so callers can re-use the existing activation slot.
+  174 |                             if let Some(existing_id) = json["id"]
+  175 |                                 .as_str()
+  176 |                                 .or_else(|| json["license_key_instance_id"].as_str())
+  177 |                             {
+  178 |                                 return Ok(format!("ERR:dodo:duplicate:{}", existing_id));
+  179 |                             }
+  180 |                             return Ok("ERR:dodo:duplicate activation".to_string());
+  181 |                         }
+  182 | 
+  183 |                         // 422 = activation limit reached (product has 0 or exhausted slots)
+  184 |                         // Return a stable code so TypeScript doesn't need to match human-readable strings.
+  185 |                         if status == 422 {
+  186 |                             let code = json["code"].as_str().unwrap_or("LIMIT_REACHED");
+  187 |                             println!(
+  188 |                                 "[LicenseRust] Dodo activation failed: status={}, err={}",
+  189 |                                 status, code
+  190 |                             );
+  191 |                             return Ok("ERR:dodo:limit_reached".to_string());
+  192 |                         }
+  193 | 
+  194 |                         // Extract the most useful error field (never the full body)
+  195 |                         let err = json["error"]["message"]
+  196 |                             .as_str()
+  197 |                             .or_else(|| json["detail"].as_str())
+  198 |                             .or_else(|| json["message"].as_str())
+  199 |                             .unwrap_or("unknown error");
+  200 | 
+  201 |                         println!(
+  202 |                             "[LicenseRust] Dodo activation failed: status={}, err={}",
+  203 |                             status, err
+  204 |                         );
+  205 |                         Ok(format!("ERR:dodo:{}", err))
+  206 |                     }
+  207 |                     Err(_) => {
+  208 |                         println!(
+  209 |                             "[LicenseRust] Dodo activation: non-JSON response (status={})",
+  210 |                             status
+  211 |                         );
+  212 |                         Ok(format!("ERR:dodo:unexpected response (HTTP {})", status))
+  213 |                     }
+  214 |                 }
+  215 |             }
+  216 |             Err(e) => {
+  217 |                 println!("[LicenseRust] Dodo network error: {}", e);
+  218 |                 Ok(format!("ERR:dodo:network:{}", e))
+  219 |             }
+  220 |         }
+  221 |     }
+  222 | 
+  223 |     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+  224 |         Ok(output)
+  225 |     }
+  226 | }
+  227 | 
+  228 | /// Activates a Dodo Payments license key against the live API.
+  229 | ///
+  230 | /// `device_label` — first 32 chars of the HWID hash; passed as the `name` field so the
+  231 | /// merchant can correlate activations to devices in the Dodo dashboard.
+  232 | ///
+  233 | /// Returns a Promise resolving to "OK:<instance_id>" on success, or "ERR:dodo:<reason>".
+  234 | /// The HTTP call runs on a libuv worker thread to prevent blocking the Node.js event loop.
+  235 | #[napi]
+  236 | pub fn verify_dodo_key(license_key: String, device_label: String) -> AsyncTask<VerifyDodoTask> {
+  237 |     AsyncTask::new(VerifyDodoTask {
+  238 |         license_key,
+  239 |         device_label,
+  240 |     })
+  241 | }
+  242 | 
+  243 | // ─── Dodo Payments — Validate ────────────────────────────────────────────────
+  244 | 
+  245 | /// Background task that validates an existing Dodo license instance via HTTP.
+  246 | ///
+  247 | /// Call this on startup to detect server-side revocations (admin disabled key, chargebacks, etc).
+  248 | /// Uses the same libuv thread pool as activation — never blocks the event loop.
+  249 | ///
+  250 | /// Endpoint: POST https://live.dodopayments.com/licenses/validate
+  251 | /// Auth: None required — public endpoint.
+  252 | ///
+  253 | /// Returns:
+  254 | ///   "OK"      — key is still valid
+  255 | ///   "REVOKED" — server says the key is no longer active (license revoked/expired/disabled)
+  256 | ///   "ERR:dodo:network:<reason>" — network failure; caller should fail-open (keep cached result)
+  257 | ///   "ERR:dodo:<reason>" — other error
+  258 | pub struct ValidateDodoTask {
+  259 |     license_key: String,
+  260 | }
+  261 | 
+  262 | impl Task for ValidateDodoTask {
+  263 |     type Output = String;
+  264 |     type JsValue = String;
+  265 | 
+  266 |     fn compute(&mut self) -> napi::Result<Self::Output> {
+  267 |         let client = reqwest::blocking::Client::builder()
+  268 |             .timeout(std::time::Duration::from_secs(10))
+  269 |             .user_agent("Natively/1.0 (license-validate)")
+  270 |             .build()
+  271 |             .map_err(|e| napi::Error::from_reason(format!("ERR:client:{}", e)))?;
+  272 | 
+  273 |         // Only send license_key — not the raw instance_id (avoids leaking it in transit).
+  274 |         // Dodo's validate endpoint accepts just the key and returns { "valid": bool, ... }
+  275 |         let body = serde_json::json!({
+  276 |             "license_key": self.license_key,
+  277 |         });
+  278 | 
+  279 |         let res = client
+  280 |             .post("https://live.dodopayments.com/licenses/validate")
+  281 |             .header("Content-Type", "application/json")
+  282 |             .body(body.to_string())
+  283 |             .send();
+  284 | 
+  285 |         match res {
+  286 |             Ok(response) => {
+  287 |                 let status = response.status().as_u16();
+  288 |                 let body_text = response.text().unwrap_or_else(|_| "no body".to_string());
+  289 | 
+  290 |                 match serde_json::from_str::<serde_json::Value>(&body_text) {
+  291 |                     Ok(json) => {
+  292 |                         let valid = json["valid"].as_bool().unwrap_or(false);
+  293 |                         println!(
+  294 |                             "[LicenseRust] Dodo validate response: status={}, valid={}",
+  295 |                             status, valid
+  296 |                         );
+  297 | 
+  298 |                         if status == 200 && valid {
+  299 |                             return Ok("OK".to_string());
+  300 |                         }
+  301 | 
+  302 |                         // Any 4xx with valid=false means the key is definitively revoked/expired
+  303 |                         if status >= 400 || !valid {
+  304 |                             return Ok("REVOKED".to_string());
+  305 |                         }
+  306 | 
+  307 |                         Ok("ERR:dodo:validate unexpected state".to_string())
+  308 |                     }
+  309 |                     Err(_) => {
+  310 |                         println!(
+  311 |                             "[LicenseRust] Dodo validate: non-JSON response (status={})",
+  312 |                             status
+  313 |                         );
+  314 |                         Ok(format!(
+  315 |                             "ERR:dodo:validate unexpected response (HTTP {})",
+  316 |                             status
+  317 |                         ))
+  318 |                     }
+  319 |                 }
+  320 |             }
+  321 |             Err(e) => {
+  322 |                 // Network failure — log and return tagged error so caller fails-open.
+  323 |                 println!("[LicenseRust] Dodo validate network error: {}", e);
+  324 |                 Ok(format!("ERR:dodo:network:{}", e))
+  325 |             }
+  326 |         }
+  327 |     }
+  328 | 
+  329 |     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+  330 |         Ok(output)
+  331 |     }
+  332 | }
+  333 | 
+  334 | /// Validates an existing Dodo Payments license key against the live API.
+  335 | ///
+  336 | /// Used for periodic startup checks to detect server-side revocations.
+  337 | /// Returns a Promise resolving to "OK", "REVOKED", or "ERR:dodo:...".
+  338 | /// Network errors return "ERR:dodo:network:..." so callers can fail-open.
+  339 | #[napi]
+  340 | pub fn validate_dodo_key(license_key: String) -> AsyncTask<ValidateDodoTask> {
+  341 |     AsyncTask::new(ValidateDodoTask { license_key })
+  342 | }
+  343 | 
+  344 | // ─── Dodo Payments — Deactivate ──────────────────────────────────────────────
+  345 | 
+  346 | /// Background task that deactivates a specific Dodo license instance via HTTP.
+  347 | ///
+  348 | /// Must be called with the `instance_id` returned at activation time.
+  349 | /// This frees the activation slot so the user can activate on a new machine.
+  350 | ///
+  351 | /// Endpoint: POST https://live.dodopayments.com/licenses/deactivate
+  352 | /// Auth: None required — public endpoint.
+  353 | ///
+  354 | /// Request body: { "license_key": "...", "license_key_instance_id": "lki_xxx" }
+  355 | ///
+  356 | /// Returns:
+  357 | ///   "OK"              — instance successfully deactivated
+  358 | ///   "ERR:dodo:network:<reason>" — network failure (caller should still remove local file)
+  359 | ///   "ERR:dodo:<reason>" — server-side error
+  360 | pub struct DeactivateDodoTask {
+  361 |     license_key: String,
+  362 |     /// The instance ID returned when the license was activated ("lki_xxx" format).
+  363 |     instance_id: String,
+  364 | }
+  365 | 
+  366 | impl Task for DeactivateDodoTask {
+  367 |     type Output = String;
+  368 |     type JsValue = String;
+  369 | 
+  370 |     fn compute(&mut self) -> napi::Result<Self::Output> {
+  371 |         let client = reqwest::blocking::Client::builder()
+  372 |             .timeout(std::time::Duration::from_secs(10))
+  373 |             .user_agent("Natively/1.0 (license-deactivate)")
+  374 |             .build()
+  375 |             .map_err(|e| napi::Error::from_reason(format!("ERR:client:{}", e)))?;
+  376 | 
+  377 |         // Never log the license key or instance_id in full
+  378 |         let body = serde_json::json!({
+  379 |             "license_key": self.license_key,
+  380 |             "license_key_instance_id": self.instance_id,
+  381 |         });
+  382 | 
+  383 |         let res = client
+  384 |             .post("https://live.dodopayments.com/licenses/deactivate")
+  385 |             .header("Content-Type", "application/json")
+  386 |             .body(body.to_string())
+  387 |             .send();
+  388 | 
+  389 |         match res {
+  390 |             Ok(response) => {
+  391 |                 let status = response.status().as_u16();
+  392 |                 let body_text = response.text().unwrap_or_else(|_| "no body".to_string());
+  393 | 
+  394 |                 // 200 = successfully deactivated
+  395 |                 if status == 200 {
+  396 |                     println!("[LicenseRust] Dodo deactivation success (status=200)");
+  397 |                     return Ok("OK".to_string());
+  398 |                 }
+  399 | 
+  400 |                 // 404 = instance already deactivated or not found — treat as success
+  401 |                 // (idempotent: if it's already gone, the goal is achieved)
+  402 |                 if status == 404 {
+  403 |                     println!("[LicenseRust] Dodo deactivation: 404 (already deactivated or not found, treating as OK)");
+  404 |                     return Ok("OK".to_string());
+  405 |                 }
+  406 | 
+  407 |                 let err = serde_json::from_str::<serde_json::Value>(&body_text)
+  408 |                     .ok()
+  409 |                     .and_then(|json| {
+  410 |                         json["error"]["message"]
+  411 |                             .as_str()
+  412 |                             .or_else(|| json["detail"].as_str())
+  413 |                             .or_else(|| json["message"].as_str())
+  414 |                             .map(|s| s.to_string())
+  415 |                     })
+  416 |                     .unwrap_or_else(|| format!("HTTP {}", status));
+  417 | 
+  418 |                 println!(
+  419 |                     "[LicenseRust] Dodo deactivation failed: status={}, err={}",
+  420 |                     status, err
+  421 |                 );
+  422 |                 Ok(format!("ERR:dodo:{}", err))
+  423 |             }
+  424 |             Err(e) => {
+  425 |                 println!("[LicenseRust] Dodo deactivate network error: {}", e);
+  426 |                 Ok(format!("ERR:dodo:network:{}", e))
+  427 |             }
+  428 |         }
+  429 |     }
+  430 | 
+  431 |     fn resolve(&mut self, _env: Env, output: Self::Output) -> napi::Result<Self::JsValue> {
+  432 |         Ok(output)
+  433 |     }
+  434 | }
+  435 | 
+  436 | /// Deactivates a Dodo Payments license activation instance.
+  437 | ///
+  438 | /// `instance_id` — the activation instance ID (e.g. "lki_xxx") returned at activation time.
+  439 | /// This is stored in the encrypted license file and passed here to free the slot.
+  440 | ///
+  441 | /// Returns a Promise resolving to "OK" or "ERR:dodo:<reason>".
+  442 | /// Network errors return "ERR:dodo:network:..." — callers should still remove the local license
+  443 | /// file even on network failure (fail-safe: local removal always happens).
+  444 | #[napi]
+  445 | pub fn deactivate_dodo_key(
+  446 |     license_key: String,
+  447 |     instance_id: String,
+  448 | ) -> AsyncTask<DeactivateDodoTask> {
+  449 |     AsyncTask::new(DeactivateDodoTask {
+  450 |         license_key,
+  451 |         instance_id,
+  452 |     })
+  453 | }
+  454 | 
+  455 | // ─── Helpers ─────────────────────────────────────────────────────────────────
+  456 | 
+  457 | fn hostname_fallback() -> String {
+  458 |     std::env::var("COMPUTERNAME")
+  459 |         .or_else(|_| std::env::var("HOSTNAME"))
+  460 |         .unwrap_or_else(|_| {
+  461 |             // Last resort: read /etc/hostname on Unix
+  462 |             std::fs::read_to_string("/etc/hostname")
+  463 |                 .map(|s| s.trim().to_string())
+  464 |                 .unwrap_or_else(|_| "unknown-device".to_string())
+  465 |         })
+  466 | }
+
+===== FILE: native-module/src/microphone.rs | total lines: 474 =====
+    1 | // Microphone Capture - Lock-Free Real-Time Compliant
+    2 | //
+    3 | // Architecture:
+    4 | // 1. CPAL callback: ONLY pushes to lock-free ring buffer
+    5 | // 2. No mutexes, allocations, or DSP in callback
+    6 | // 3. Background thread: drains buffer, resamples, emits to JS
+    7 | 
+    8 | use anyhow::Result;
+    9 | use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+   10 | use cpal::{SampleFormat, Stream};
+   11 | use ringbuf::{
+   12 |     traits::{Producer, Split},
+   13 |     HeapCons, HeapProd, HeapRb,
+   14 | };
+   15 | use std::sync::atomic::{AtomicBool, Ordering};
+   16 | use std::sync::Arc;
+   17 | use std::sync::{Condvar, Mutex};
+   18 | 
+   19 | use crate::audio_config::RING_BUFFER_SAMPLES;
+   20 | 
+   21 | /// List available input devices
+   22 | pub fn list_input_devices() -> Result<Vec<(String, String)>> {
+   23 |     let host = cpal::default_host();
+   24 |     let mut list = Vec::new();
+   25 |     list.push(("default".to_string(), "Default Microphone".to_string()));
+   26 | 
+   27 |     if let Ok(devices) = host.input_devices() {
+   28 |         for device in devices {
+   29 |             if let Ok(name) = device.name() {
+   30 |                 list.push((name.clone(), name));
+   31 |             }
+   32 |         }
+   33 |     }
+   34 |     Ok(list)
+   35 | }
+   36 | 
+   37 | /// Normalize a cpal device name for fuzzy matching across plug/unplug cycles
+   38 | /// where the OS may renumber the device or use a different unicode dash.
+   39 | /// Examples handled:
+   40 | ///   "(2- USB Audio Device)" → "usb audio device"
+   41 | ///   "AirPods Pro – Hands-Free" → "airpods pro - hands-free"  (en-dash → hyphen)
+   42 | ///   "  AirPods Pro  " → "airpods pro"
+   43 | fn normalize_device_name(s: &str) -> String {
+   44 |     let stripped = s
+   45 |         .trim()
+   46 |         // Strip the WASAPI "(N- " or "(NN- " index prefix that cpal sometimes
+   47 |         // includes. The trailing close-paren is left in the suffix to compare.
+   48 |         .trim_start_matches(|c: char| c == '(' || c.is_ascii_digit() || c == '-' || c == ' ')
+   49 |         .trim_end_matches(|c: char| c == ')' || c == ' ');
+   50 |     // Replace common unicode dashes with ASCII hyphen so en-dash / em-dash / minus
+   51 |     // all collapse to the same character.
+   52 |     stripped
+   53 |         .chars()
+   54 |         .map(|c| match c {
+   55 |             '\u{2013}' | '\u{2014}' | '\u{2212}' => '-',
+   56 |             other => other,
+   57 |         })
+   58 |         .collect::<String>()
+   59 |         .to_lowercase()
+   60 | }
+   61 | 
+   62 | fn resolve_input_device(host: &cpal::Host, device_id: Option<&str>) -> Result<cpal::Device> {
+   63 |     let requested_id = device_id
+   64 |         .map(str::trim)
+   65 |         .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case("default"));
+   66 | 
+   67 |     if let Some(requested_id) = requested_id {
+   68 |         let normalized_request = normalize_device_name(requested_id);
+   69 |         // Tier each candidate so we pick the best match without borrow-juggling
+   70 |         // the cpal::Device handles. 0 = exact, 1 = case-insensitive, 2 = fuzzy.
+   71 |         let mut best: Option<(u8, cpal::Device, String)> = None;
+   72 |         let mut available_devices = Vec::new();
+   73 | 
+   74 |         for device in host.input_devices()? {
+   75 |             let name = device
+   76 |                 .name()
+   77 |                 .unwrap_or_else(|_| "<unknown input>".to_string());
+   78 | 
+   79 |             let tier = if name == requested_id {
+   80 |                 Some(0u8)
+   81 |             } else if name.eq_ignore_ascii_case(requested_id) {
+   82 |                 Some(1u8)
+   83 |             } else if normalize_device_name(&name) == normalized_request {
+   84 |                 Some(2u8)
+   85 |             } else {
+   86 |                 None
+   87 |             };
+   88 | 
+   89 |             available_devices.push(name.clone());
+   90 | 
+   91 |             if let Some(t) = tier {
+   92 |                 if best.as_ref().map(|(bt, _, _)| t < *bt).unwrap_or(true) {
+   93 |                     best = Some((t, device, name));
+   94 |                     if t == 0 {
+   95 |                         // Exact match — short-circuit, no need to keep enumerating.
+   96 |                         break;
+   97 |                     }
+   98 |                 }
+   99 |             }
+  100 |         }
+  101 | 
+  102 |         if let Some((tier, device, matched_name)) = best {
+  103 |             let label = match tier {
+  104 |                 0 => "exact",
+  105 |                 1 => "case-insensitive",
+  106 |                 _ => "fuzzy",
+  107 |             };
+  108 |             println!(
+  109 |                 "[Microphone] Using {} match for input device: requested='{}' matched='{}'",
+  110 |                 label, requested_id, matched_name
+  111 |             );
+  112 |             return Ok(device);
+  113 |         }
+  114 | 
+  115 |         return Err(anyhow::anyhow!(
+  116 |             "Input device '{}' not found. Available devices: {}",
+  117 |             requested_id,
+  118 |             available_devices.join(", ")
+  119 |         ));
+  120 |     }
+  121 | 
+  122 |     host.default_input_device()
+  123 |         .ok_or_else(|| anyhow::anyhow!("No input device found"))
+  124 | }
+  125 | 
+  126 | /// Lock-free microphone stream
+  127 | ///
+  128 | /// Callback pushes raw f32 samples to ring buffer.
+  129 | /// Consumer is polled by DSP thread.
+  130 | pub struct MicrophoneStream {
+  131 |     stream: Option<Stream>,
+  132 |     consumer: Option<HeapCons<f32>>,
+  133 |     sample_rate: u32,
+  134 |     is_running: Arc<AtomicBool>,
+  135 |     /// Condvar for DSP thread to wait on audio data
+  136 |     data_ready: Arc<(Mutex<bool>, Condvar)>,
+  137 |     /// Set by the cpal err_fn (audio callback thread) when a device error
+  138 |     /// fires. Polled by the DSP thread so the error can be surfaced to JS.
+  139 |     /// Without this, USB-mic-unplug or device-reset events were logged to
+  140 |     /// stderr only and the JS layer never learned that capture had stopped
+  141 |     /// producing samples.
+  142 |     err_signal: Arc<Mutex<Option<String>>>,
+  143 | }
+  144 | 
+  145 | /// Pick a usable `SupportedStreamConfig` for the given device.
+  146 | ///
+  147 | /// The device's "default" config is what cpal reports as the OS-recommended
+  148 | /// format — but on some hardware it lands on a SampleFormat we don't support
+  149 | /// in `build_input_stream` (we handle F32/I16/I32 only). Common offenders:
+  150 | /// some Bluetooth HFP profiles report U16, some pro audio interfaces return
+  151 | /// F64, and a few USB cards return formats cpal exposes but no STT pipeline
+  152 | /// downstream can consume. Pre-fix, this caused a hard failure at meeting
+  153 | /// start with a "Unsupported sample format" error instead of just picking a
+  154 | /// usable config the device also advertises.
+  155 | ///
+  156 | /// Strategy: try the default first (it's usually best). If unsupported,
+  157 | /// enumerate `supported_input_configs()`, prefer F32 (lossless, what our
+  158 | /// downstream already expects without conversion), then I16 (universal),
+  159 | /// then I32 (rare on input). For each candidate format we pick the highest
+  160 | /// sample rate it supports up to 48kHz (the rate STT providers natively
+  161 | /// accept).
+  162 | fn pick_supported_config(device: &cpal::Device) -> Result<cpal::SupportedStreamConfig> {
+  163 |     let default_cfg = device
+  164 |         .default_input_config()
+  165 |         .map_err(|e| anyhow::anyhow!("Failed to get default input config: {}", e))?;
+  166 | 
+  167 |     if matches!(
+  168 |         default_cfg.sample_format(),
+  169 |         SampleFormat::F32 | SampleFormat::I16 | SampleFormat::I32
+  170 |     ) {
+  171 |         return Ok(default_cfg);
+  172 |     }
+  173 | 
+  174 |     println!(
+  175 |         "[Microphone] Default config has unsupported format ({:?}); negotiating from supported_input_configs()...",
+  176 |         default_cfg.sample_format()
+  177 |     );
+  178 | 
+  179 |     let configs: Vec<_> = device
+  180 |         .supported_input_configs()
+  181 |         .map_err(|e| anyhow::anyhow!("supported_input_configs failed: {}", e))?
+  182 |         .collect();
+  183 | 
+  184 |     // Preference order: F32 first (no resample loss), then I16, then I32.
+  185 |     for preferred in [SampleFormat::F32, SampleFormat::I16, SampleFormat::I32] {
+  186 |         if let Some(range) = configs
+  187 |             .iter()
+  188 |             .find(|r| r.sample_format() == preferred)
+  189 |         {
+  190 |             // Clamp to 48kHz max; STT expects 48k or below.
+  191 |             let target_rate = range
+  192 |                 .max_sample_rate()
+  193 |                 .0
+  194 |                 .min(48_000)
+  195 |                 .max(range.min_sample_rate().0);
+  196 |             let cfg = range
+  197 |                 .clone()
+  198 |                 .with_sample_rate(cpal::SampleRate(target_rate));
+  199 |             println!(
+  200 |                 "[Microphone] Negotiated fallback config: {}Hz, {}ch, {:?}",
+  201 |                 cfg.sample_rate().0,
+  202 |                 cfg.channels(),
+  203 |                 cfg.sample_format()
+  204 |             );
+  205 |             return Ok(cfg);
+  206 |         }
+  207 |     }
+  208 | 
+  209 |     Err(anyhow::anyhow!(
+  210 |         "Microphone exposes no supported format (need F32/I16/I32). Default was {:?}.",
+  211 |         default_cfg.sample_format()
+  212 |     ))
+  213 | }
+  214 | 
+  215 | impl MicrophoneStream {
+  216 |     pub fn new(device_id: Option<String>) -> Result<Self> {
+  217 |         let host = cpal::default_host();
+  218 |         let device = resolve_input_device(&host, device_id.as_deref())?;
+  219 | 
+  220 |         let config = pick_supported_config(&device)?;
+  221 | 
+  222 |         let sample_rate = config.sample_rate().0;
+  223 |         let channels = config.channels() as usize;
+  224 | 
+  225 |         println!(
+  226 |             "[Microphone] Device: {}, Rate: {}Hz, Channels: {}, Format: {:?}",
+  227 |             device.name().unwrap_or_default(),
+  228 |             sample_rate,
+  229 |             channels,
+  230 |             config.sample_format()
+  231 |         );
+  232 | 
+  233 |         // Create lock-free SPSC ring buffer
+  234 |         let rb = HeapRb::<f32>::new(RING_BUFFER_SAMPLES);
+  235 |         let (producer, consumer) = rb.split();
+  236 | 
+  237 |         let is_running = Arc::new(AtomicBool::new(false));
+  238 |         let is_running_clone = is_running.clone();
+  239 | 
+  240 |         // Shared Condvar for DSP thread wakeup
+  241 |         let data_ready = Arc::new((Mutex::new(false), Condvar::new()));
+  242 |         let data_ready_clone = data_ready.clone();
+  243 | 
+  244 |         let err_signal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+  245 |         let err_signal_clone = err_signal.clone();
+  246 | 
+  247 |         // Build the stream with minimal callback
+  248 |         let stream = build_input_stream(
+  249 |             &device,
+  250 |             &config,
+  251 |             producer,
+  252 |             channels,
+  253 |             is_running_clone,
+  254 |             data_ready_clone,
+  255 |             err_signal_clone,
+  256 |         )?;
+  257 | 
+  258 |         Ok(Self {
+  259 |             stream: Some(stream),
+  260 |             consumer: Some(consumer),
+  261 |             sample_rate,
+  262 |             is_running,
+  263 |             data_ready,
+  264 |             err_signal,
+  265 |         })
+  266 |     }
+  267 | 
+  268 |     /// Start capturing audio
+  269 |     pub fn play(&self) -> Result<()> {
+  270 |         if let Some(ref stream) = self.stream {
+  271 |             stream
+  272 |                 .play()
+  273 |                 .map_err(|e| anyhow::anyhow!("Failed to start stream: {}", e))?;
+  274 |             self.is_running.store(true, Ordering::SeqCst);
+  275 |             println!("[Microphone] Stream started");
+  276 |         }
+  277 |         Ok(())
+  278 |     }
+  279 | 
+  280 |     /// Pause capturing
+  281 |     pub fn pause(&self) -> Result<()> {
+  282 |         if let Some(ref stream) = self.stream {
+  283 |             stream
+  284 |                 .pause()
+  285 |                 .map_err(|e| anyhow::anyhow!("Failed to pause stream: {}", e))?;
+  286 |             self.is_running.store(false, Ordering::SeqCst);
+  287 |             println!("[Microphone] Stream paused");
+  288 |         }
+  289 |         Ok(())
+  290 |     }
+  291 | 
+  292 |     /// Get the input sample rate
+  293 |     pub fn sample_rate(&self) -> u32 {
+  294 |         self.sample_rate
+  295 |     }
+  296 | 
+  297 |     /// Take ownership of the consumer for the DSP thread
+  298 |     pub fn take_consumer(&mut self) -> Option<HeapCons<f32>> {
+  299 |         self.consumer.take()
+  300 |     }
+  301 | 
+  302 |     /// Check if stream is running
+  303 |     pub fn is_running(&self) -> bool {
+  304 |         self.is_running.load(Ordering::SeqCst)
+  305 |     }
+  306 | 
+  307 |     /// Get the Condvar for DSP thread to wait on audio data
+  308 |     pub fn data_ready_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+  309 |         self.data_ready.clone()
+  310 |     }
+  311 | 
+  312 |     /// Hand the DSP thread a clone of the err-signal cell so it can poll
+  313 |     /// for callback-thread errors and report them to JS.
+  314 |     pub fn err_signal(&self) -> Arc<Mutex<Option<String>>> {
+  315 |         self.err_signal.clone()
+  316 |     }
+  317 | }
+  318 | 
+  319 | /// Build input stream with lock-free callback
+  320 | ///
+  321 | /// The callback ONLY pushes to the ring buffer.
+  322 | /// No mutexes, allocations, or DSP.
+  323 | fn build_input_stream(
+  324 |     device: &cpal::Device,
+  325 |     config: &cpal::SupportedStreamConfig,
+  326 |     mut producer: HeapProd<f32>,
+  327 |     channels: usize,
+  328 |     is_running: Arc<AtomicBool>,
+  329 |     data_ready: Arc<(Mutex<bool>, Condvar)>,
+  330 |     err_signal: Arc<Mutex<Option<String>>>,
+  331 | ) -> Result<Stream> {
+  332 |     let err_fn = move |err: cpal::StreamError| {
+  333 |         let msg = format!("{}", err);
+  334 |         eprintln!("[Microphone] Stream error: {}", msg);
+  335 |         // Publish error to err_signal so the DSP thread can forward to JS.
+  336 |         // First-error-wins; subsequent errors are dropped to avoid log spam.
+  337 |         if let Ok(mut slot) = err_signal.lock() {
+  338 |             if slot.is_none() {
+  339 |                 *slot = Some(msg);
+  340 |             }
+  341 |         }
+  342 |     };
+  343 | 
+  344 |     let stream = match config.sample_format() {
+  345 |         SampleFormat::F32 => {
+  346 |             let data_ready_f32 = data_ready.clone();
+  347 |             device.build_input_stream(
+  348 |                 &config.clone().into(),
+  349 |                 move |data: &[f32], _: &cpal::InputCallbackInfo| {
+  350 |                     if !is_running.load(Ordering::Relaxed) {
+  351 |                         return;
+  352 |                     }
+  353 |                     // REAL-TIME SAFE: Only lock-free push
+  354 |                     if channels > 1 {
+  355 |                         for chunk in data.chunks(channels) {
+  356 |                             let _ = producer.try_push(chunk[0]);
+  357 |                         }
+  358 |                     } else {
+  359 |                         let _ = producer.push_slice(data);
+  360 |                     }
+  361 |                     // Signal DSP thread
+  362 |                     let (lock, cvar) = &*data_ready_f32;
+  363 |                     if let Ok(mut ready) = lock.lock() {
+  364 |                         *ready = true;
+  365 |                         cvar.notify_one();
+  366 |                     }
+  367 |                 },
+  368 |                 err_fn,
+  369 |                 None,
+  370 |             )?
+  371 |         }
+  372 |         SampleFormat::I16 => {
+  373 |             let data_ready_i16 = data_ready.clone();
+  374 |             device.build_input_stream(
+  375 |                 &config.clone().into(),
+  376 |                 move |data: &[i16], _: &cpal::InputCallbackInfo| {
+  377 |                     if !is_running.load(Ordering::Relaxed) {
+  378 |                         return;
+  379 |                     }
+  380 |                     // REAL-TIME SAFE: Convert and push
+  381 |                     if channels > 1 {
+  382 |                         for chunk in data.chunks(channels) {
+  383 |                             let sample = chunk[0] as f32 / 32768.0;
+  384 |                             let _ = producer.try_push(sample);
+  385 |                         }
+  386 |                     } else {
+  387 |                         for &sample in data {
+  388 |                             let _ = producer.try_push(sample as f32 / 32768.0);
+  389 |                         }
+  390 |                     }
+  391 |                     // Signal DSP thread
+  392 |                     let (lock, cvar) = &*data_ready_i16;
+  393 |                     if let Ok(mut ready) = lock.lock() {
+  394 |                         *ready = true;
+  395 |                         cvar.notify_one();
+  396 |                     }
+  397 |                 },
+  398 |                 err_fn,
+  399 |                 None,
+  400 |             )?
+  401 |         }
+  402 |         SampleFormat::I32 => {
+  403 |             let data_ready_i32 = data_ready;
+  404 |             device.build_input_stream(
+  405 |                 &config.clone().into(),
+  406 |                 move |data: &[i32], _: &cpal::InputCallbackInfo| {
+  407 |                     if !is_running.load(Ordering::Relaxed) {
+  408 |                         return;
+  409 |                     }
+  410 |                     // REAL-TIME SAFE: Convert and push
+  411 |                     if channels > 1 {
+  412 |                         for chunk in data.chunks(channels) {
+  413 |                             let sample = chunk[0] as f32 / 2147483648.0;
+  414 |                             let _ = producer.try_push(sample);
+  415 |                         }
+  416 |                     } else {
+  417 |                         for &sample in data {
+  418 |                             let _ = producer.try_push(sample as f32 / 2147483648.0);
+  419 |                         }
+  420 |                     }
+  421 |                     // Signal DSP thread
+  422 |                     let (lock, cvar) = &*data_ready_i32;
+  423 |                     if let Ok(mut ready) = lock.lock() {
+  424 |                         *ready = true;
+  425 |                         cvar.notify_one();
+  426 |                     }
+  427 |                 },
+  428 |                 err_fn,
+  429 |                 None,
+  430 |             )?
+  431 |         }
+  432 |         format => {
+  433 |             return Err(anyhow::anyhow!("Unsupported sample format: {:?}", format));
+  434 |         }
+  435 |     };
+  436 | 
+  437 |     Ok(stream)
+  438 | }
+  439 | 
+  440 | impl Drop for MicrophoneStream {
+  441 |     fn drop(&mut self) {
+  442 |         self.is_running.store(false, Ordering::SeqCst);
+  443 |         // Stream will be dropped and stopped automatically
+  444 |     }
+  445 | }
+  446 | 
+  447 | #[cfg(test)]
+  448 | mod tests {
+  449 |     use super::normalize_device_name;
+  450 | 
+  451 |     #[test]
+  452 |     fn normalize_strips_wasapi_index_prefix() {
+  453 |         // cpal on Windows often returns "(2- USB Audio Device)" or similar.
+  454 |         assert_eq!(normalize_device_name("(2- USB Audio Device)"), "usb audio device");
+  455 |         assert_eq!(normalize_device_name("(15- Microphone)"), "microphone");
+  456 |     }
+  457 | 
+  458 |     #[test]
+  459 |     fn normalize_collapses_unicode_dashes() {
+  460 |         assert_eq!(normalize_device_name("AirPods Pro – Hands-Free"), "airpods pro - hands-free");
+  461 |         assert_eq!(normalize_device_name("AirPods Pro — Hands-Free"), "airpods pro - hands-free");
+  462 |     }
+  463 | 
+  464 |     #[test]
+  465 |     fn normalize_trims_and_lowercases() {
+  466 |         assert_eq!(normalize_device_name("  AirPods Pro  "), "airpods pro");
+  467 |         assert_eq!(normalize_device_name("AIRPODS PRO"), "airpods pro");
+  468 |     }
+  469 | 
+  470 |     #[test]
+  471 |     fn normalize_idempotent_on_clean_name() {
+  472 |         assert_eq!(normalize_device_name("built-in microphone"), "built-in microphone");
+  473 |     }
+  474 | }
+
+===== FILE: native-module/src/resampler.rs | total lines: 77 =====
+    1 | use anyhow::Result;
+    2 | use rubato::{FftFixedIn, Resampler as RubatoResampler};
+    3 | 
+    4 | /// High-quality resampler using rubato (polyphase FIR with sinc interpolation)
+    5 | /// Converts f32 audio from input sample rate to 16kHz i16 output
+    6 | pub struct Resampler {
+    7 |     resampler: FftFixedIn<f32>,
+    8 |     input_buffer: Vec<Vec<f32>>,
+    9 |     output_buffer: Vec<Vec<f32>>,
+   10 | }
+   11 | 
+   12 | impl Resampler {
+   13 |     pub fn new(input_sample_rate: f64) -> Result<Self> {
+   14 |         let output_sample_rate = 16000.0;
+   15 |         
+   16 |         println!("[Resampler] Created: {}Hz -> {}Hz (high-quality rubato)", 
+   17 |                  input_sample_rate, output_sample_rate);
+   18 |         
+   19 |         // FftFixedIn: Fixed input chunk size, variable output size
+   20 |         // This is ideal for streaming from a microphone tap that delivers fixed-size buffers
+   21 |         let resampler = FftFixedIn::<f32>::new(
+   22 |             input_sample_rate as usize,
+   23 |             output_sample_rate as usize,
+   24 |             1024,  // chunk size (internal buffer)
+   25 |             2,     // sub-chunks for better quality
+   26 |             1,     // mono
+   27 |         ).map_err(|e| anyhow::anyhow!("Failed to create resampler: {}", e))?;
+   28 |         
+   29 |         Ok(Self {
+   30 |             resampler,
+   31 |             input_buffer: vec![Vec::new()],
+   32 |             output_buffer: vec![Vec::new()],
+   33 |         })
+   34 |     }
+   35 | 
+   36 |     /// Resample f32 audio data to i16 at 16kHz using high-quality algorithm
+   37 |     pub fn resample(&mut self, input_data: &[f32]) -> Result<Vec<i16>> {
+   38 |         if input_data.is_empty() {
+   39 |             return Ok(Vec::new());
+   40 |         }
+   41 | 
+   42 |         // Add new input to our buffer (mono, so channel 0)
+   43 |         self.input_buffer[0].extend_from_slice(input_data);
+   44 |         
+   45 |         let mut output_samples = Vec::new();
+   46 |         
+   47 |         // Process complete chunks
+   48 |         let frames_needed = self.resampler.input_frames_next();
+   49 |         
+   50 |         while self.input_buffer[0].len() >= frames_needed {
+   51 |             // Take exactly the frames we need
+   52 |             let chunk: Vec<f32> = self.input_buffer[0].drain(0..frames_needed).collect();
+   53 |             let input_chunk = vec![chunk];
+   54 |             
+   55 |             // Resize output buffer
+   56 |             let output_frames = self.resampler.output_frames_next();
+   57 |             self.output_buffer[0].resize(output_frames, 0.0);
+   58 |             
+   59 |             // Process
+   60 |             match self.resampler.process_into_buffer(&input_chunk, &mut self.output_buffer, None) {
+   61 |                 Ok((_, out_len)) => {
+   62 |                     // Convert f32 [-1.0, 1.0] to i16
+   63 |                     for i in 0..out_len {
+   64 |                         let sample = self.output_buffer[0][i];
+   65 |                         let scaled = (sample * 32767.0).clamp(-32768.0, 32767.0);
+   66 |                         output_samples.push(scaled as i16);
+   67 |                     }
+   68 |                 }
+   69 |                 Err(e) => {
+   70 |                     println!("[Resampler] Process error: {}", e);
+   71 |                 }
+   72 |             }
+   73 |         }
+   74 |         
+   75 |         Ok(output_samples)
+   76 |     }
+   77 | }
+
+===== FILE: native-module/src/silence_suppression.rs | total lines: 446 =====
+    1 | // Silence Suppression for Streaming STT - Low Latency Optimized
+    2 | //
+    3 | // TWO-STAGE GATING:
+    4 | // 1. RMS volume check (fast, catches obvious silence)
+    5 | // 2. WebRTC VAD (ML-based, rejects non-speech noise like typing/dogs)
+    6 | // Only if BOTH pass do we open the gate. This eliminates false triggers.
+    7 | //
+    8 | // DESIGN PRINCIPLES:
+    9 | // 1. Google STT requires timing continuity - never send gaps
+   10 | // 2. During silence, send keepalive frames every 100ms
+   11 | // 3. During speech, send ALL frames immediately with NO delay
+   12 | // 4. Hangover is for cost savings only, NOT for first-word accuracy
+   13 | //
+   14 | // LATENCY BUDGET:
+   15 | // - Speech onset: 0ms delay (immediate)
+   16 | // - Hangover: Only affects AFTER speech ends (no latency impact)
+   17 | 
+   18 | use std::time::{Duration, Instant};
+   19 | use webrtc_vad::{SampleRate as VadSampleRate, Vad, VadMode};
+   20 | 
+   21 | /// Configuration for silence suppression
+   22 | /// Optimized for low latency with adaptive threshold
+   23 | pub struct SilenceSuppressionConfig {
+   24 |     /// Initial RMS threshold for speech detection (i16 scale: 0-32767)
+   25 |     /// Acts as starting value; adaptive tracking adjusts this over time.
+   26 |     pub speech_threshold_rms: f32,
+   27 | 
+   28 |     /// Duration to continue sending full audio after speech ends
+   29 |     /// This does NOT add latency - only affects when we switch to keepalives
+   30 |     pub speech_hangover: Duration,
+   31 | 
+   32 |     /// How often to send a keepalive frame during silence
+   33 |     pub silence_keepalive_interval: Duration,
+   34 | 
+   35 |     /// Multiplier above the noise floor EMA to detect speech (default: 3.0)
+   36 |     pub adaptive_multiplier: f32,
+   37 | 
+   38 |     /// Minimum floor for the adaptive threshold (prevents false triggers in dead silence)
+   39 |     pub adaptive_min_floor: f32,
+   40 | 
+   41 |     /// EMA smoothing factor (0..1). Lower = slower adaptation. Default 0.02.
+   42 |     pub ema_alpha: f32,
+   43 | 
+   44 |     /// Native sample rate of the audio being processed (e.g. 48000)
+   45 |     /// Used to calculate decimation ratio for 16kHz VAD input.
+   46 |     pub native_sample_rate: u32,
+   47 | 
+   48 |     /// Whether to use ML-based WebRTC VAD in addition to the RMS volume gate.
+   49 |     pub use_vad: bool,
+   50 | 
+   51 |     /// The strictness level of the WebRTC VAD models.
+   52 |     pub vad_mode: VadMode,
+   53 | }
+   54 | 
+   55 | impl Default for SilenceSuppressionConfig {
+   56 |     fn default() -> Self {
+   57 |         Self {
+   58 |             speech_threshold_rms: 100.0,
+   59 |             speech_hangover: Duration::from_millis(200),
+   60 |             silence_keepalive_interval: Duration::from_millis(100),
+   61 |             adaptive_multiplier: 3.0,
+   62 |             adaptive_min_floor: 20.0,
+   63 |             ema_alpha: 0.02,
+   64 |             native_sample_rate: 48000,
+   65 |             use_vad: true,
+   66 |             vad_mode: VadMode::Quality,
+   67 |         }
+   68 |     }
+   69 | }
+   70 | 
+   71 | impl SilenceSuppressionConfig {
+   72 |     /// Create config for system audio (very permissive - system audio is quieter).
+   73 |     /// Disables VAD because system audio (e.g., YouTube, games) often contains non-human
+   74 |     /// sounds which the ML VAD model rigidly suppresses, breaking the STT pipeline (#127).
+   75 |     pub fn for_system_audio() -> Self {
+   76 |         Self {
+   77 |             speech_threshold_rms: 30.0,
+   78 |             speech_hangover: Duration::from_millis(600), // increased from 300ms to preserve context across brief pauses
+   79 |             silence_keepalive_interval: Duration::from_millis(100),
+   80 |             adaptive_multiplier: 3.0,
+   81 |             adaptive_min_floor: 10.0,
+   82 |             ema_alpha: 0.02,
+   83 |             native_sample_rate: 48000,
+   84 |             use_vad: false,
+   85 |             vad_mode: VadMode::Quality, // ignored when use_vad is false
+   86 |         }
+   87 |     }
+   88 | 
+   89 |     /// Create config for microphone (standard).
+   90 |     /// Uses Normal VAD mode instead of Aggressive because built-in microphones with heavy
+   91 |     /// hardware DSP (like macOS Apple Silicon) sound "unnatural" to strict models (#128).
+   92 |     pub fn for_microphone() -> Self {
+   93 |         Self {
+   94 |             speech_threshold_rms: 100.0,
+   95 |             speech_hangover: Duration::from_millis(500), // increased from 150ms to prevent clipping trailing consonants (s, t, etc)
+   96 |             silence_keepalive_interval: Duration::from_millis(100),
+   97 |             adaptive_multiplier: 3.0,
+   98 |             adaptive_min_floor: 20.0,
+   99 |             ema_alpha: 0.02,
+  100 |             native_sample_rate: 48000,
+  101 |             use_vad: true,
+  102 |             vad_mode: VadMode::Quality,
+  103 |         }
+  104 |     }
+  105 | }
+  106 | 
+  107 | /// Silence suppression state machine with adaptive threshold + WebRTC VAD
+  108 | pub struct SilenceSuppressor {
+  109 |     config: SilenceSuppressionConfig,
+  110 |     state: SuppressionState,
+  111 |     last_speech_time: Instant,
+  112 |     last_keepalive_time: Instant,
+  113 |     frames_sent: u64,
+  114 |     frames_suppressed: u64,
+  115 |     /// Exponential moving average of ambient noise floor RMS
+  116 |     noise_floor_ema: f32,
+  117 |     /// Current adaptive speech threshold
+  118 |     adaptive_threshold: f32,
+  119 |     /// Tracks whether we were speaking in the previous frame (for edge detection)
+  120 |     was_speaking: bool,
+  121 |     /// WebRTC Voice Activity Detector (ML-based, 16kHz)
+  122 |     vad: Vad,
+  123 |     /// Decimation factor: native_sample_rate / 16000 (may be non-integer, e.g. 44100/16000 = 2.75625)
+  124 |     decimation_factor: f64,
+  125 |     /// Reusable buffer for decimated 16kHz samples (avoids allocation per frame)
+  126 |     vad_buf: Vec<i16>,
+  127 | }
+  128 | 
+  129 | #[derive(Debug, Clone, Copy, PartialEq)]
+  130 | enum SuppressionState {
+  131 |     Active,     // Speech detected, send everything
+  132 |     Hangover,   // Speech ended recently, still sending
+  133 |     Suppressed, // Confirmed silence, send keepalives only
+  134 | }
+  135 | 
+  136 | /// Result of processing a frame
+  137 | #[derive(Debug, Clone)]
+  138 | pub enum FrameAction {
+  139 |     /// Send this frame to STT
+  140 |     Send(Vec<i16>),
+  141 |     /// Replace with silence keepalive frame
+  142 |     SendSilence,
+  143 |     /// Suppress this frame (timing maintained by keepalives)
+  144 |     Suppress,
+  145 | }
+  146 | 
+  147 | impl SilenceSuppressor {
+  148 |     pub fn new(config: SilenceSuppressionConfig) -> Self {
+  149 |         let now = Instant::now();
+  150 |         let initial_threshold = config.speech_threshold_rms;
+  151 |         let decimation_factor = config.native_sample_rate as f64 / 16000.0;
+  152 | 
+  153 |         // Reconstruct the VadMode variant to avoid partially moving `config` (since VadMode isn't Copy)
+  154 |         let mode_clone = match &config.vad_mode {
+  155 |             VadMode::Quality => VadMode::Quality,
+  156 |             VadMode::LowBitrate => VadMode::LowBitrate,
+  157 |             VadMode::Aggressive => VadMode::Aggressive,
+  158 |             VadMode::VeryAggressive => VadMode::VeryAggressive,
+  159 |         };
+  160 | 
+  161 |         let vad_mode_str = match &config.vad_mode {
+  162 |             VadMode::Quality => "Quality",
+  163 |             VadMode::LowBitrate => "LowBitrate",
+  164 |             VadMode::Aggressive => "Aggressive",
+  165 |             VadMode::VeryAggressive => "VeryAggressive",
+  166 |         };
+  167 | 
+  168 |         let vad = Vad::new_with_rate_and_mode(VadSampleRate::Rate16kHz, mode_clone);
+  169 | 
+  170 |         println!(
+  171 |             "[SilenceSuppressor] Created: threshold={} (adaptive), hangover={}ms, \
+  172 |              keepalive={}ms, native_rate={}Hz, decimation={:.2}x, use_vad={}, VAD_mode={}",
+  173 |             config.speech_threshold_rms,
+  174 |             config.speech_hangover.as_millis(),
+  175 |             config.silence_keepalive_interval.as_millis(),
+  176 |             config.native_sample_rate,
+  177 |             decimation_factor,
+  178 |             config.use_vad,
+  179 |             vad_mode_str,
+  180 |         );
+  181 | 
+  182 |         Self {
+  183 |             noise_floor_ema: config.adaptive_min_floor,
+  184 |             adaptive_threshold: initial_threshold,
+  185 |             vad_buf: Vec::with_capacity(480), // Max VAD frame size at 16kHz (30ms)
+  186 |             decimation_factor,
+  187 |             vad,
+  188 |             config,
+  189 |             state: SuppressionState::Suppressed, // MUST start suppressed to avoid false speech_ended on startup
+  190 |             last_speech_time: now,
+  191 |             last_keepalive_time: now,
+  192 |             frames_sent: 0,
+  193 |             frames_suppressed: 0,
+  194 |             was_speaking: false, // Prevents false edge detection immediately after init
+  195 |         }
+  196 |     }
+  197 | 
+  198 |     /// Process a frame and determine what to do with it.
+  199 |     /// Returns (FrameAction, speech_just_ended)
+  200 |     /// `speech_just_ended` is true on the exact frame where speech transitions to silence.
+  201 |     /// CRITICAL: Speech frames are NEVER delayed.
+  202 |     ///
+  203 |     /// The frame can be at ANY native sample rate. Internally, we decimate
+  204 |     /// to 16kHz for the WebRTC VAD check only.
+  205 |     pub fn process(&mut self, frame: &[i16]) -> (FrameAction, bool) {
+  206 |         let now = Instant::now();
+  207 |         let rms = calculate_rms(frame);
+  208 | 
+  209 |         // ── TWO-STAGE GATE ──────────────────────────────────────────────
+  210 |         // Stage 1: Fast RMS check (rejects obvious silence cheaply)
+  211 |         // Stage 2: WebRTC VAD (rejects non-speech noise: typing, dogs, fans)
+  212 |         let has_speech = if rms >= self.adaptive_threshold {
+  213 |             if self.config.use_vad {
+  214 |                 // Stage 2: Decimate to 16kHz and run ML-based voice detection
+  215 |                 self.is_voice(frame)
+  216 |             } else {
+  217 |                 // RMS is high enough and VAD is disabled (e.g. system audio)
+  218 |                 true
+  219 |             }
+  220 |         } else {
+  221 |             false
+  222 |         };
+  223 | 
+  224 |         // ALWAYS check for speech first - immediate response
+  225 |         if has_speech {
+  226 |             self.state = SuppressionState::Active;
+  227 |             self.last_speech_time = now;
+  228 |             self.frames_sent += 1;
+  229 |             self.was_speaking = true;
+  230 |             return (FrameAction::Send(frame.to_vec()), false);
+  231 |         }
+  232 | 
+  233 |         // No speech detected - check state
+  234 |         let mut speech_just_ended = false;
+  235 |         match self.state {
+  236 |             SuppressionState::Active | SuppressionState::Hangover => {
+  237 |                 // Check if hangover period has elapsed
+  238 |                 if now.duration_since(self.last_speech_time) > self.config.speech_hangover {
+  239 |                     self.state = SuppressionState::Suppressed;
+  240 |                     // Detect the edge: was speaking, now suppressed
+  241 |                     if self.was_speaking {
+  242 |                         speech_just_ended = true;
+  243 |                         self.was_speaking = false;
+  244 |                     }
+  245 |                     // Fall through to check keepalive
+  246 |                 } else {
+  247 |                     // Still in hangover - send full frame
+  248 |                     self.state = SuppressionState::Hangover;
+  249 |                     self.frames_sent += 1;
+  250 |                     return (FrameAction::Send(frame.to_vec()), false);
+  251 |                 }
+  252 |             }
+  253 |             SuppressionState::Suppressed => {
+  254 |                 // Already suppressed
+  255 |             }
+  256 |         }
+  257 | 
+  258 |         // In suppressed state - update adaptive noise floor EMA
+  259 |         // Only adapt during confirmed silence to avoid tracking speech levels
+  260 |         let alpha = self.config.ema_alpha;
+  261 |         self.noise_floor_ema = self.noise_floor_ema * (1.0 - alpha) + rms * alpha;
+  262 |         self.adaptive_threshold = (self.noise_floor_ema * self.config.adaptive_multiplier)
+  263 |             .max(self.config.adaptive_min_floor);
+  264 | 
+  265 |         // Check if time for keepalive
+  266 |         if now.duration_since(self.last_keepalive_time) >= self.config.silence_keepalive_interval {
+  267 |             self.last_keepalive_time = now;
+  268 |             self.frames_sent += 1;
+  269 |             (FrameAction::SendSilence, speech_just_ended)
+  270 |         } else {
+  271 |             self.frames_suppressed += 1;
+  272 |             (FrameAction::Suppress, speech_just_ended)
+  273 |         }
+  274 |     }
+  275 | 
+  276 |     /// Decimate the native-rate frame to ~16kHz and run WebRTC VAD.
+  277 |     /// WebRTC VAD requires exactly 160/320/480 samples at 16kHz (10/20/30ms).
+  278 |     /// We dynamically choose the closest valid frame size based on the actual
+  279 |     /// decimated sample count, handling non-integer ratios (e.g. 44.1kHz).
+  280 |     #[inline]
+  281 |     fn is_voice(&mut self, frame: &[i16]) -> bool {
+  282 |         self.vad_buf.clear();
+  283 | 
+  284 |         // Decimate: take samples at 16kHz intervals using floating-point stepping.
+  285 |         // This correctly handles non-integer ratios like 44100/16000 = 2.75625.
+  286 |         let factor = self.decimation_factor;
+  287 |         if factor <= 1.0 {
+  288 |             // Native rate IS 16kHz (or lower) — use frame directly
+  289 |             self.vad_buf.extend_from_slice(frame);
+  290 |         } else {
+  291 |             let mut pos = 0.0_f64;
+  292 |             while (pos as usize) < frame.len() {
+  293 |                 self.vad_buf.push(frame[pos as usize]);
+  294 |                 pos += factor;
+  295 |             }
+  296 |         }
+  297 | 
+  298 |         // WebRTC VAD accepts exactly 160 (10ms), 320 (20ms), or 480 (30ms) samples.
+  299 |         // Pick the largest valid size that fits our decimated data.
+  300 |         let len = self.vad_buf.len();
+  301 |         let target = if len >= 480 {
+  302 |             480
+  303 |         } else if len >= 320 {
+  304 |             320
+  305 |         } else if len >= 160 {
+  306 |             160
+  307 |         } else {
+  308 |             // Frame too small for VAD — fall back to RMS-only
+  309 |             return true;
+  310 |         };
+  311 | 
+  312 |         match self.vad.is_voice_segment(&self.vad_buf[..target]) {
+  313 |             Ok(is_voice) => is_voice,
+  314 |             Err(_) => {
+  315 |                 // On VAD error, fall back to RMS-only (don't block audio)
+  316 |                 true
+  317 |             }
+  318 |         }
+  319 |     }
+  320 | 
+  321 |     /// Get statistics
+  322 |     pub fn stats(&self) -> (u64, u64) {
+  323 |         (self.frames_sent, self.frames_suppressed)
+  324 |     }
+  325 | 
+  326 |     /// Get current state for UI
+  327 |     pub fn is_speech(&self) -> bool {
+  328 |         matches!(
+  329 |             self.state,
+  330 |             SuppressionState::Active | SuppressionState::Hangover
+  331 |         )
+  332 |     }
+  333 | 
+  334 |     /// Get the current adaptive speech threshold
+  335 |     pub fn adaptive_threshold(&self) -> f32 {
+  336 |         self.adaptive_threshold
+  337 |     }
+  338 | 
+  339 |     /// Reset state (e.g., when meeting ends)
+  340 |     pub fn reset(&mut self) {
+  341 |         let now = Instant::now();
+  342 |         self.state = SuppressionState::Suppressed; // Fix: reset to suppressed, same as new()
+  343 |         self.last_speech_time = now;
+  344 |         self.last_keepalive_time = now;
+  345 |         self.noise_floor_ema = self.config.adaptive_min_floor;
+  346 |         self.adaptive_threshold = self.config.speech_threshold_rms;
+  347 |         self.was_speaking = false;
+  348 |     }
+  349 | }
+  350 | 
+  351 | /// Calculate RMS of i16 samples efficiently
+  352 | fn calculate_rms(samples: &[i16]) -> f32 {
+  353 |     if samples.is_empty() {
+  354 |         return 0.0;
+  355 |     }
+  356 | 
+  357 |     // Sample every 4th sample for speed (320/4 = 80 samples is plenty for RMS)
+  358 |     let sum_of_squares: f64 = samples
+  359 |         .iter()
+  360 |         .step_by(4)
+  361 |         .map(|&s| (s as f64) * (s as f64))
+  362 |         .sum();
+  363 | 
+  364 |     let count = (samples.len() + 3) / 4;
+  365 |     (sum_of_squares / count as f64).sqrt() as f32
+  366 | }
+  367 | 
+  368 | /// Generate a silence frame of given size
+  369 | pub fn generate_silence_frame(size: usize) -> Vec<i16> {
+  370 |     vec![0i16; size]
+  371 | }
+  372 | 
+  373 | #[cfg(test)]
+  374 | mod tests {
+  375 |     use super::*;
+  376 | 
+  377 |     #[test]
+  378 |     fn test_speech_immediate() {
+  379 |         let mut suppressor = SilenceSuppressor::new(SilenceSuppressionConfig {
+  380 |             native_sample_rate: 16000, // Use 16kHz for test to avoid decimation issues
+  381 |             ..SilenceSuppressionConfig::default()
+  382 |         });
+  383 | 
+  384 |         // Loud frame should be sent immediately (high amplitude sine-ish wave)
+  385 |         let loud_frame: Vec<i16> = (0..320)
+  386 |             .map(|i| ((i as f32 * 0.1).sin() * 10000.0) as i16)
+  387 |             .collect();
+  388 |         let (action, ended) = suppressor.process(&loud_frame);
+  389 |         assert!(matches!(action, FrameAction::Send(_)));
+  390 |         assert!(!ended, "Speech should not have 'ended' on a loud frame");
+  391 |         assert!(suppressor.is_speech());
+  392 |     }
+  393 | 
+  394 |     #[test]
+  395 |     fn test_silence_keepalive() {
+  396 |         let mut suppressor = SilenceSuppressor::new(SilenceSuppressionConfig {
+  397 |             speech_threshold_rms: 100.0,
+  398 |             speech_hangover: Duration::from_millis(0),
+  399 |             silence_keepalive_interval: Duration::from_millis(50),
+  400 |             adaptive_multiplier: 3.0,
+  401 |             adaptive_min_floor: 20.0,
+  402 |             ema_alpha: 0.02,
+  403 |             native_sample_rate: 16000,
+  404 |             use_vad: true,
+  405 |             vad_mode: VadMode::Quality,
+  406 |         });
+  407 | 
+  408 |         let silent_frame: Vec<i16> = vec![0; 320];
+  409 |         let (action, _ended) = suppressor.process(&silent_frame);
+  410 |         assert!(matches!(
+  411 |             action,
+  412 |             FrameAction::SendSilence | FrameAction::Suppress
+  413 |         ));
+  414 |     }
+  415 | 
+  416 |     #[test]
+  417 |     fn test_speech_ended_detection() {
+  418 |         let mut suppressor = SilenceSuppressor::new(SilenceSuppressionConfig {
+  419 |             speech_threshold_rms: 100.0,
+  420 |             speech_hangover: Duration::from_millis(0),
+  421 |             silence_keepalive_interval: Duration::from_millis(50),
+  422 |             adaptive_multiplier: 3.0,
+  423 |             adaptive_min_floor: 20.0,
+  424 |             ema_alpha: 0.02,
+  425 |             native_sample_rate: 16000,
+  426 |             use_vad: true,
+  427 |             vad_mode: VadMode::Quality,
+  428 |         });
+  429 | 
+  430 |         // Send a loud speech-like frame
+  431 |         let loud_frame: Vec<i16> = (0..320)
+  432 |             .map(|i| ((i as f32 * 0.1).sin() * 10000.0) as i16)
+  433 |             .collect();
+  434 |         let (_, ended) = suppressor.process(&loud_frame);
+  435 |         assert!(!ended, "Speech should not end on a loud frame");
+  436 | 
+  437 |         // Send a silent frame (should trigger speech_ended)
+  438 |         let silent_frame: Vec<i16> = vec![0; 320];
+  439 |         let (_, ended) = suppressor.process(&silent_frame);
+  440 |         assert!(ended, "Speech should have ended on transition to silence");
+  441 | 
+  442 |         // Another silent frame should NOT trigger speech_ended again
+  443 |         let (_, ended) = suppressor.process(&silent_frame);
+  444 |         assert!(!ended, "Speech_ended should only fire once per transition");
+  445 |     }
+  446 | }
+

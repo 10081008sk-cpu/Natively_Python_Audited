@@ -1,0 +1,858 @@
+===== FILE: src/components/MeetingDetails.tsx | total lines: 654 =====
+    1 | import React, { useState } from 'react';
+    2 | import { useResolvedTheme } from '../hooks/useResolvedTheme';
+    3 | import { ArrowLeft, Search, Mail, Link, ChevronDown, Play, ArrowUp, Copy, Check, MoreHorizontal, Settings, ArrowRight, Sparkles } from 'lucide-react';
+    4 | import { motion, AnimatePresence } from 'framer-motion';
+    5 | import MeetingChatOverlay from './MeetingChatOverlay';
+    6 | import EditableTextBlock from './EditableTextBlock';
+    7 | import ReactMarkdown from 'react-markdown';
+    8 | import remarkGfm from 'remark-gfm';
+    9 | import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+   10 | import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+   11 | 
+   12 | const formatTime = (ms: number) => {
+   13 |     const date = new Date(ms);
+   14 |     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }).toLowerCase();
+   15 | };
+   16 | 
+   17 | const formatDuration = (ms: number) => {
+   18 |     const minutes = Math.floor(ms / 60000);
+   19 |     const seconds = ((ms % 60000) / 1000).toFixed(0);
+   20 |     return `${minutes}:${Number(seconds) < 10 ? '0' : ''}${seconds}`;
+   21 | };
+   22 | 
+   23 | const cleanMarkdown = (content: string) => {
+   24 |     if (!content) return '';
+   25 |     // Ensure code blocks are on new lines to fix rendering issues
+   26 |     return content.replace(/([^\n])```/g, '$1\n\n```');
+   27 | };
+   28 | 
+   29 | interface Meeting {
+   30 |     id: string;
+   31 |     title: string;
+   32 |     date: string;
+   33 |     duration: string;
+   34 |     summary: string;
+   35 |     detailedSummary?: {
+   36 |         overview?: string;
+   37 |         actionItems: string[];
+   38 |         keyPoints: string[];
+   39 |         actionItemsTitle?: string;
+   40 |         keyPointsTitle?: string;
+   41 |         sections?: Array<{ title: string; bullets: string[] }>;
+   42 |         // Phase 7 — PostCallWorkflow enhancements (schema v2). Backend writes
+   43 |         // these via buildPostCallEnhancements(); UI renders them when present.
+   44 |         schemaVersion?: 2;
+   45 |         actionItemsStructured?: Array<{
+   46 |             id: string;
+   47 |             text: string;
+   48 |             owner?: string;
+   49 |             deadline?: string;
+   50 |             sourceTimestamp?: number;
+   51 |         }>;
+   52 |         followUpDraft?: string;
+   53 |         coachingInsights?: Array<{
+   54 |             id: string;
+   55 |             type: string;
+   56 |             title: string;
+   57 |             detail: string;
+   58 |             severity: 'info' | 'opportunity' | 'warning';
+   59 |             evidence?: string;
+   60 |         }>;
+   61 |     };
+   62 |     transcript?: Array<{
+   63 |         speaker: string;
+   64 |         text: string;
+   65 |         timestamp: number;
+   66 |     }>;
+   67 |     usage?: Array<{
+   68 |         type: 'assist' | 'followup' | 'chat' | 'followup_questions';
+   69 |         timestamp: number;
+   70 |         question?: string;
+   71 |         answer?: string;
+   72 |         items?: string[];
+   73 |     }>;
+   74 | }
+   75 | 
+   76 | interface MeetingDetailsProps {
+   77 |     meeting: Meeting;
+   78 |     onBack: () => void;
+   79 |     onOpenSettings: () => void;
+   80 | }
+   81 | 
+   82 | const MeetingDetails: React.FC<MeetingDetailsProps> = ({ meeting: initialMeeting }) => {
+   83 |     const isLight = useResolvedTheme() === 'light';
+   84 |     // We need local state for the meeting object to reflect optimistic updates
+   85 |     const [meeting, setMeeting] = useState<Meeting>(initialMeeting);
+   86 |     const [activeTab, setActiveTab] = useState<'summary' | 'transcript' | 'usage'>('summary');
+   87 |     const [query, setQuery] = useState('');
+   88 |     const [isCopied, setIsCopied] = useState(false);
+   89 |     const [isChatOpen, setIsChatOpen] = useState(false);
+   90 |     const [submittedQuery, setSubmittedQuery] = useState('');
+   91 | 
+   92 |     const handleSubmitQuestion = () => {
+   93 |         if (query.trim()) {
+   94 |             setSubmittedQuery(query);
+   95 |             if (!isChatOpen) {
+   96 |                 setIsChatOpen(true);
+   97 |             }
+   98 |             setQuery('');
+   99 |         }
+  100 |     };
+  101 | 
+  102 |     const handleInputKeyDown = (e: React.KeyboardEvent) => {
+  103 |         if (e.key === 'Enter' && query.trim()) {
+  104 |             e.preventDefault();
+  105 |             handleSubmitQuestion();
+  106 |         }
+  107 |     };
+  108 | 
+  109 |     const handleCopy = async () => {
+  110 |         let textToCopy = '';
+  111 | 
+  112 |         if (activeTab === 'summary' && meeting.detailedSummary) {
+  113 |             textToCopy = `
+  114 | Meeting: ${meeting.title}
+  115 | Date: ${new Date(meeting.date).toLocaleDateString()}
+  116 | 
+  117 | OVERVIEW:
+  118 | ${meeting.detailedSummary.overview || ''}
+  119 | 
+  120 | ACTION ITEMS:
+  121 | ${meeting.detailedSummary.actionItems?.map(item => `- ${item}`).join('\n') || 'None'}
+  122 | 
+  123 | KEY POINTS:
+  124 | ${meeting.detailedSummary.keyPoints?.map(item => `- ${item}`).join('\n') || 'None'}
+  125 |             `.trim();
+  126 |         } else if (activeTab === 'transcript' && meeting.transcript) {
+  127 |             textToCopy = meeting.transcript.map(t => `[${formatTime(t.timestamp)}] ${t.speaker === 'user' ? 'Me' : 'Them'}: ${t.text}`).join('\n');
+  128 |         } else if (activeTab === 'usage' && meeting.usage) {
+  129 |             textToCopy = meeting.usage.map(u => `Q: ${u.question || ''}\nA: ${u.answer || ''}`).join('\n\n');
+  130 |         }
+  131 | 
+  132 |         if (!textToCopy) return;
+  133 | 
+  134 |         try {
+  135 |             await navigator.clipboard.writeText(textToCopy);
+  136 |             setIsCopied(true);
+  137 |             setTimeout(() => setIsCopied(false), 2000);
+  138 |         } catch (err) {
+  139 |             console.error('Failed to copy content:', err);
+  140 |         }
+  141 |     };
+  142 | 
+  143 |     // UPDATE HANDLERS
+  144 |     const handleTitleSave = async (newTitle: string) => {
+  145 |         setMeeting(prev => ({ ...prev, title: newTitle }));
+  146 |         if (window.electronAPI?.updateMeetingTitle) {
+  147 |             await window.electronAPI.updateMeetingTitle(meeting.id, newTitle);
+  148 |         }
+  149 |     };
+  150 | 
+  151 |     const handleOverviewSave = async (newOverview: string) => {
+  152 |         setMeeting(prev => ({
+  153 |             ...prev,
+  154 |             detailedSummary: {
+  155 |                 ...prev.detailedSummary!,
+  156 |                 overview: newOverview
+  157 |             }
+  158 |         }));
+  159 |         if (window.electronAPI?.updateMeetingSummary) {
+  160 |             await window.electronAPI.updateMeetingSummary(meeting.id, { overview: newOverview });
+  161 |         }
+  162 |     };
+  163 | 
+  164 |     const handleActionItemSave = async (index: number, newVal: string) => {
+  165 |         const newItems = [...(meeting.detailedSummary?.actionItems || [])];
+  166 |         if (!newVal.trim()) {
+  167 |             // Optional: Remove empty items? For now just keep empty or update
+  168 |         }
+  169 |         newItems[index] = newVal;
+  170 | 
+  171 |         setMeeting(prev => ({
+  172 |             ...prev,
+  173 |             detailedSummary: {
+  174 |                 ...prev.detailedSummary!,
+  175 |                 actionItems: newItems
+  176 |             }
+  177 |         }));
+  178 | 
+  179 |         if (window.electronAPI?.updateMeetingSummary) {
+  180 |             await window.electronAPI.updateMeetingSummary(meeting.id, { actionItems: newItems });
+  181 |         }
+  182 |     };
+  183 | 
+  184 |     const handleKeyPointSave = async (index: number, newVal: string) => {
+  185 |         const newItems = [...(meeting.detailedSummary?.keyPoints || [])];
+  186 |         newItems[index] = newVal;
+  187 | 
+  188 |         setMeeting(prev => ({
+  189 |             ...prev,
+  190 |             detailedSummary: {
+  191 |                 ...prev.detailedSummary!,
+  192 |                 keyPoints: newItems
+  193 |             }
+  194 |         }));
+  195 | 
+  196 |         if (window.electronAPI?.updateMeetingSummary) {
+  197 |             await window.electronAPI.updateMeetingSummary(meeting.id, { keyPoints: newItems });
+  198 |         }
+  199 |     };
+  200 | 
+  201 | 
+  202 |     return (
+  203 |         <div className="h-full w-full flex flex-col bg-bg-secondary text-text-secondary font-sans overflow-hidden">
+  204 |             {/* Main Content */}
+  205 |             <main className="flex-1 overflow-y-auto custom-scrollbar">
+  206 |                 <motion.div
+  207 |                     initial={{ opacity: 0, y: 10 }}
+  208 |                     animate={{ opacity: 1, y: 0 }}
+  209 |                     transition={{ delay: 0.1, duration: 0.3 }}
+  210 |                     className="max-w-4xl mx-auto px-8 py-8 pb-32" // Added pb-32 for floating footer clearance
+  211 |                 >
+  212 |                     {/* Meta Info & Actions Row */}
+  213 |                     <div className="flex items-start justify-between mb-6">
+  214 |                         <div className="w-full pr-4">
+  215 |                             {/* Date formatting could be improved to use meeting.date if it's an ISO string */}
+  216 |                             <div className="text-xs text-text-tertiary font-medium mb-1">
+  217 |                                 {new Date(meeting.date).toLocaleDateString('en-US', { weekday: 'long', month: 'short', day: 'numeric' })}
+  218 |                             </div>
+  219 | 
+  220 |                             {/* Editable Title */}
+  221 |                             <EditableTextBlock
+  222 |                                 initialValue={meeting.title}
+  223 |                                 onSave={handleTitleSave}
+  224 |                                 tagName="h1"
+  225 |                                 className="text-3xl font-bold text-text-primary tracking-tight -ml-2 px-2 py-1 rounded-md transition-colors"
+  226 |                                 multiline={false}
+  227 |                             />
+  228 |                         </div>
+  229 | 
+  230 |                         {/* Moved Actions: Follow-up & Share (REMOVED per user request) */}
+  231 |                         {/* <div className="flex items-center gap-2 mt-1"> ... </div> */}
+  232 |                     </div>
+  233 | 
+  234 |                     {/* Tabs */}
+  235 |                     {/* Designing Tabs to match reference 1:1 (Dark Pill Container) */}
+  236 |                     <div className="flex items-center justify-between mb-8">
+  237 |                         <div className={`p-1 rounded-xl inline-flex items-center gap-0.5 ${isLight ? 'bg-[#E5E5EA] border border-black/[0.04]' : 'bg-[#121214] border border-white/[0.08]'}`}>
+  238 |                             {['summary', 'transcript', 'usage'].map((tab) => (
+  239 |                                 <button
+  240 |                                     key={tab}
+  241 |                                     onClick={() => setActiveTab(tab as any)}
+  242 |                                     className={`
+  243 |                                         relative px-3 py-1 text-[13px] font-medium rounded-lg transition-all duration-200 z-10
+  244 |                                         ${activeTab === tab ? (isLight ? 'text-black' : 'text-[#E9E9E9]') : `${isLight ? 'text-text-secondary' : 'text-text-tertiary'} hover:text-text-primary`}
+  245 |                                     `}
+  246 |                                 >
+  247 |                                     {activeTab === tab && (
+  248 |                                         <motion.div
+  249 |                                             layoutId="activeTabBackground"
+  250 |                                             className={`absolute inset-0 rounded-lg -z-10 shadow-sm ${isLight ? 'bg-white' : 'bg-[#3A3A3C]'}`}
+  251 |                                             initial={false}
+  252 |                                             transition={{ type: "spring", stiffness: 400, damping: 30 }}
+  253 |                                         />
+  254 |                                     )}
+  255 |                                     {tab.charAt(0).toUpperCase() + tab.slice(1)}
+  256 |                                 </button>
+  257 |                             ))}
+  258 |                         </div>
+  259 | 
+  260 |                         {/* Copy Button - Inline with Tabs (Always visible) */}
+  261 |                         <button
+  262 |                             onClick={handleCopy}
+  263 |                             className="flex items-center gap-2 text-xs font-medium text-text-secondary hover:text-text-primary transition-colors"
+  264 |                         >
+  265 |                             {isCopied ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+  266 |                             {isCopied ? 'Copied' : activeTab === 'summary' ? 'Copy full summary' : activeTab === 'transcript' ? 'Copy full transcript' : 'Copy usage'}
+  267 |                         </button>
+  268 |                     </div>
+  269 | 
+  270 |                     {/* Tab Content */}
+  271 |                     <div className="space-y-8">
+  272 |                         {/* Using standard divs for content, framer motion for layout */}
+  273 |                         {activeTab === 'summary' && (
+  274 |                             <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+  275 |                                 {/* Overview - Rendered as Markdown */}
+  276 |                                 {meeting.detailedSummary?.overview && (
+  277 |                                 <div className="mb-6 pb-6 border-b border-border-subtle prose prose-sm max-w-none">
+  278 |                                     <ReactMarkdown
+  279 |                                         remarkPlugins={[remarkGfm]}
+  280 |                                         components={{
+  281 |                                             h1: ({ node, ...props }) => <h1 className="text-xl font-bold text-text-primary mt-4 mb-2" {...props} />,
+  282 |                                             h2: ({ node, ...props }) => <h2 className="text-lg font-semibold text-text-primary mt-4 mb-2" {...props} />,
+  283 |                                             h3: ({ node, ...props }) => <h3 className="text-base font-semibold text-text-primary mt-3 mb-1" {...props} />,
+  284 |                                             p: ({ node, ...props }) => <p className="text-sm text-text-secondary leading-relaxed mb-2" {...props} />,
+  285 |                                             ul: ({ node, ...props }) => <ul className="list-disc ml-4 mb-2 space-y-1" {...props} />,
+  286 |                                             ol: ({ node, ...props }) => <ol className="list-decimal ml-4 mb-2 space-y-1" {...props} />,
+  287 |                                             li: ({ node, ...props }) => <li className="text-sm text-text-secondary" {...props} />,
+  288 |                                             strong: ({ node, ...props }) => <strong className="font-semibold text-text-primary" {...props} />,
+  289 |                                             a: ({ node, ...props }) => <a className="text-blue-500 hover:underline" {...props} />,
+  290 |                                         }}
+  291 |                                     >
+  292 |                                         {meeting.detailedSummary?.overview || ''}
+  293 |                                     </ReactMarkdown>
+  294 |                                 </div>
+  295 |                                 )}
+  296 | 
+  297 |                                 {/* Action Items - Only show if there are items */}
+  298 |                                 {meeting.detailedSummary?.actionItems && meeting.detailedSummary.actionItems.length > 0 && (
+  299 |                                     <section className="mb-8">
+  300 |                                         <div className="flex items-center justify-between mb-4">
+  301 |                                             <EditableTextBlock
+  302 |                                                 initialValue={meeting.detailedSummary?.actionItemsTitle || 'Action Items'}
+  303 |                                                 onSave={(val) => {
+  304 |                                                     setMeeting(prev => ({
+  305 |                                                         ...prev,
+  306 |                                                         detailedSummary: { ...prev.detailedSummary!, actionItemsTitle: val }
+  307 |                                                     }));
+  308 |                                                     window.electronAPI?.updateMeetingSummary(meeting.id, { actionItemsTitle: val });
+  309 |                                                 }}
+  310 |                                                 tagName="h2"
+  311 |                                                 className="text-lg font-semibold text-text-primary -ml-2 px-2 py-1 rounded-sm transition-colors"
+  312 |                                                 multiline={false}
+  313 |                                             />
+  314 |                                         </div>
+  315 |                                         <ul className="space-y-3">
+  316 |                                             {meeting.detailedSummary.actionItems.map((item, i) => (
+  317 |                                                 <li key={i} className="flex items-start gap-3 group">
+  318 |                                                     <div className="mt-2 w-1.5 h-1.5 rounded-full bg-text-secondary group-hover:bg-blue-500 transition-colors shrink-0" />
+  319 |                                                     <div className="flex-1">
+  320 |                                                         <EditableTextBlock
+  321 |                                                             initialValue={item}
+  322 |                                                             onSave={(val) => handleActionItemSave(i, val)}
+  323 |                                                             tagName="p"
+  324 |                                                             className="text-sm text-text-secondary leading-relaxed -ml-2 px-2 rounded-sm transition-colors"
+  325 |                                                             placeholder="Type an action item..."
+  326 |                                                             onEnter={() => {
+  327 |                                                                 const newItems = [...(meeting.detailedSummary?.actionItems || [])];
+  328 |                                                                 newItems.splice(i + 1, 0, "");
+  329 |                                                                 setMeeting(prev => ({
+  330 |                                                                     ...prev,
+  331 |                                                                     detailedSummary: { ...prev.detailedSummary!, actionItems: newItems }
+  332 |                                                                 }));
+  333 |                                                             }}
+  334 |                                                         />
+  335 |                                                     </div>
+  336 |                                                 </li>
+  337 |                                             ))}
+  338 |                                         </ul>
+  339 |                                     </section>
+  340 |                                 )}
+  341 | 
+  342 |                                 {/* Key Points - Only show if there are items */}
+  343 |                                 {meeting.detailedSummary?.keyPoints && meeting.detailedSummary.keyPoints.length > 0 && (
+  344 |                                     <section>
+  345 |                                         <div className="flex items-center justify-between mb-4">
+  346 |                                             <EditableTextBlock
+  347 |                                                 initialValue={meeting.detailedSummary?.keyPointsTitle || 'Key Points'}
+  348 |                                                 onSave={(val) => {
+  349 |                                                     setMeeting(prev => ({
+  350 |                                                         ...prev,
+  351 |                                                         detailedSummary: { ...prev.detailedSummary!, keyPointsTitle: val }
+  352 |                                                     }));
+  353 |                                                     window.electronAPI?.updateMeetingSummary(meeting.id, { keyPointsTitle: val });
+  354 |                                                 }}
+  355 |                                                 tagName="h2"
+  356 |                                                 className="text-lg font-semibold text-text-primary -ml-2 px-2 py-1 rounded-sm transition-colors"
+  357 |                                                 multiline={false}
+  358 |                                             />
+  359 |                                         </div>
+  360 |                                         <ul className="space-y-3">
+  361 |                                             {meeting.detailedSummary.keyPoints.map((item, i) => (
+  362 |                                                 <li key={i} className="flex items-start gap-3 group">
+  363 |                                                     <div className="mt-2 w-1.5 h-1.5 rounded-full bg-text-secondary group-hover:bg-purple-500 transition-colors shrink-0" />
+  364 |                                                     <div className="flex-1">
+  365 |                                                         <EditableTextBlock
+  366 |                                                             initialValue={item}
+  367 |                                                             onSave={(val) => handleKeyPointSave(i, val)}
+  368 |                                                             tagName="p"
+  369 |                                                             className="text-sm text-text-secondary leading-relaxed -ml-2 px-2 rounded-sm transition-colors"
+  370 |                                                             placeholder="Type a key point..."
+  371 |                                                             onEnter={() => {
+  372 |                                                                 const newItems = [...(meeting.detailedSummary?.keyPoints || [])];
+  373 |                                                                 newItems.splice(i + 1, 0, "");
+  374 |                                                                 setMeeting(prev => ({
+  375 |                                                                     ...prev,
+  376 |                                                                     detailedSummary: { ...prev.detailedSummary!, keyPoints: newItems }
+  377 |                                                                 }));
+  378 |                                                             }}
+  379 |                                                         />
+  380 |                                                     </div>
+  381 |                                                 </li>
+  382 |                                             ))}
+  383 |                                         </ul>
+  384 |                                     </section>
+  385 |                                 )}
+  386 | 
+  387 |                                 {/* Phase 7 — Structured action items (with owner / deadline).
+  388 |                                     Rendered ONLY when PostCallWorkflow has produced them
+  389 |                                     (schemaVersion === 2). Falls through silently otherwise so
+  390 |                                     pre-Phase-7 meetings still look the same. */}
+  391 |                                 {meeting.detailedSummary?.actionItemsStructured && meeting.detailedSummary.actionItemsStructured.length > 0 && (
+  392 |                                     <section className="mb-8">
+  393 |                                         <h2 className="text-lg font-semibold text-text-primary mb-4">Next Steps</h2>
+  394 |                                         <ul className="space-y-2">
+  395 |                                             {meeting.detailedSummary.actionItemsStructured.map(item => (
+  396 |                                                 <li key={item.id} className="flex items-start gap-3 group">
+  397 |                                                     <div className="mt-2 w-1.5 h-1.5 rounded-full bg-emerald-500/70 group-hover:bg-emerald-400 shrink-0" />
+  398 |                                                     <div className="flex-1 min-w-0">
+  399 |                                                         <p className="text-sm text-text-secondary leading-relaxed">{item.text}</p>
+  400 |                                                         {(item.owner || item.deadline) && (
+  401 |                                                             <p className="text-[11px] text-text-tertiary mt-0.5">
+  402 |                                                                 {item.owner && <span className="font-medium">{item.owner}</span>}
+  403 |                                                                 {item.owner && item.deadline && <span> · </span>}
+  404 |                                                                 {item.deadline && <span>by {item.deadline}</span>}
+  405 |                                                             </p>
+  406 |                                                         )}
+  407 |                                                     </div>
+  408 |                                                 </li>
+  409 |                                             ))}
+  410 |                                         </ul>
+  411 |                                     </section>
+  412 |                                 )}
+  413 | 
+  414 |                                 {/* Phase 7 — Coaching insights (mode-specific opportunities). */}
+  415 |                                 {meeting.detailedSummary?.coachingInsights && meeting.detailedSummary.coachingInsights.length > 0 && (
+  416 |                                     <section className="mb-8">
+  417 |                                         <h2 className="text-lg font-semibold text-text-primary mb-4">Coaching</h2>
+  418 |                                         <ul className="space-y-3">
+  419 |                                             {meeting.detailedSummary.coachingInsights.map(insight => {
+  420 |                                                 const tone = insight.severity === 'warning'
+  421 |                                                     ? 'border-amber-400/40 bg-amber-500/5'
+  422 |                                                     : insight.severity === 'opportunity'
+  423 |                                                         ? 'border-blue-400/40 bg-blue-500/5'
+  424 |                                                         : 'border-text-tertiary/30 bg-transparent';
+  425 |                                                 return (
+  426 |                                                     <li key={insight.id} className={`p-3 rounded-[10px] border ${tone}`}>
+  427 |                                                         <p className="text-sm font-semibold text-text-primary">{insight.title}</p>
+  428 |                                                         <p className="text-[12.5px] text-text-secondary mt-1 leading-relaxed">{insight.detail}</p>
+  429 |                                                         {insight.evidence && (
+  430 |                                                             <p className="text-[11px] text-text-tertiary mt-1.5 italic">"{insight.evidence}"</p>
+  431 |                                                         )}
+  432 |                                                     </li>
+  433 |                                                 );
+  434 |                                             })}
+  435 |                                         </ul>
+  436 |                                     </section>
+  437 |                                 )}
+  438 | 
+  439 |                                 {/* Phase 7 — Follow-up email draft. Selectable + copy-friendly. */}
+  440 |                                 {meeting.detailedSummary?.followUpDraft && meeting.detailedSummary.followUpDraft.trim() && (
+  441 |                                     <section className="mb-8">
+  442 |                                         <div className="flex items-center justify-between mb-3">
+  443 |                                             <h2 className="text-lg font-semibold text-text-primary">Follow-up Draft</h2>
+  444 |                                             <button
+  445 |                                                 type="button"
+  446 |                                                 onClick={() => {
+  447 |                                                     navigator.clipboard?.writeText(meeting.detailedSummary?.followUpDraft || '').catch(() => { /* swallow */ });
+  448 |                                                 }}
+  449 |                                                 className="text-[11px] px-2 py-1 rounded-md bg-white/5 hover:bg-white/10 text-text-secondary border border-white/10 transition-colors"
+  450 |                                             >
+  451 |                                                 Copy
+  452 |                                             </button>
+  453 |                                         </div>
+  454 |                                         <pre className="text-[12.5px] text-text-secondary leading-relaxed whitespace-pre-wrap font-sans select-text cursor-text p-3 rounded-[10px] border border-white/10 bg-white/[0.02]">{meeting.detailedSummary.followUpDraft}</pre>
+  455 |                                     </section>
+  456 |                                 )}
+  457 | 
+  458 |                                 {/* Mode-specific sections (when active mode has a notes template) */}
+  459 |                                 {meeting.detailedSummary?.sections && meeting.detailedSummary.sections.length > 0 && (
+  460 |                                     <div className="space-y-8">
+  461 |                                         {meeting.detailedSummary.sections.map((section, si) => (
+  462 |                                             section.bullets.length > 0 && (
+  463 |                                                 <section key={si}>
+  464 |                                                     <div className="flex items-center justify-between mb-4">
+  465 |                                                         <h2 className="text-lg font-semibold text-text-primary">{section.title}</h2>
+  466 |                                                     </div>
+  467 |                                                     <ul className="space-y-3">
+  468 |                                                         {section.bullets.map((bullet, bi) => (
+  469 |                                                             <li key={bi} className="flex items-start gap-3 group">
+  470 |                                                                 <div className="mt-2 w-1.5 h-1.5 rounded-full bg-text-secondary shrink-0" />
+  471 |                                                                 <p className="text-sm text-text-secondary leading-relaxed">{bullet}</p>
+  472 |                                                             </li>
+  473 |                                                         ))}
+  474 |                                                     </ul>
+  475 |                                                 </section>
+  476 |                                             )
+  477 |                                         ))}
+  478 |                                     </div>
+  479 |                                 )}
+  480 |                             </motion.div>
+  481 |                         )}
+  482 | 
+  483 |                         {activeTab === 'transcript' && (
+  484 |                             <motion.section initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
+  485 |                                 <div className="space-y-6">
+  486 |                                     {(() => {
+  487 |                                         console.log('Raw Transcript:', meeting.transcript);
+  488 |                                         const filteredTranscript = meeting.transcript?.filter(entry => {
+  489 |                                             const isHidden = ['system', 'ai', 'assistant', 'model'].includes(entry.speaker?.toLowerCase());
+  490 |                                             if (isHidden) console.log('Filtered out:', entry);
+  491 |                                             return !isHidden;
+  492 |                                         }) || [];
+  493 |                                         console.log('Filtered Transcript:', filteredTranscript);
+  494 | 
+  495 |                                         if (filteredTranscript.length === 0) {
+  496 |                                             return <p className="text-text-tertiary">No transcript available.</p>;
+  497 |                                         }
+  498 | 
+  499 |                                         return filteredTranscript.map((entry, i) => (
+  500 |                                             <div key={i} className="group">
+  501 |                                                 <div className="flex items-center gap-2 mb-1">
+  502 |                                                     <span className="text-xs font-semibold text-text-secondary">
+  503 |                                                         {entry.speaker === 'user' ? 'Me' : 'Them'}
+  504 |                                                     </span>
+  505 |                                                     <span className="text-xs text-text-tertiary font-mono">{entry.timestamp ? formatTime(entry.timestamp) : '0:00'}</span>
+  506 |                                                 </div>
+  507 |                                                 <p className="text-text-secondary text-[15px] leading-relaxed transition-colors select-text cursor-text">{entry.text}</p>
+  508 |                                             </div>
+  509 |                                         ));
+  510 |                                     })()}
+  511 |                                 </div>
+  512 |                             </motion.section>
+  513 |                         )}
+  514 | 
+  515 |                         {activeTab === 'usage' && (
+  516 |                             <motion.section initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} className="space-y-8 pb-10">
+  517 |                                 {meeting.usage?.map((interaction, i) => (
+  518 |                                     <div key={i} className="space-y-4">
+  519 |                                         {/* User Question */}
+  520 |                                         {interaction.question && (
+  521 |                                             <div className="flex justify-end">
+  522 |                                                 <div className="bg-accent-primary text-white px-5 py-2.5 rounded-2xl rounded-tr-sm max-w-[80%] text-[15px] leading-relaxed shadow-sm">
+  523 |                                                     {interaction.question}
+  524 |                                                 </div>
+  525 |                                             </div>
+  526 |                                         )}
+  527 | 
+  528 |                                         {/* AI Answer */}
+  529 |                                         {interaction.answer && (
+  530 |                                             <div className="flex items-start gap-4">
+  531 |                                                 <div className="mt-1 w-6 h-6 rounded-full bg-bg-input flex items-center justify-center border border-border-subtle shrink-0">
+  532 |                                                     <Sparkles className="w-4 h-4 opacity-50" aria-label="AI" />
+  533 |                                                 </div>
+  534 |                                                 <div>
+  535 |                                                     <div className="text-[11px] text-text-tertiary mb-1.5 font-medium">{formatTime(interaction.timestamp)}</div>
+  536 |                                                     <div className="text-text-secondary text-[15px] leading-relaxed max-w-none">
+  537 |                                                         <ReactMarkdown
+  538 |                                                             remarkPlugins={[remarkGfm]}
+  539 |                                                             components={{
+  540 |                                                                 h1: ({ node, ...props }) => <p className="text-[15px] text-text-secondary font-normal leading-relaxed mb-2 whitespace-pre-wrap" {...props} />,
+  541 |                                                                 h2: ({ node, ...props }) => <p className="text-[15px] text-text-secondary font-normal leading-relaxed mb-2 whitespace-pre-wrap" {...props} />,
+  542 |                                                                 h3: ({ node, ...props }) => <p className="text-[15px] text-text-secondary font-normal leading-relaxed mb-2 whitespace-pre-wrap" {...props} />,
+  543 |                                                                 p: ({ node, ...props }) => <p className="text-[15px] text-text-secondary font-normal leading-relaxed mb-2 whitespace-pre-wrap" {...props} />,
+  544 |                                                                 ul: ({ node, ...props }) => <ul className="list-disc ml-4 mb-2 space-y-1" {...props} />,
+  545 |                                                                 ol: ({ node, ...props }) => <ol className="list-decimal ml-4 mb-2 space-y-1" {...props} />,
+  546 |                                                                 li: ({ node, ...props }) => <li className="text-[15px] text-text-secondary font-normal" {...props} />,
+  547 |                                                                 strong: ({ node, ...props }) => <span className="font-normal text-text-secondary" {...props} />,
+  548 |                                                                 a: ({ node, ...props }: any) => <a className="text-blue-500 hover:underline" {...props} />,
+  549 |                                                                 pre: ({ children }: any) => <div className="not-prose mb-4">{children}</div>,
+  550 |                                                                 code: ({ node, inline, className, children, ...props }: any) => {
+  551 |                                                                     const match = /language-(\w+)/.exec(className || '');
+  552 |                                                                     const isInline = inline ?? false;
+  553 |                                                                     const lang = match ? match[1] : '';
+  554 | 
+  555 |                                                                     return !isInline ? (
+  556 |                                                                         <div className="my-3 rounded-xl overflow-hidden border border-white/[0.08] shadow-lg bg-zinc-800/60 backdrop-blur-md">
+  557 |                                                                             <div className="bg-white/[0.04] px-3 py-1.5 border-b border-white/[0.08]">
+  558 |                                                                                 <span className="text-[10px] uppercase tracking-widest font-semibold text-white/40 font-mono">
+  559 |                                                                                     {lang || 'CODE'}
+  560 |                                                                                 </span>
+  561 |                                                                             </div>
+  562 |                                                                             <div className="bg-transparent">
+  563 |                                                                                 <SyntaxHighlighter
+  564 |                                                                                     language={lang || 'text'}
+  565 |                                                                                     style={vscDarkPlus}
+  566 |                                                                                     customStyle={{
+  567 |                                                                                         margin: 0,
+  568 |                                                                                         borderRadius: 0,
+  569 |                                                                                         fontSize: '13px',
+  570 |                                                                                         lineHeight: '1.6',
+  571 |                                                                                         background: 'transparent',
+  572 |                                                                                         padding: '16px',
+  573 |                                                                                         fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace'
+  574 |                                                                                     }}
+  575 |                                                                                     wrapLongLines={true}
+  576 |                                                                                     showLineNumbers={true}
+  577 |                                                                                     lineNumberStyle={{ minWidth: '2.5em', paddingRight: '1.2em', color: 'rgba(255,255,255,0.2)', textAlign: 'right', fontSize: '11px' }}
+  578 |                                                                                     {...props}
+  579 |                                                                                 >
+  580 |                                                                                     {String(children).replace(/\n$/, '')}
+  581 |                                                                                 </SyntaxHighlighter>
+  582 |                                                                             </div>
+  583 |                                                                         </div>
+  584 |                                                                     ) : (
+  585 |                                                                         <code className="bg-bg-tertiary px-1.5 py-0.5 rounded text-[13px] font-mono text-text-primary border border-border-subtle whitespace-pre-wrap" {...props}>
+  586 |                                                                             {children}
+  587 |                                                                         </code>
+  588 |                                                                     );
+  589 |                                                                 }
+  590 |                                                             }}
+  591 |                                                         >
+  592 |                                                             {cleanMarkdown(interaction.answer || '')}
+  593 |                                                         </ReactMarkdown>
+  594 |                                                     </div>
+  595 |                                                 </div>
+  596 |                                             </div>
+  597 |                                         )}
+  598 |                                     </div>
+  599 |                                 ))}
+  600 |                                 {!meeting.usage?.length && <p className="text-text-tertiary">No usage history.</p>}
+  601 |                             </motion.section>
+  602 |                         )}
+  603 |                     </div>
+  604 |                 </motion.div>
+  605 |             </main>
+  606 | 
+  607 |             {/* Floating Footer (Ask Bar) */}
+  608 |             <div className={`absolute bottom-0 left-0 right-0 p-6 flex justify-center pointer-events-none ${isChatOpen ? 'z-50' : 'z-20'}`}>
+  609 |                 <div className="w-full max-w-[440px] relative group pointer-events-auto">
+  610 |                     {/* Dark Glass Effect Input (Matching Reference) */}
+  611 |                     <input
+  612 |                         type="text"
+  613 |                         value={query}
+  614 |                         onChange={(e) => setQuery(e.target.value)}
+  615 |                         onKeyDown={handleInputKeyDown}
+  616 |                         placeholder="Ask about this meeting..."
+  617 |                         className="w-full pl-5 pr-12 py-3 bg-transparent backdrop-blur-[24px] backdrop-saturate-[140%] shadow-[0_8px_30px_rgb(0,0,0,0.12)] border border-white/20 rounded-full text-sm text-text-primary placeholder-text-tertiary/70 focus:outline-none transition-shadow duration-200"
+  618 |                     />
+  619 |                     <button
+  620 |                         onClick={handleSubmitQuestion}
+  621 |                         className={`absolute right-2 top-1/2 -translate-y-1/2 p-1.5 rounded-full transition-all duration-200 border border-white/5 ${query.trim() ? 'bg-text-primary text-bg-primary hover:scale-105' : 'bg-bg-item-active text-text-primary hover:bg-bg-item-hover'
+  622 |                             }`}
+  623 |                     >
+  624 |                         <ArrowUp size={16} className="transform rotate-45" />
+  625 |                     </button>
+  626 |                 </div>
+  627 |             </div>
+  628 | 
+  629 |             {/* Chat Overlay */}
+  630 |             <MeetingChatOverlay
+  631 |                 isOpen={isChatOpen}
+  632 |                 onClose={() => {
+  633 |                     setIsChatOpen(false);
+  634 |                     setQuery('');
+  635 |                     setSubmittedQuery('');
+  636 |                 }}
+  637 |                 meetingContext={{
+  638 |                     id: meeting.id,  // Required for RAG queries
+  639 |                     title: meeting.title,
+  640 |                     summary: meeting.detailedSummary?.overview,
+  641 |                     keyPoints: meeting.detailedSummary?.keyPoints,
+  642 |                     actionItems: meeting.detailedSummary?.actionItems,
+  643 |                     transcript: meeting.transcript
+  644 |                 }}
+  645 |                 initialQuery={submittedQuery}
+  646 |                 onNewQuery={(newQuery) => {
+  647 |                     setSubmittedQuery(newQuery);
+  648 |                 }}
+  649 |             />
+  650 |         </div>
+  651 |     );
+  652 | };
+  653 | 
+  654 | export default MeetingDetails;
+
+===== FILE: src/components/ModelSelectorWindow.tsx | total lines: 200 =====
+    1 | import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+    2 | import { Check, Loader2 } from 'lucide-react';
+    3 | import { CODEX_CLI_MODEL, CODEX_CLI_MODEL_PRESETS, codexCliSelectorId, getCodexCliModelDisplayName, STANDARD_CLOUD_MODELS, prettifyModelId } from '../utils/modelUtils';
+    4 | import { useResolvedTheme } from '../hooks/useResolvedTheme';
+    5 | 
+    6 | // Define Model Types
+    7 | interface ModelOption {
+    8 |     id: string;
+    9 |     name: string;
+   10 |     type: 'cloud' | 'local' | 'custom' | 'ollama' | 'codex-cli';
+   11 |     provider?: string;
+   12 | }
+   13 | 
+   14 | 
+   15 | 
+   16 | const ModelSelectorWindow = () => {
+   17 |     const isLight = useResolvedTheme() === 'light';
+   18 |     const [currentModel, setCurrentModel] = useState<string>(() => localStorage.getItem('cached-current-model') || '');
+   19 |     const [availableModels, setAvailableModels] = useState<ModelOption[]>(() => {
+   20 |         try {
+   21 |             const cached = localStorage.getItem('cached-models');
+   22 |             return cached ? JSON.parse(cached) : [];
+   23 |         } catch { return []; }
+   24 |     });
+   25 |     const [isLoading, setIsLoading] = useState<boolean>(() => availableModels.length === 0);
+   26 | 
+   27 | 
+   28 | 
+   29 | 
+   30 | 
+   31 |     // Load Data
+   32 |     useEffect(() => {
+   33 |         const loadModels = async () => {
+   34 |             try {
+   35 |                 // If we already have models, don't show loading to avoid flicker
+   36 |                 if (availableModels.length === 0) {
+   37 |                     setIsLoading(true);
+   38 |                 }
+   39 |                 
+   40 |                 // 1. Get Stored Credentials (to know which Cloud providers are active)
+   41 |                 const creds = await window.electronAPI?.getStoredCredentials?.();
+   42 | 
+   43 |                 // 2. Custom Providers
+   44 |                 const customProviders = await window.electronAPI?.getCustomProviders?.() || [];
+   45 | 
+   46 |                 // 3. Codex CLI
+   47 |                 const codexCliConfig = await window.electronAPI?.getCodexCliConfig?.();
+   48 | 
+   49 |                 // 4. Ollama
+   50 |                 let ollamaModels: string[] = [];
+   51 |                 try {
+   52 |                     let oModels = await window.electronAPI?.getAvailableOllamaModels?.();
+   53 | 
+   54 |                     // If no models found, try to fix/restart Ollama (server might be down)
+   55 |                     if (!oModels || oModels.length === 0) {
+   56 |                         try {
+   57 |                             // @ts-ignore
+   58 |                             if (window.electronAPI?.forceRestartOllama) {
+   59 |                                 // @ts-ignore
+   60 |                                 await window.electronAPI.forceRestartOllama();
+   61 |                                 // Wait a moment for server to come up
+   62 |                                 await new Promise(resolve => setTimeout(resolve, 1500));
+   63 |                                 // Retry fetch
+   64 |                                 oModels = await window.electronAPI?.getAvailableOllamaModels?.();
+   65 |                             }
+   66 |                         } catch (e) {
+   67 |                             console.warn("Retrying Ollama failed", e);
+   68 |                         }
+   69 |                     }
+   70 | 
+   71 |                     if (oModels) ollamaModels = oModels;
+   72 |                 } catch (e) {
+   73 |                     // Ignore ollama errors here
+   74 |                 }
+   75 | 
+   76 |                 // Build the list
+   77 |                 const models: ModelOption[] = [];
+   78 | 
+   79 |                 if (creds?.hasNativelyKey) {
+   80 |                     models.push({ id: 'natively', name: 'Natively API', type: 'cloud', provider: 'natively' });
+   81 |                 }
+   82 | 
+   83 |                 // Cloud Models — standard models + unique preferred models
+   84 |                 for (const [prov, cfg] of Object.entries(STANDARD_CLOUD_MODELS)) {
+   85 |                     if (!cfg.hasKeyCheck(creds)) continue;
+   86 |                     cfg.ids.forEach((id, i) => {
+   87 |                         models.push({ id, name: cfg.names[i], type: 'cloud', provider: prov });
+   88 |                     });
+   89 |                     const pm = creds?.[cfg.pmKey];
+   90 |                     if (pm && !cfg.ids.includes(pm)) {
+   91 |                         models.push({ id: pm, name: prettifyModelId(pm), type: 'cloud', provider: prov });
+   92 |                     }
+   93 |                 }
+   94 | 
+   95 |                 // Custom Providers
+   96 |                 customProviders.forEach((p: any) => {
+   97 |                     models.push({ id: p.id, name: p.name, type: 'custom' });
+   98 |                 });
+   99 | 
+  100 |                 // Codex CLI
+  101 |                 if (codexCliConfig?.enabled) {
+  102 |                     models.push({ id: CODEX_CLI_MODEL.id, name: `${CODEX_CLI_MODEL.name} (${prettifyModelId(codexCliConfig.model)})`, type: 'codex-cli', provider: 'codex-cli' });
+  103 |                     CODEX_CLI_MODEL_PRESETS.forEach(model => {
+  104 |                         const id = codexCliSelectorId(model.id);
+  105 |                         models.push({ id, name: getCodexCliModelDisplayName(id) || model.name, type: 'codex-cli', provider: 'codex-cli' });
+  106 |                     });
+  107 |                 }
+  108 | 
+  109 |                 // Ollama
+  110 |                 ollamaModels.forEach((m: string) => {
+  111 |                     models.push({ id: `ollama-${m}`, name: `${m} (Local)`, type: 'ollama' });
+  112 |                 });
+  113 | 
+  114 |                 localStorage.setItem('cached-models', JSON.stringify(models));
+  115 |                 setAvailableModels(models);
+  116 | 
+  117 |                 // 4. Get Current Active Model
+  118 |                 const config = await window.electronAPI?.getCurrentLlmConfig?.(); // Get runtime model
+  119 |                 if (config && config.model) {
+  120 |                     setCurrentModel(config.model);
+  121 |                     localStorage.setItem('cached-current-model', config.model);
+  122 |                 }
+  123 | 
+  124 |             } catch (err) {
+  125 |                 console.error("Failed to load models:", err);
+  126 |             } finally {
+  127 |                 setIsLoading(false);
+  128 |             }
+  129 |         };
+  130 | 
+  131 |         loadModels();
+  132 |         window.addEventListener('focus', loadModels);
+  133 | 
+  134 |         // Listen for changes
+  135 |         const unsubscribe = window.electronAPI?.onModelChanged?.((modelId: string) => {
+  136 |             setCurrentModel(modelId);
+  137 |         });
+  138 |         return () => {
+  139 |             unsubscribe?.();
+  140 |             window.removeEventListener('focus', loadModels);
+  141 |         };
+  142 |     }, []);
+  143 | 
+  144 |     const handleSelectFn = (modelId: string) => {
+  145 |         setCurrentModel(modelId);
+  146 |         localStorage.setItem('cached-current-model', modelId);
+  147 |         
+  148 |         window.electronAPI?.setModel(modelId)
+  149 |             .catch((err: any) => console.error("Failed to set model:", err));
+  150 |     };
+  151 | 
+  152 |     const panelClass = isLight
+  153 |         ? 'bg-[#F3F4F6]/92 border-black/10 shadow-black/10'
+  154 |         : 'bg-[#1E1E1E]/80 border-white/10 shadow-black/40';
+  155 | 
+  156 |     return (
+  157 |         <div className="w-fit h-fit bg-transparent flex flex-col">
+  158 |             <div className={`w-[140px] h-[200px] backdrop-blur-md border rounded-[16px] overflow-hidden shadow-2xl p-2 flex flex-col animate-scale-in origin-bottom-left ${panelClass}`}>
+  159 | 
+  160 |                 {isLoading ? (
+  161 |                     <div className={`flex items-center justify-center py-4 ${isLight ? 'text-slate-400' : 'text-slate-500'}`}>
+  162 |                         <Loader2 className="w-4 h-4 animate-spin mr-2" />
+  163 |                         <span className="text-xs">Loading models...</span>
+  164 |                     </div>
+  165 |                 ) : (
+  166 |                     <div className="flex-1 overflow-y-auto scrollbar-hide flex flex-col gap-0.5">
+  167 |                         {availableModels.length === 0 ? (
+  168 |                             <div className={`px-4 py-3 text-center text-xs ${isLight ? 'text-slate-400' : 'text-slate-500'}`}>
+  169 |                                 No models connected.<br />Check Settings.
+  170 |                             </div>
+  171 |                         ) : (
+  172 |                             availableModels.map((model) => {
+  173 |                                 const isSelected = currentModel === model.id;
+  174 |                                 return (
+  175 |                                     <button
+  176 |                                         key={model.id}
+  177 |                                         onClick={() => handleSelectFn(model.id)}
+  178 |                                         className={`
+  179 |                                             w-full text-left px-3 py-2 flex items-center justify-between group transition-colors duration-200 rounded-lg
+  180 |                                             ${isSelected
+  181 |                                                 ? (isLight ? 'bg-black/[0.07] text-slate-900' : 'bg-white/10 text-white')
+  182 |                                                 : (isLight ? 'text-slate-500 hover:bg-black/[0.04] hover:text-slate-800' : 'text-slate-400 hover:bg-white/5 hover:text-slate-200')
+  183 |                                             }
+  184 |                                         `}
+  185 |                                     >
+  186 |                                         <span className="text-[12px] font-medium truncate flex-1 min-w-0">{model.name}</span>
+  187 |                                         {isSelected && <Check className={`w-3.5 h-3.5 shrink-0 ml-2 ${isLight ? 'text-emerald-600' : 'text-emerald-400'}`} />}
+  188 |                                     </button>
+  189 |                                 );
+  190 |                             })
+  191 |                         )}
+  192 |                     </div>
+  193 |                 )}
+  194 | 
+  195 |             </div>
+  196 |         </div>
+  197 |     );
+  198 | };
+  199 | 
+  200 | export default ModelSelectorWindow;
+

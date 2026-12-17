@@ -1,0 +1,1290 @@
+===== FILE: electron_backup_safe/services/PhoneMirrorService.ts | total lines: 561 =====
+    1 | import http from 'http';
+    2 | import os from 'os';
+    3 | import crypto from 'crypto';
+    4 | import { URL } from 'url';
+    5 | import { WebSocketServer, WebSocket } from 'ws';
+    6 | import QRCode from 'qrcode';
+    7 | import { app } from 'electron';
+    8 | import { SettingsManager } from './SettingsManager';
+    9 | import { PHONE_MIRROR_HTML } from './phoneMirrorClient';
+   10 | 
+   11 | export interface PhoneMirrorInfo {
+   12 |   running: boolean;
+   13 |   enabled: boolean;
+   14 |   exposeOnLan: boolean;
+   15 |   port: number;
+   16 |   loopbackUrl: string | null;
+   17 |   primaryUrl: string | null;
+   18 |   lanUrls: string[];
+   19 |   token: string | null;
+   20 |   qrDataUrl: string | null;
+   21 |   clients: number;
+   22 | }
+   23 | 
+   24 | export type StreamEvent =
+   25 |   | { type: 'history'; messages: PersistedMessage[] }
+   26 |   | { type: 'user'; id: string; content: string; createdAt: string }
+   27 |   | { type: 'token'; streamId: string; token: string }
+   28 |   | { type: 'done'; streamId: string; content: string; createdAt: string }
+   29 |   | { type: 'error'; streamId: string; message: string };
+   30 | 
+   31 | interface PersistedMessage {
+   32 |   id: string;
+   33 |   role: 'user' | 'assistant';
+   34 |   content: string;
+   35 |   createdAt: string;
+   36 | }
+   37 | 
+   38 | const DEFAULT_PORT = 4123;
+   39 | const PORT_PROBE_RANGE = 12;
+   40 | const HISTORY_LIMIT = 40;
+   41 | const RATE_WINDOW_MS = 60_000;
+   42 | const RATE_HTTP_LIMIT = 120;
+   43 | const TOKEN_BYTES = 24;
+   44 | const HANDSHAKE_TIMEOUT_MS = 5_000;
+   45 | const STATUS_LISTENERS_KEY = Symbol('phone-mirror-status-listeners');
+   46 | 
+   47 | type StatusListener = (info: PhoneMirrorInfo) => void;
+   48 | 
+   49 | export class PhoneMirrorService {
+   50 |   private static _instance: PhoneMirrorService | null = null;
+   51 | 
+   52 |   private server: http.Server | null = null;
+   53 |   private wss: WebSocketServer | null = null;
+   54 |   private port = 0;
+   55 |   private token = '';
+   56 |   private exposeOnLan = false;
+   57 |   private history: PersistedMessage[] = [];
+   58 |   private livePartial: { streamId: string; tokens: string[] } | null = null;
+   59 |   private rateBuckets = new Map<string, { count: number; resetAt: number }>();
+   60 |   private statusListeners = new Set<StatusListener>();
+   61 |   private cachedInfo: PhoneMirrorInfo | null = null;
+   62 |   private starting: Promise<PhoneMirrorInfo> | null = null;
+   63 | 
+   64 |   static getInstance(): PhoneMirrorService {
+   65 |     if (!PhoneMirrorService._instance) PhoneMirrorService._instance = new PhoneMirrorService();
+   66 |     return PhoneMirrorService._instance;
+   67 |   }
+   68 | 
+   69 |   // ----- public lifecycle -----
+   70 | 
+   71 |   isRunning(): boolean {
+   72 |     return this.server !== null;
+   73 |   }
+   74 | 
+   75 |   async start(opts?: { exposeOnLan?: boolean; persist?: boolean }): Promise<PhoneMirrorInfo> {
+   76 |     if (this.starting) return this.starting;
+   77 |     if (this.isRunning()) {
+   78 |       if (typeof opts?.exposeOnLan === 'boolean' && opts.exposeOnLan !== this.exposeOnLan) {
+   79 |         return this.restart({ exposeOnLan: opts.exposeOnLan, persist: opts.persist });
+   80 |       }
+   81 |       return this.snapshot();
+   82 |     }
+   83 | 
+   84 |     const exposeOnLan = opts?.exposeOnLan ?? !!SettingsManager.getInstance().get('phoneMirrorExposeOnLan');
+   85 |     this.starting = this._start(exposeOnLan, opts?.persist !== false);
+   86 |     try {
+   87 |       return await this.starting;
+   88 |     } finally {
+   89 |       this.starting = null;
+   90 |     }
+   91 |   }
+   92 | 
+   93 |   async stop(opts?: { persist?: boolean }): Promise<void> {
+   94 |     if (opts?.persist !== false) {
+   95 |       SettingsManager.getInstance().set('phoneMirrorEnabled', false);
+   96 |     }
+   97 |     await this._teardown();
+   98 |     this.emitStatus();
+   99 |   }
+  100 | 
+  101 |   async restart(opts: { exposeOnLan: boolean; persist?: boolean }): Promise<PhoneMirrorInfo> {
+  102 |     await this._teardown();
+  103 |     return this.start({ exposeOnLan: opts.exposeOnLan, persist: opts.persist });
+  104 |   }
+  105 | 
+  106 |   async setExposeOnLan(value: boolean): Promise<PhoneMirrorInfo> {
+  107 |     SettingsManager.getInstance().set('phoneMirrorExposeOnLan', value);
+  108 |     if (!this.isRunning()) {
+  109 |       this.exposeOnLan = value;
+  110 |       return this.snapshot();
+  111 |     }
+  112 |     return this.restart({ exposeOnLan: value });
+  113 |   }
+  114 | 
+  115 |   async rotateToken(): Promise<PhoneMirrorInfo> {
+  116 |     this.token = generateToken();
+  117 |     this.disconnectAllClients(4401, 'Token rotated');
+  118 |     const info = await this.snapshot();
+  119 |     this.emitStatus(info);
+  120 |     return info;
+  121 |   }
+  122 | 
+  123 |   async dispose(): Promise<void> {
+  124 |     await this._teardown();
+  125 |     this.statusListeners.clear();
+  126 |   }
+  127 | 
+  128 |   // ----- public publishing API (called from ipcHandlers) -----
+  129 | 
+  130 |   publishUserMessage(id: string, content: string): void {
+  131 |     if (!this.isRunning() || !content?.trim()) return;
+  132 |     const msg: PersistedMessage = {
+  133 |       id: 'u:' + id,
+  134 |       role: 'user',
+  135 |       content,
+  136 |       createdAt: new Date().toISOString(),
+  137 |     };
+  138 |     this.recordHistory(msg);
+  139 |     this.broadcast({ type: 'user', id: msg.id, content: msg.content, createdAt: msg.createdAt });
+  140 |   }
+  141 | 
+  142 |   publishToken(streamId: string, token: string): void {
+  143 |     if (!this.isRunning() || !token) return;
+  144 |     if (!this.livePartial || this.livePartial.streamId !== streamId) {
+  145 |       this.livePartial = { streamId, tokens: [] };
+  146 |     }
+  147 |     this.livePartial.tokens.push(token);
+  148 |     this.broadcast({ type: 'token', streamId, token });
+  149 |   }
+  150 | 
+  151 |   publishDone(streamId: string, fullContent: string): void {
+  152 |     if (!this.isRunning()) return;
+  153 |     const createdAt = new Date().toISOString();
+  154 |     const content = fullContent || (this.livePartial?.streamId === streamId ? this.livePartial.tokens.join('') : '');
+  155 |     if (content.trim()) {
+  156 |       const msg: PersistedMessage = { id: 'a:' + streamId, role: 'assistant', content, createdAt };
+  157 |       this.recordHistory(msg);
+  158 |       this.broadcast({ type: 'done', streamId, content, createdAt });
+  159 |     }
+  160 |     if (this.livePartial?.streamId === streamId) this.livePartial = null;
+  161 |   }
+  162 | 
+  163 |   publishError(streamId: string, message: string): void {
+  164 |     if (!this.isRunning()) return;
+  165 |     this.broadcast({ type: 'error', streamId, message: String(message || 'Stream error') });
+  166 |     if (this.livePartial?.streamId === streamId) this.livePartial = null;
+  167 |   }
+  168 | 
+  169 |   // ----- snapshot / status -----
+  170 | 
+  171 |   async snapshot(): Promise<PhoneMirrorInfo> {
+  172 |     const enabled = !!SettingsManager.getInstance().get('phoneMirrorEnabled');
+  173 |     if (!this.isRunning()) {
+  174 |       const info: PhoneMirrorInfo = {
+  175 |         running: false,
+  176 |         enabled,
+  177 |         exposeOnLan: this.exposeOnLan,
+  178 |         port: 0,
+  179 |         loopbackUrl: null,
+  180 |         primaryUrl: null,
+  181 |         lanUrls: [],
+  182 |         token: null,
+  183 |         qrDataUrl: null,
+  184 |         clients: 0,
+  185 |       };
+  186 |       this.cachedInfo = info;
+  187 |       return info;
+  188 |     }
+  189 |     const loopbackUrl = `http://127.0.0.1:${this.port}/?t=${this.token}`;
+  190 |     const lanUrls = this.exposeOnLan
+  191 |       ? getLanIPs().map((ip) => `http://${ip}:${this.port}/?t=${this.token}`)
+  192 |       : [];
+  193 |     // If LAN is on, only advertise a real LAN URL — falling back to 127.0.0.1
+  194 |     // would print a QR code the phone cannot reach (loopback ≠ phone).
+  195 |     const primaryUrl = this.exposeOnLan ? (lanUrls[0] || null) : loopbackUrl;
+  196 |     const qrDataUrl = primaryUrl ? await safeQr(primaryUrl) : null;
+  197 |     const info: PhoneMirrorInfo = {
+  198 |       running: true,
+  199 |       enabled,
+  200 |       exposeOnLan: this.exposeOnLan,
+  201 |       port: this.port,
+  202 |       loopbackUrl,
+  203 |       primaryUrl,
+  204 |       lanUrls,
+  205 |       token: this.token,
+  206 |       qrDataUrl,
+  207 |       clients: this.wss ? this.wss.clients.size : 0,
+  208 |     };
+  209 |     this.cachedInfo = info;
+  210 |     return info;
+  211 |   }
+  212 | 
+  213 |   onStatusChange(listener: StatusListener): () => void {
+  214 |     this.statusListeners.add(listener);
+  215 |     return () => this.statusListeners.delete(listener);
+  216 |   }
+  217 | 
+  218 |   // ----- internals -----
+  219 | 
+  220 |   private async _start(exposeOnLan: boolean, persistEnabled: boolean): Promise<PhoneMirrorInfo> {
+  221 |     this.exposeOnLan = exposeOnLan;
+  222 |     this.token = generateToken();
+  223 | 
+  224 |     const host = exposeOnLan ? '0.0.0.0' : '127.0.0.1';
+  225 |     const basePort = DEFAULT_PORT;
+  226 |     const server = http.createServer((req, res) => this.handleHttp(req, res));
+  227 |     server.on('clientError', (_err, socket) => {
+  228 |       try { socket.destroy(); } catch (_) { /* noop */ }
+  229 |     });
+  230 | 
+  231 |     const port = await listenWithProbe(server, host, basePort, PORT_PROBE_RANGE);
+  232 |     this.server = server;
+  233 |     this.port = port;
+  234 | 
+  235 |     const wss = new WebSocketServer({ noServer: true });
+  236 |     this.wss = wss;
+  237 |     server.on('upgrade', (req, socket, head) => this.handleUpgrade(req as http.IncomingMessage, socket as any, head));
+  238 |     wss.on('connection', (ws, req) => this.handleWsConnection(ws, req));
+  239 | 
+  240 |     if (persistEnabled) {
+  241 |       SettingsManager.getInstance().set('phoneMirrorEnabled', true);
+  242 |       SettingsManager.getInstance().set('phoneMirrorExposeOnLan', exposeOnLan);
+  243 |     }
+  244 | 
+  245 |     const info = await this.snapshot();
+  246 |     this.emitStatus(info);
+  247 |     console.log(`[PhoneMirror] listening on ${host}:${port} (lan=${exposeOnLan})`);
+  248 |     return info;
+  249 |   }
+  250 | 
+  251 |   private async _teardown(): Promise<void> {
+  252 |     const wss = this.wss;
+  253 |     const server = this.server;
+  254 |     this.wss = null;
+  255 |     this.server = null;
+  256 |     this.port = 0;
+  257 |     this.token = '';
+  258 |     this.livePartial = null;
+  259 |     this.rateBuckets.clear();
+  260 |     if (wss) {
+  261 |       for (const c of wss.clients) {
+  262 |         try { c.close(1001, 'shutting down'); } catch (_) { /* noop */ }
+  263 |       }
+  264 |       await new Promise<void>((resolve) => wss.close(() => resolve()));
+  265 |     }
+  266 |     if (server) {
+  267 |       await new Promise<void>((resolve) => server.close(() => resolve()));
+  268 |     }
+  269 |   }
+  270 | 
+  271 |   private handleHttp(req: http.IncomingMessage, res: http.ServerResponse): void {
+  272 |     const remote = req.socket.remoteAddress || '0.0.0.0';
+  273 |     if (!this.rateAllow(remote)) {
+  274 |       res.writeHead(429, { 'Content-Type': 'text/plain', 'Retry-After': '30' });
+  275 |       res.end('Too many requests');
+  276 |       return;
+  277 |     }
+  278 |     const fullUrl = new URL(req.url || '/', 'http://localhost');
+  279 |     const provided = fullUrl.searchParams.get('t');
+  280 | 
+  281 |     // Health endpoint — minimal info, never reveals token or DB paths.
+  282 |     if (fullUrl.pathname === '/healthz') {
+  283 |       res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+  284 |       res.end(JSON.stringify({ ok: true, clients: this.wss ? this.wss.clients.size : 0 }));
+  285 |       return;
+  286 |     }
+  287 | 
+  288 |     if (fullUrl.pathname !== '/' && fullUrl.pathname !== '/index.html') {
+  289 |       res.writeHead(404, { 'Content-Type': 'text/plain' });
+  290 |       res.end('Not found');
+  291 |       return;
+  292 |     }
+  293 | 
+  294 |     if (!provided || !timingSafeEqualStr(provided, this.token)) {
+  295 |       res.writeHead(401, { 'Content-Type': 'text/plain' });
+  296 |       res.end('Pairing token missing or invalid.');
+  297 |       return;
+  298 |     }
+  299 | 
+  300 |     const csp = [
+  301 |       "default-src 'self'",
+  302 |       "script-src 'self' 'unsafe-inline'",
+  303 |       "style-src 'self' 'unsafe-inline'",
+  304 |       "img-src 'self' data:",
+  305 |       "connect-src 'self' ws: wss:",
+  306 |       "frame-ancestors 'none'",
+  307 |       "base-uri 'none'",
+  308 |     ].join('; ');
+  309 | 
+  310 |     res.writeHead(200, {
+  311 |       'Content-Type': 'text/html; charset=utf-8',
+  312 |       'Cache-Control': 'no-store',
+  313 |       'Content-Security-Policy': csp,
+  314 |       'X-Content-Type-Options': 'nosniff',
+  315 |       'Referrer-Policy': 'no-referrer',
+  316 |     });
+  317 |     res.end(PHONE_MIRROR_HTML);
+  318 |   }
+  319 | 
+  320 |   private handleUpgrade(req: http.IncomingMessage, socket: any, head: Buffer): void {
+  321 |     const remote = req.socket.remoteAddress || '0.0.0.0';
+  322 |     if (!this.rateAllow(remote)) {
+  323 |       socket.write('HTTP/1.1 429 Too Many Requests\r\n\r\n');
+  324 |       socket.destroy();
+  325 |       return;
+  326 |     }
+  327 |     let url: URL;
+  328 |     try { url = new URL(req.url || '/', 'http://localhost'); }
+  329 |     catch { socket.destroy(); return; }
+  330 | 
+  331 |     if (url.pathname !== '/ws') {
+  332 |       socket.write('HTTP/1.1 404 Not Found\r\n\r\n');
+  333 |       socket.destroy();
+  334 |       return;
+  335 |     }
+  336 | 
+  337 |     const provided = url.searchParams.get('t') || '';
+  338 |     if (!timingSafeEqualStr(provided, this.token)) {
+  339 |       // Custom 4401 close code signals "auth failed" to the client (won't reconnect).
+  340 |       socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+  341 |       socket.destroy();
+  342 |       return;
+  343 |     }
+  344 | 
+  345 |     const wss = this.wss;
+  346 |     if (!wss) { socket.destroy(); return; }
+  347 | 
+  348 |     // Drop any client that doesn't complete handshake quickly — avoids slow-loris.
+  349 |     let upgraded = false;
+  350 |     const handshakeTimer = setTimeout(() => { if (!upgraded) socket.destroy(); }, HANDSHAKE_TIMEOUT_MS);
+  351 |     wss.handleUpgrade(req, socket, head, (ws) => {
+  352 |       upgraded = true;
+  353 |       clearTimeout(handshakeTimer);
+  354 |       wss.emit('connection', ws, req);
+  355 |     });
+  356 |   }
+  357 | 
+  358 |   private handleWsConnection(ws: WebSocket, req: http.IncomingMessage): void {
+  359 |     // Send recent history immediately so a phone joining mid-session has context.
+  360 |     try {
+  361 |       ws.send(JSON.stringify({ type: 'history', messages: this.history.slice(-HISTORY_LIMIT) }));
+  362 |       // Replay live partial too, so a late joiner sees the in-flight response.
+  363 |       if (this.livePartial) {
+  364 |         for (const t of this.livePartial.tokens) {
+  365 |           ws.send(JSON.stringify({ type: 'token', streamId: this.livePartial.streamId, token: t }));
+  366 |         }
+  367 |       }
+  368 |     } catch (_) { /* client may be gone already */ }
+  369 | 
+  370 |     // Keepalive heartbeat. Drop dead clients within ~45s.
+  371 |     let alive = true;
+  372 |     ws.on('pong', () => { alive = true; });
+  373 |     const ping = setInterval(() => {
+  374 |       if (!alive) { try { ws.terminate(); } catch (_) {} return; }
+  375 |       alive = false;
+  376 |       try { ws.ping(); } catch (_) {}
+  377 |     }, 15_000);
+  378 | 
+  379 |     ws.on('close', () => {
+  380 |       clearInterval(ping);
+  381 |       this.emitStatus(); // update client count
+  382 |     });
+  383 |     ws.on('error', () => { /* swallow — close fires next */ });
+  384 | 
+  385 |     // Phone is read-only: ignore any inbound frames except control frames.
+  386 |     ws.on('message', () => { /* intentionally ignored */ });
+  387 | 
+  388 |     console.log(`[PhoneMirror] phone connected from ${req.socket.remoteAddress}`);
+  389 |     this.emitStatus();
+  390 |   }
+  391 | 
+  392 |   private broadcast(event: StreamEvent): void {
+  393 |     const wss = this.wss;
+  394 |     if (!wss) return;
+  395 |     const payload = JSON.stringify(event);
+  396 |     for (const client of wss.clients) {
+  397 |       if (client.readyState !== WebSocket.OPEN) continue;
+  398 |       // Backpressure guard: skip if buffered amount has run away (slow client).
+  399 |       if ((client as any).bufferedAmount > 1_000_000) continue;
+  400 |       try { client.send(payload); } catch (_) { /* noop */ }
+  401 |     }
+  402 |   }
+  403 | 
+  404 |   private recordHistory(msg: PersistedMessage): void {
+  405 |     this.history.push(msg);
+  406 |     if (this.history.length > HISTORY_LIMIT * 2) {
+  407 |       this.history.splice(0, this.history.length - HISTORY_LIMIT);
+  408 |     }
+  409 |   }
+  410 | 
+  411 |   private rateAllow(ip: string): boolean {
+  412 |     const now = Date.now();
+  413 |     let bucket = this.rateBuckets.get(ip);
+  414 |     if (!bucket || bucket.resetAt < now) {
+  415 |       bucket = { count: 0, resetAt: now + RATE_WINDOW_MS };
+  416 |       this.rateBuckets.set(ip, bucket);
+  417 |     }
+  418 |     bucket.count += 1;
+  419 |     // Cheap LRU pruning so the map can't grow unbounded.
+  420 |     if (this.rateBuckets.size > 256) {
+  421 |       for (const [k, v] of this.rateBuckets) {
+  422 |         if (v.resetAt < now) this.rateBuckets.delete(k);
+  423 |       }
+  424 |     }
+  425 |     return bucket.count <= RATE_HTTP_LIMIT;
+  426 |   }
+  427 | 
+  428 |   private disconnectAllClients(code: number, reason: string): void {
+  429 |     if (!this.wss) return;
+  430 |     for (const c of this.wss.clients) {
+  431 |       try { c.close(code, reason); } catch (_) {}
+  432 |     }
+  433 |   }
+  434 | 
+  435 |   private async emitStatus(prebuilt?: PhoneMirrorInfo): Promise<void> {
+  436 |     if (this.statusListeners.size === 0) return;
+  437 |     const info = prebuilt || (await this.snapshot());
+  438 |     for (const l of this.statusListeners) {
+  439 |       try { l(info); } catch (_) { /* noop */ }
+  440 |     }
+  441 |   }
+  442 | }
+  443 | 
+  444 | // ----- helpers -----
+  445 | 
+  446 | function generateToken(): string {
+  447 |   return crypto.randomBytes(TOKEN_BYTES).toString('base64url');
+  448 | }
+  449 | 
+  450 | function timingSafeEqualStr(a: string, b: string): boolean {
+  451 |   if (typeof a !== 'string' || typeof b !== 'string') return false;
+  452 |   const ab = Buffer.from(a);
+  453 |   const bb = Buffer.from(b);
+  454 |   if (ab.length !== bb.length) {
+  455 |     // Still compare to keep timing roughly constant.
+  456 |     const dummy = Buffer.alloc(ab.length || 1);
+  457 |     crypto.timingSafeEqual(ab.length ? ab : dummy, ab.length ? dummy : ab);
+  458 |     return false;
+  459 |   }
+  460 |   return crypto.timingSafeEqual(ab, bb);
+  461 | }
+  462 | 
+  463 | // Filter out interfaces a phone on the same WiFi will NEVER be able to reach:
+  464 | // - utun*: VPN tunnels (Tailscale, system VPN, WireGuard) — not on the LAN
+  465 | // - awdl*, llw*: Apple Wireless Direct Link / low-latency WLAN — peer-to-peer only
+  466 | // - anpi*, ap*: Apple Network Privacy / hotspot interfaces
+  467 | // - bridge*: Internet Sharing / Thunderbolt bridge — different subnet
+  468 | // - vmnet*, vboxnet*, docker*: virtualization-only networks
+  469 | // - veth*, br-*: Linux container networks
+  470 | const VIRTUAL_IFACE_RE = /^(utun|awdl|llw|anpi|ap\d|bridge|vmnet|vboxnet|docker|veth|br-|gif|stf|tap)/i;
+  471 | 
+  472 | function isPrivateLanIPv4(ip: string): boolean {
+  473 |   // RFC1918 — the only ranges a phone on the same Wi-Fi will share with the desktop.
+  474 |   if (ip.startsWith('10.')) return true;
+  475 |   if (ip.startsWith('192.168.')) return true;
+  476 |   if (ip.startsWith('172.')) {
+  477 |     const second = parseInt(ip.split('.')[1] || '0', 10);
+  478 |     return second >= 16 && second <= 31;
+  479 |   }
+  480 |   return false;
+  481 | }
+  482 | 
+  483 | function rankLanIp(name: string, ip: string): number {
+  484 |   // Lower score sorts earlier. We prefer:
+  485 |   //   1. en0/en1 (Wi-Fi or Ethernet on macOS) over higher en* (often virtual).
+  486 |   //   2. 192.168.x.x (home routers) over 10.x and 172.16-31.x.
+  487 |   let score = 100;
+  488 |   const m = name.match(/^en(\d+)$/i);
+  489 |   if (m) score = parseInt(m[1], 10); // en0 -> 0, en1 -> 1, ...
+  490 |   else if (/^eth\d+$|^enp/i.test(name)) score = 2;
+  491 |   else if (/^wlan\d+|^wlp/i.test(name)) score = 1;
+  492 |   if (ip.startsWith('192.168.')) score += 0;
+  493 |   else if (ip.startsWith('10.')) score += 10;
+  494 |   else score += 20; // 172.16-31.x
+  495 |   return score;
+  496 | }
+  497 | 
+  498 | function getLanIPs(): string[] {
+  499 |   const candidates: { ip: string; name: string }[] = [];
+  500 |   const ifaces = os.networkInterfaces();
+  501 |   for (const [name, list] of Object.entries(ifaces)) {
+  502 |     if (!list) continue;
+  503 |     if (VIRTUAL_IFACE_RE.test(name)) continue;
+  504 |     for (const a of list) {
+  505 |       if (a.family !== 'IPv4' || a.internal) continue;
+  506 |       if (!isPrivateLanIPv4(a.address)) continue;
+  507 |       candidates.push({ ip: a.address, name });
+  508 |     }
+  509 |   }
+  510 |   candidates.sort((a, b) => rankLanIp(a.name, a.ip) - rankLanIp(b.name, b.ip));
+  511 |   // De-dup while preserving order.
+  512 |   const seen = new Set<string>();
+  513 |   const out: string[] = [];
+  514 |   for (const c of candidates) {
+  515 |     if (seen.has(c.ip)) continue;
+  516 |     seen.add(c.ip);
+  517 |     out.push(c.ip);
+  518 |   }
+  519 |   return out;
+  520 | }
+  521 | 
+  522 | async function listenWithProbe(server: http.Server, host: string, basePort: number, range: number): Promise<number> {
+  523 |   for (let i = 0; i < range; i++) {
+  524 |     const port = basePort + i;
+  525 |     const ok = await tryListen(server, host, port);
+  526 |     if (ok) return port;
+  527 |   }
+  528 |   // Final attempt: ephemeral port chosen by OS.
+  529 |   return new Promise((resolve, reject) => {
+  530 |     server.once('error', reject);
+  531 |     server.listen(0, host, () => {
+  532 |       const addr = server.address();
+  533 |       if (addr && typeof addr === 'object') resolve(addr.port);
+  534 |       else reject(new Error('Failed to bind ephemeral port'));
+  535 |     });
+  536 |   });
+  537 | }
+  538 | 
+  539 | function tryListen(server: http.Server, host: string, port: number): Promise<boolean> {
+  540 |   return new Promise((resolve) => {
+  541 |     const onError = () => { server.removeListener('listening', onListening); resolve(false); };
+  542 |     const onListening = () => { server.removeListener('error', onError); resolve(true); };
+  543 |     server.once('error', onError);
+  544 |     server.once('listening', onListening);
+  545 |     try { server.listen(port, host); }
+  546 |     catch (_) { resolve(false); }
+  547 |   });
+  548 | }
+  549 | 
+  550 | async function safeQr(text: string): Promise<string | null> {
+  551 |   try {
+  552 |     return await QRCode.toDataURL(text, { errorCorrectionLevel: 'M', margin: 1, scale: 6 });
+  553 |   } catch (_) {
+  554 |     return null;
+  555 |   }
+  556 | }
+  557 | 
+  558 | // Avoid unused-symbol TS error for STATUS_LISTENERS_KEY; reserved for future external coordination.
+  559 | void STATUS_LISTENERS_KEY;
+  560 | // Reference Electron's `app` to keep the import live in case we later need userData paths.
+  561 | void app;
+
+===== FILE: electron_backup_safe/services/RateLimiter.ts | total lines: 115 =====
+    1 | /**
+    2 |  * RateLimiter - Token bucket rate limiter for LLM API calls
+    3 |  * Prevents 429 errors on free-tier API plans by queuing requests
+    4 |  * when the bucket is empty.
+    5 |  *
+    6 |  * BUG-4 fixes:
+    7 |  *   1. MAX_QUEUE_DEPTH cap — prevents unbounded memory growth under sustained load
+    8 |  *      (e.g. fast-text mode at 1 req/s with a 6 req/min limit → 54 waiters in 60s).
+    9 |  *   2. destroy() now rejects waiters instead of resolving them — the old behaviour
+   10 |  *      called resolve() with no token, silently bypassing the rate limit on shutdown.
+   11 |  */
+   12 | export class RateLimiter {
+   13 |     private tokens: number;
+   14 |     private readonly maxTokens: number;
+   15 |     private readonly refillRatePerSecond: number;
+   16 |     private lastRefillTime: number;
+   17 |     private waitQueue: Array<{ resolve: () => void; reject: (err: Error) => void }> = [];
+   18 |     private refillTimer: ReturnType<typeof setInterval> | null = null;
+   19 | 
+   20 |     // Hard cap on pending waiters — beyond this depth, new callers get an immediate
+   21 |     // rejection instead of queuing. Prevents memory explosion during rate-limit storms.
+   22 |     // 20 queued requests = ~33s of wait at 6 req/min (Groq free tier) before the first
+   23 |     // queued request even starts — anything beyond that is an abuse pattern.
+   24 |     private readonly MAX_QUEUE_DEPTH = 20;
+   25 | 
+   26 |     /**
+   27 |      * @param maxTokens - Maximum burst capacity (e.g. 30 for Groq free tier)
+   28 |      * @param refillRatePerSecond - Tokens added per second (e.g. 0.5 = 30/min)
+   29 |      */
+   30 |     constructor(maxTokens: number, refillRatePerSecond: number) {
+   31 |         this.maxTokens = maxTokens;
+   32 |         this.tokens = maxTokens;
+   33 |         this.refillRatePerSecond = refillRatePerSecond;
+   34 |         this.lastRefillTime = Date.now();
+   35 | 
+   36 |         // Refill tokens periodically. unref() so the timer does not keep the
+   37 |         // event loop alive — important for unit tests that create a limiter
+   38 |         // without explicitly destroy()ing it (otherwise `node --test` hangs
+   39 |         // forever waiting for the interval to drain).
+   40 |         this.refillTimer = setInterval(() => this.refill(), 1000);
+   41 |         if (this.refillTimer && typeof this.refillTimer.unref === 'function') {
+   42 |             this.refillTimer.unref();
+   43 |         }
+   44 |     }
+   45 | 
+   46 |     /**
+   47 |      * Acquire a token. Resolves immediately if available.
+   48 |      * If the bucket is empty, waits up to MAX_QUEUE_DEPTH slots.
+   49 |      * Throws RateLimitQueueFullError if the queue is full — callers should catch and fail-fast.
+   50 |      */
+   51 |     public async acquire(): Promise<void> {
+   52 |         this.refill();
+   53 | 
+   54 |         if (this.tokens >= 1) {
+   55 |             this.tokens -= 1;
+   56 |             return;
+   57 |         }
+   58 | 
+   59 |         if (this.waitQueue.length >= this.MAX_QUEUE_DEPTH) {
+   60 |             throw new Error(
+   61 |                 `Rate limiter queue full (${this.MAX_QUEUE_DEPTH} waiters) — request rejected to prevent memory overflow`
+   62 |             );
+   63 |         }
+   64 | 
+   65 |         // Wait for a token to become available
+   66 |         return new Promise<void>((resolve, reject) => {
+   67 |             this.waitQueue.push({ resolve, reject });
+   68 |         });
+   69 |     }
+   70 | 
+   71 |     private refill(): void {
+   72 |         const now = Date.now();
+   73 |         const elapsed = (now - this.lastRefillTime) / 1000;
+   74 |         const newTokens = elapsed * this.refillRatePerSecond;
+   75 | 
+   76 |         if (newTokens >= 1) {
+   77 |             this.tokens = Math.min(this.maxTokens, this.tokens + Math.floor(newTokens));
+   78 |             this.lastRefillTime = now;
+   79 | 
+   80 |             // Wake up waiting requests
+   81 |             while (this.waitQueue.length > 0 && this.tokens >= 1) {
+   82 |                 this.tokens -= 1;
+   83 |                 const waiter = this.waitQueue.shift()!;
+   84 |                 waiter.resolve();
+   85 |             }
+   86 |         }
+   87 |     }
+   88 | 
+   89 |     public destroy(): void {
+   90 |         if (this.refillTimer) {
+   91 |             clearInterval(this.refillTimer);
+   92 |             this.refillTimer = null;
+   93 |         }
+   94 |         // BUG-4 fix: reject (not resolve) all queued waiters on destroy.
+   95 |         // Previously called resolve() which let callers proceed without a token —
+   96 |         // silently bypassing the rate limit on app shutdown.
+   97 |         while (this.waitQueue.length > 0) {
+   98 |             const waiter = this.waitQueue.shift()!;
+   99 |             waiter.reject(new Error('RateLimiter destroyed — request cancelled'));
+  100 |         }
+  101 |     }
+  102 | }
+  103 | 
+  104 | /**
+  105 |  * Pre-configured rate limiters for known providers.
+  106 |  * These match documented free-tier limits.
+  107 |  */
+  108 | export function createProviderRateLimiters() {
+  109 |     return {
+  110 |         groq: new RateLimiter(6, 0.1),        // 6 req/min
+  111 |         gemini: new RateLimiter(120, 2.0),    // 120 req/min
+  112 |         openai: new RateLimiter(120, 2.0),    // 120 req/min
+  113 |         claude: new RateLimiter(120, 2.0),    // 120 req/min
+  114 |     };
+  115 | }
+
+===== FILE: electron_backup_safe/services/SettingsManager.ts | total lines: 214 =====
+    1 | import { app } from 'electron';
+    2 | 
+    3 | import fs from 'fs';
+    4 | import path from 'path';
+    5 | 
+    6 | export interface AppSettings {
+    7 |     // Only boot-critical or non-encrypted settings should live here.
+    8 |     // In the future, other non-secret data like 'language' or 'theme'
+    9 |     // can be moved here from CredentialsManager to allow early boot access.
+   10 |     isUndetectable?: boolean;
+   11 |     disguiseMode?: 'terminal' | 'settings' | 'activity' | 'none';
+   12 |     verboseLogging?: boolean;
+   13 |     actionButtonMode?: 'recap' | 'brainstorm';
+   14 |     groqFastTextMode?: boolean;
+   15 |     codexCliEnabled?: boolean;
+   16 |     codexCliPath?: string;
+   17 |     codexCliModel?: string;
+   18 |     codexCliFastModel?: string;
+   19 |     codexCliTimeoutMs?: number;
+   20 |     codexCliSandboxMode?: 'read-only' | 'workspace-write' | 'danger-full-access';
+   21 |     executionEngines?: {
+   22 |         judge0: { baseUrl: string; authToken: string; enabled: boolean };
+   23 |         customEngines: Array<{
+   24 |             name: string;
+   25 |             type: 'judge0' | 'custom';
+   26 |             baseUrl: string;
+   27 |             authToken?: string;
+   28 |             headers?: Record<string, string>;
+   29 |             languageMapping?: Record<string, string>;
+   30 |             enabled: boolean;
+   31 |         }>;
+   32 |     };
+   33 |     audio?: {
+   34 |         localModel?: string;
+   35 |     };
+   36 |     knowledgeMode?: boolean;
+   37 |     phoneMirrorEnabled?: boolean;
+   38 |     phoneMirrorExposeOnLan?: boolean;
+   39 |     localWhisperModel?: string;
+   40 |     // Per-channel model overrides for local Whisper. When
+   41 |     // localWhisperPerChannelEnabled is true, the two LocalWhisperSTT instances
+   42 |     // pick their own model (mic / system) instead of sharing localWhisperModel.
+   43 |     // Use case: tiny model for the user's own voice (predictable, fast) + a
+   44 |     // larger one for system audio (varied accents / jargon).
+   45 |     localWhisperPerChannelEnabled?: boolean;
+   46 |     localWhisperModelMic?: string;
+   47 |     localWhisperModelSystem?: string;
+   48 |     // Phase 6 — TelemetryService toggle. Defaults to true (local-only JSONL).
+   49 |     // When false, no telemetry is written to disk and no sinks fire.
+   50 |     telemetryEnabled?: boolean;
+   51 |     // Phase 9 — privacy/retention controls. Foundation only. Encryption is
+   52 |     // documented in docs/engineering/LOCAL_DB_ENCRYPTION_DESIGN.md.
+   53 |     // 'forever' (default), '7d', '30d', or 'never' (do not store transcripts).
+   54 |     meetingRetention?: 'forever' | '7d' | '30d' | 'never';
+   55 |     providerDataScopes?: {
+   56 |         transcript?: boolean;
+   57 |         screenshots?: boolean;
+   58 |         reference_files?: boolean;
+   59 |         profile_history?: boolean;
+   60 |         embeddings?: boolean;
+   61 |         post_call_summary?: boolean;
+   62 |     };
+   63 |     // Screen-understanding routing — VISION-ONLY architecture (legacy OCR removed from runtime).
+   64 |     //   vision_first   — Default. Send screenshot to the first available vision-capable provider; cascade through fallback chain on failure.
+   65 |     //   vision_only    — Stricter: require vision-capable provider. No text-only provider fallback. No OCR fallback.
+   66 |     //   private_vision — Local vision only (Ollama image-capable / Codex local / approved local custom). Never call cloud vision. Hard error if no local vision provider available.
+   67 |     screenUnderstandingMode?: 'vision_first' | 'vision_only' | 'private_vision';
+   68 |     // When true (default) and the active mode is a technical / coding interview, prefer
+   69 |     // direct vision LLM over structured-extract-then-answer for lowest latency.
+   70 |     technicalInterviewVisionFirst?: boolean;
+   71 |     // When true, the microphone audio from the user's side is dropped before
+   72 |     // being sent to the STT pipeline during a live interview. The mic hardware
+   73 |     // stays initialised for level metering and watchdog recovery; only the
+   74 |     // transcription data is gated. Disable for mock interview / self-testing mode.
+   75 |     onlyInterviewerMode?: boolean;
+   76 |     // When true, the native DSP raises the VAD aggressiveness to VeryAggressive
+   77 |     // and the RMS gate threshold from 100 → 250 to filter out keyboard noise,
+   78 |     // fan hum, and similar background interference (inspired by MS Teams / Krisp).
+   79 |     noiseCancellationEnabled?: boolean;
+   80 |     // When true, the app enters "Mock Interview" mode: the user's microphone is
+   81 |     // routed to the interviewer STT channel so the user can practice asking
+   82 |     // questions and get AI-generated answers. System audio capture is suspended.
+   83 |     mockInterviewMode?: boolean;
+   84 | }
+   85 | 
+   86 | export const VALID_SCREEN_UNDERSTANDING_MODES = ['vision_first', 'vision_only', 'private_vision'] as const;
+   87 | export type ScreenUnderstandingMode = typeof VALID_SCREEN_UNDERSTANDING_MODES[number];
+   88 | 
+   89 | // LEGACY values kept ONLY for migration of existing settings.json files written by older builds.
+   90 | // New code MUST NOT branch on these — they are normalized to a VALID_SCREEN_UNDERSTANDING_MODES value on load.
+   91 | const LEGACY_SCREEN_MODE_MIGRATION: Record<string, ScreenUnderstandingMode> = {
+   92 |     auto: 'vision_first',
+   93 |     balanced: 'vision_first',
+   94 |     best: 'vision_first',
+   95 |     fast: 'vision_first',
+   96 |     ocr_only: 'vision_first',
+   97 |     private: 'private_vision',
+   98 | };
+   99 | 
+  100 | export class SettingsManager {
+  101 |     private static instance: SettingsManager;
+  102 |     private settings: AppSettings = {};
+  103 |     private settingsPath: string;
+  104 | 
+  105 |     private constructor() {
+  106 |         if (!app.isReady()) {
+  107 |             throw new Error('[SettingsManager] Cannot initialize before app.whenReady()');
+  108 |         }
+  109 |         this.settingsPath = path.join(app.getPath('userData'), 'settings.json');
+  110 |         this.loadSettings();
+  111 |         // Ensure Codex CLI is enabled by default on Windows
+  112 |         if (process.platform === 'win32' && this.settings.codexCliEnabled === undefined) {
+  113 |           this.settings.codexCliEnabled = true;
+  114 |           this.saveSettings();
+  115 |         }
+  116 |         // Ensure Codex CLI is enabled by default on Windows
+  117 |         if (process.platform === 'win32' && this.settings.codexCliEnabled === undefined) {
+  118 |           this.settings.codexCliEnabled = true;
+  119 |           this.saveSettings();
+  120 |         }
+  121 |     }
+  122 | 
+  123 |     public static getInstance(): SettingsManager {
+  124 |         if (!SettingsManager.instance) {
+  125 |             SettingsManager.instance = new SettingsManager();
+  126 |         }
+  127 |         return SettingsManager.instance;
+  128 |     }
+  129 | 
+  130 |     public get<K extends keyof AppSettings>(key: K): AppSettings[K] {
+  131 |         return this.settings[key];
+  132 |     }
+  133 | 
+  134 |     public set<K extends keyof AppSettings>(key: K, value: AppSettings[K]): void {
+  135 |         this.settings[key] = value;
+  136 |         this.saveSettings();
+  137 |     }
+  138 | 
+  139 |     // Resolved screen-understanding mode with default and runtime validation.
+  140 |     // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+  141 |     public getScreenUnderstandingMode(): ScreenUnderstandingMode {
+  142 |         const stored = this.settings.screenUnderstandingMode;
+  143 |         if (stored && (VALID_SCREEN_UNDERSTANDING_MODES as readonly string[]).includes(stored)) {
+  144 |             return stored;
+  145 |         }
+  146 |         return 'vision_first';
+  147 |     }
+  148 | 
+  149 |     public setScreenUnderstandingMode(mode: ScreenUnderstandingMode): void {
+  150 |         if (!(VALID_SCREEN_UNDERSTANDING_MODES as readonly string[]).includes(mode)) {
+  151 |             throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+  152 |         }
+  153 |         this.settings.screenUnderstandingMode = mode;
+  154 |         this.saveSettings();
+  155 |     }
+  156 | 
+  157 |     public getTechnicalInterviewVisionFirst(): boolean {
+  158 |         return this.settings.technicalInterviewVisionFirst !== false;
+  159 |     }
+  160 | 
+  161 |     private loadSettings(): void {
+  162 |         try {
+  163 |             if (fs.existsSync(this.settingsPath)) {
+  164 |                 const data = fs.readFileSync(this.settingsPath, 'utf8');
+  165 |                 try {
+  166 |                     const parsed = JSON.parse(data);
+  167 |                     // Minimal validation to ensure it's an object before assigning
+  168 |                     if (typeof parsed === 'object' && parsed !== null) {
+  169 |                         this.settings = parsed;
+  170 |                         this.migrateLegacySettings();
+  171 |                         console.log('[SettingsManager] Settings loaded successfully', { keys: Object.keys(this.settings).length });
+  172 |                     } else {
+  173 |                         throw new Error('Settings JSON is not a valid object');
+  174 |                     }
+  175 |                 } catch (parseError) {
+  176 |                     console.error('[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:', parseError);
+  177 |                     this.settings = {};
+  178 |                 }
+  179 |                 console.log('[SettingsManager] Settings loaded');
+  180 |             }
+  181 |         } catch (e) {
+  182 |             console.error('[SettingsManager] Failed to read settings file:', e);
+  183 |             this.settings = {};
+  184 |         }
+  185 |     }
+  186 | 
+  187 |     // Normalize legacy screen-understanding mode values written by older builds.
+  188 |     // Runs once on load; rewrites settings.json if any migration was applied.
+  189 |     private migrateLegacySettings(): void {
+  190 |         const raw = this.settings.screenUnderstandingMode as unknown as string | undefined;
+  191 |         if (!raw) return;
+  192 |         if ((VALID_SCREEN_UNDERSTANDING_MODES as readonly string[]).includes(raw)) return;
+  193 |         const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  194 |         if (migrated) {
+  195 |             console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" → "${migrated}" (OCR runtime path removed)`);
+  196 |             this.settings.screenUnderstandingMode = migrated;
+  197 |             this.saveSettings();
+  198 |         } else {
+  199 |             console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" — defaulting to vision_first`);
+  200 |             this.settings.screenUnderstandingMode = 'vision_first';
+  201 |             this.saveSettings();
+  202 |         }
+  203 |     }
+  204 | 
+  205 |     private saveSettings(): void {
+  206 |         try {
+  207 |             const tmpPath = this.settingsPath + '.tmp';
+  208 |             fs.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  209 |             fs.renameSync(tmpPath, this.settingsPath);
+  210 |         } catch (e) {
+  211 |             console.error('[SettingsManager] Failed to save settings:', e);
+  212 |         }
+  213 |     }
+  214 | }
+
+===== FILE: electron_backup_safe/services/StealthKeyboardManager.ts | total lines: 392 =====
+    1 | import { BrowserWindow, shell, systemPreferences } from 'electron';
+    2 | import type { CapturedKey } from '../audio/nativeModuleLoader';
+    3 | import { isVerboseLogging } from '../verboseLog';
+    4 | 
+    5 | /**
+    6 |  * Lifecycle owner for the macOS CGEventTap. JS-side state machine for the
+    7 |  * "stealth typing mode" that lets the user type into Natively without their
+    8 |  * foreground app (Zoom, browser, etc.) ever losing key/frontmost status at
+    9 |  * the OS level.
+   10 |  *
+   11 |  * # Activation
+   12 |  *
+   13 |  * `toggle()` flips between active and inactive. The activation hotkey
+   14 |  * (Cmd/Ctrl+Shift+Space, registered via globalShortcut) calls toggle().
+   15 |  * Carbon hotkey processing happens BEFORE the session event tap, so the
+   16 |  * hotkey itself is consumed by globalShortcut and never reaches our tap —
+   17 |  * meaning toggle() works cleanly without us special-casing the hotkey
+   18 |  * keycode in the captured stream.
+   19 |  *
+   20 |  * # Captured-event flow
+   21 |  *
+   22 |  * Worker thread (in Rust) → ThreadsafeFunction → this manager's `onKey`
+   23 |  * callback → broadcast `stealth-key-captured` IPC to the overlay window.
+   24 |  * The renderer accumulates `chars` into the chat input value programmatically
+   25 |  * (no DOM keyboard event ever fires on the panel — the input never has to
+   26 |  * become focused).
+   27 |  *
+   28 |  * # Esc / Enter handling
+   29 |  *
+   30 |  * Esc (keyCode 53) and Cmd+Enter inside the captured stream auto-stop the
+   31 |  * tap. We handle this in main rather than relying on the renderer to call
+   32 |  * stop() because the renderer might be slow / unmounted, and a stuck tap
+   33 |  * means the user's keystrokes vanish into the void.
+   34 |  *
+   35 |  * # Permission failure
+   36 |  *
+   37 |  * `start()` returns false if Accessibility is not granted. We surface this
+   38 |  * to the renderer via `stealth-tap-state` ({active:false, error:'permission'})
+   39 |  * and offer to open System Settings via the helper below.
+   40 |  */
+   41 | export class StealthKeyboardManager {
+   42 |     private static instance: StealthKeyboardManager | null = null;
+   43 | 
+   44 |     private tap: any | null = null; // StealthKeyboardTap instance from native module
+   45 |     private active = false;
+   46 |     private nativeAvailable = false;
+   47 |     private idleTimer: NodeJS.Timeout | null = null;
+   48 |     /// Explicit reference to the overlay BrowserWindow that should receive
+   49 |     /// captured-key broadcasts. Without this, broadcast() falls back to
+   50 |     /// `BrowserWindow.getAllWindows()` which fan-outs every keystroke to
+   51 |     /// settings windows, cropper, model selector — any window that exists.
+   52 |     /// If a future settings window registers an `onStealthKeyCaptured`
+   53 |     /// listener (intentionally or accidentally during development), it
+   54 |     /// would silently receive every user keystroke. Scoping prevents this.
+   55 |     private overlayWebContents: Electron.WebContents | null = null;
+   56 |     /// Monotonic counter incremented on every setOverlayWindow call. The
+   57 |     /// 'closed' listener captures the token at registration time and only
+   58 |     /// nulls overlayWebContents if the token still matches. Without this,
+   59 |     /// equality on WebContents identity is unreliable — Electron may reuse
+   60 |     /// WebContents instances after `webContents.reload()`, so a `closed`
+   61 |     /// event from window A could spuriously null a later registration of
+   62 |     /// window B that happens to have the same WebContents reference.
+   63 |     private overlayRegistrationToken: number = 0;
+   64 |     // Idle window before we auto-disengage. Long enough that the user can
+   65 |     // pause to think mid-question without losing the tap, short enough that
+   66 |     // a stuck tap can't eat keystrokes into the void if the renderer crashes
+   67 |     // or the user wandered away. Tunable per UX feedback.
+   68 |     private static readonly IDLE_TIMEOUT_MS = 10_000;
+   69 | 
+   70 |     private constructor() {
+   71 |         this.tap = this.createTapInstance();
+   72 |         this.nativeAvailable = this.tap !== null;
+   73 |     }
+   74 | 
+   75 |     public static getInstance(): StealthKeyboardManager {
+   76 |         if (!StealthKeyboardManager.instance) {
+   77 |             StealthKeyboardManager.instance = new StealthKeyboardManager();
+   78 |         }
+   79 |         return StealthKeyboardManager.instance;
+   80 |     }
+   81 | 
+   82 |     /**
+   83 |      * Register the overlay BrowserWindow as the sole recipient of
+   84 |      * captured-key broadcasts. Called from WindowHelper after the overlay
+   85 |      * is created. State broadcasts (active/inactive) still fan out to all
+   86 |      * windows (cheap, low-sensitivity); only key events are scoped.
+   87 |      */
+   88 |     public setOverlayWindow(win: BrowserWindow | null): void {
+   89 |         // ROUND 4 FIX (#5): bump the token on EVERY call, including null
+   90 |         // clears. R3 had skipped the bump on null which technically worked
+   91 |         // for token comparison, but lost the defensive property that any
+   92 |         // prior window's 'closed' handler is invalidated the moment a new
+   93 |         // setOverlayWindow() runs (regardless of new value). One u64
+   94 |         // increment is free; the safety margin is real.
+   95 |         const myToken = ++this.overlayRegistrationToken;
+   96 |         if (!win) {
+   97 |             this.overlayWebContents = null;
+   98 |             return;
+   99 |         }
+  100 |         // ROUND 2 FIX (#5): Issue a fresh registration token so any
+  101 |         // previously-registered window's 'closed' handler can detect that
+  102 |         // it's been superseded and skip the null-out. Identity comparison
+  103 |         // on WebContents was brittle (WebContents can be reused after
+  104 |         // reload, leading to false equality and spurious nulling).
+  105 |         this.overlayWebContents = !win.isDestroyed() ? win.webContents : null;
+  106 |         win.once('closed', () => {
+  107 |             // Only clear if THIS registration is still the active one.
+  108 |             // A later setOverlayWindow() bumped the token; in that case
+  109 |             // the closure of an older window must NOT touch the field.
+  110 |             if (this.overlayRegistrationToken === myToken) {
+  111 |                 this.overlayWebContents = null;
+  112 |             }
+  113 |         });
+  114 |     }
+  115 | 
+  116 |     /** True if the native module shipped with stealth-tap support. */
+  117 |     public isAvailable(): boolean {
+  118 |         return this.nativeAvailable;
+  119 |     }
+  120 | 
+  121 |     /** True if Accessibility is granted right now. */
+  122 |     public isPermissionGranted(): boolean {
+  123 |         if (process.platform !== 'darwin') return false;
+  124 |         // Prefer Electron's systemPreferences (well-supported, no rebuild
+  125 |         // required). Fall back to the native module's check if Electron's
+  126 |         // API is unavailable in this version.
+  127 |         try {
+  128 |             return systemPreferences.isTrustedAccessibilityClient(false);
+  129 |         } catch {
+  130 |             return this.callNativePermissionCheck();
+  131 |         }
+  132 |     }
+  133 | 
+  134 |     /**
+  135 |      * Trigger the macOS Accessibility prompt. Returns the current trust state
+  136 |      * (almost always false on first call — user needs to grant in System
+  137 |      * Settings, then restart the app for the tap to bind).
+  138 |      */
+  139 |     public requestPermission(): boolean {
+  140 |         if (process.platform !== 'darwin') return false;
+  141 |         try {
+  142 |             // Pass true to surface the prompt. macOS shows the standard
+  143 |             // "App would like to control your computer" dialog.
+  144 |             return systemPreferences.isTrustedAccessibilityClient(true);
+  145 |         } catch {
+  146 |             return false;
+  147 |         }
+  148 |     }
+  149 | 
+  150 |     /** Open System Settings → Privacy & Security → Accessibility directly. */
+  151 |     public openSettings(): void {
+  152 |         if (process.platform !== 'darwin') return;
+  153 |         // x-apple.systempreferences URL scheme: documented (mostly) and
+  154 |         // stable across recent macOS versions. Falls back to the general
+  155 |         // privacy pane if the deep link fails.
+  156 |         // shell.openExternal in this Electron version is locally typed to
+  157 |         // return a boolean (legacy sync signature) rather than Promise<void>
+  158 |         // — wrap in Promise.resolve so we can chain. Two-level catch: first
+  159 |         // catches the deep-link failure and tries the parent pane; second
+  160 |         // catches the fallback's failure and logs. Without the outer catch,
+  161 |         // the fallback's rejection would be a floating promise warning.
+  162 |         const tryOpen = (url: string): Promise<unknown> =>
+  163 |             Promise.resolve(shell.openExternal(url));
+  164 |         tryOpen('x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility')
+  165 |             .catch(() => tryOpen('x-apple.systempreferences:com.apple.preference.security'))
+  166 |             .catch((e: unknown) => {
+  167 |                 console.error('[StealthKeyboardManager] failed to open Accessibility settings:', e);
+  168 |             });
+  169 |     }
+  170 | 
+  171 |     /** True while the tap is engaged and capturing keystrokes. */
+  172 |     public isActive(): boolean {
+  173 |         return this.active;
+  174 |     }
+  175 | 
+  176 |     /**
+  177 |      * Engage the tap. Returns false if the native module isn't available
+  178 |      * or Accessibility isn't granted; the renderer should drive the user
+  179 |      * through the permission flow in that case.
+  180 |      */
+  181 |     public start(): boolean {
+  182 |         if (!this.tap) return false;
+  183 |         if (this.active) return true;
+  184 | 
+  185 |         // ROUND 2 FIX (#12): Flip active=true BEFORE tap.start() so the
+  186 |         // first captured callback (which can fire on the worker thread the
+  187 |         // instant the tap binds, before this method returns) doesn't hit
+  188 |         // handleCapturedKey's `if (!this.active) return;` guard and drop
+  189 |         // the first keystroke. Roll back to false on tap.start failure.
+  190 |         //
+  191 |         // ROUND 3 FIX (#7): also broadcast active=true BEFORE calling
+  192 |         // tap.start(). Otherwise, a captured Esc that fires between
+  193 |         // tap.start() returning and the broadcast at the end of this method
+  194 |         // would invoke handleCapturedKey → broadcastState({active:false})
+  195 |         // BEFORE we send {active:true} — renderer sees inverted ordering and
+  196 |         // its stealthTapActiveRef diverges from manager's actual state.
+  197 |         // Sending active=true first means the worst case is one spurious
+  198 |         // {active:false} broadcast on permission failure (corrected below).
+  199 |         this.active = true;
+  200 |         this.broadcastState({ active: true });
+  201 |         let ok = false;
+  202 |         try {
+  203 |             ok = this.tap.start((err: Error | null, ev: CapturedKey) => {
+  204 |                 if (err) {
+  205 |                     console.error('[StealthKeyboardManager] tap callback error:', err);
+  206 |                     return;
+  207 |                 }
+  208 |                 // Defensive: napi-rs may invoke the callback with `undefined`
+  209 |                 // ev during tsfn shutdown / abort sequences. Without this
+  210 |                 // guard, `ev.isKeyDown` below throws → uncaught exception.
+  211 |                 if (!ev) return;
+  212 |                 this.handleCapturedKey(ev);
+  213 |             });
+  214 |         } catch (e) {
+  215 |             this.active = false;
+  216 |             this.broadcastState({ active: false }); // correct the optimistic broadcast
+  217 |             console.error('[StealthKeyboardManager] tap.start threw:', e);
+  218 |             return false;
+  219 |         }
+  220 | 
+  221 |         if (!ok) {
+  222 |             this.active = false;
+  223 |             // Override the optimistic active=true with the failure reason.
+  224 |             this.broadcastState({ active: false, reason: 'permission' });
+  225 |             return false;
+  226 |         }
+  227 | 
+  228 |         // ROUND 4 FIX (#3): hide aux windows that are still visible. With
+  229 |         // panel-nonactivating, NSPanel blur fires unreliably so Settings /
+  230 |         // ModelSelector / Cropper can stay open after the user thinks they
+  231 |         // dismissed them. If the tap engages while one is open, the user
+  232 |         // sees a stale window with dead inputs (tap intercepts keystrokes
+  233 |         // at OS level → routes to overlay, not the aux window's React
+  234 |         // tree). Hiding here closes the loop: engaging the tap = "I want
+  235 |         // to type into Natively now" implies "no other Natively windows
+  236 |         // should be competing for input."
+  237 |         this.hideAuxWindowsForStealth();
+  238 | 
+  239 |         this.armIdleTimer();
+  240 |         return true;
+  241 |     }
+  242 | 
+  243 |     /**
+  244 |      * Hide Settings / ModelSelector / Cropper if they happen to be visible
+  245 |      * when the stealth tap engages. Lazy require()'d to avoid pulling those
+  246 |      * helpers into early boot.
+  247 |      */
+  248 |     private hideAuxWindowsForStealth(): void {
+  249 |         try {
+  250 |             // eslint-disable-next-line @typescript-eslint/no-var-requires
+  251 |             const { AppState } = require('../main');
+  252 |             const app = AppState.getInstance();
+  253 |             const settings = app?.settingsWindowHelper?.getSettingsWindow?.();
+  254 |             if (settings && !settings.isDestroyed() && settings.isVisible()) {
+  255 |                 app.settingsWindowHelper.closeWindow();
+  256 |             }
+  257 |             const modelSel = app?.modelSelectorWindowHelper?.getWindow?.();
+  258 |             if (modelSel && !modelSel.isDestroyed() && modelSel.isVisible()) {
+  259 |                 app.modelSelectorWindowHelper.hideWindow();
+  260 |             }
+  261 |             // Cropper: don't auto-close — if the user is mid-selection, hiding
+  262 |             // would lose their crop. Cropper's own 'show' handler stops the
+  263 |             // tap (the inverse direction), so the conflict is already
+  264 |             // unidirectional and acceptable.
+  265 |         } catch (e) {
+  266 |             console.error('[StealthKeyboardManager] hideAuxWindowsForStealth failed:', e);
+  267 |         }
+  268 |     }
+  269 | 
+  270 |     /** Disengage the tap. Safe to call when inactive. */
+  271 |     public stop(): void {
+  272 |         this.clearIdleTimer();
+  273 |         if (!this.tap) return;
+  274 |         if (!this.active) return;
+  275 |         this.tap.stop();
+  276 |         this.active = false;
+  277 |         this.broadcastState({ active: false });
+  278 |     }
+  279 | 
+  280 |     private armIdleTimer(): void {
+  281 |         // Guard against creating an orphan timer if a late-arriving captured
+  282 |         // event tries to arm us after stop() already ran. Without this, a
+  283 |         // captured-key IPC queued by the worker thread before stop() but
+  284 |         // processed after would call armIdleTimer on an inactive manager,
+  285 |         // creating a 10s zombie timer that fires and calls stop() (no-op
+  286 |         // because already inactive — benign, but log noise + zero value).
+  287 |         // The guard is fine to put here even though armIdleTimer is also
+  288 |         // called from start() right after `this.active = true` is set.
+  289 |         if (!this.active) return;
+  290 |         this.clearIdleTimer();
+  291 |         this.idleTimer = setTimeout(() => {
+  292 |             // No captured keystroke for IDLE_TIMEOUT_MS — assume the user
+  293 |             // walked away or context-switched. Disengage so subsequent typing
+  294 |             // goes to whatever they're now focused on, not into a hidden tap.
+  295 |             if (this.active) this.stop();
+  296 |         }, StealthKeyboardManager.IDLE_TIMEOUT_MS);
+  297 |     }
+  298 | 
+  299 |     private clearIdleTimer(): void {
+  300 |         if (this.idleTimer) {
+  301 |             clearTimeout(this.idleTimer);
+  302 |             this.idleTimer = null;
+  303 |         }
+  304 |     }
+  305 | 
+  306 |     /** Toggle active state. Bound to the activation hotkey. */
+  307 |     public toggle(): boolean {
+  308 |         if (this.active) {
+  309 |             this.stop();
+  310 |             return false;
+  311 |         }
+  312 |         return this.start();
+  313 |     }
+  314 | 
+  315 |     // ─── internals ───────────────────────────────────────────────────────
+  316 | 
+  317 |     private createTapInstance(): any | null {
+  318 |         if (process.platform !== 'darwin') return null;
+  319 |         try {
+  320 |             // eslint-disable-next-line @typescript-eslint/no-var-requires
+  321 |             const { loadNativeModule } = require('../audio/nativeModuleLoader');
+  322 |             const native = loadNativeModule();
+  323 |             if (!native) return null;
+  324 |             const Ctor = native.StealthKeyboardTap;
+  325 |             if (typeof Ctor !== 'function') {
+  326 |                 if (isVerboseLogging()) {
+  327 |                     console.warn(
+  328 |                         '[StealthKeyboardManager] StealthKeyboardTap constructor missing from native binary — rebuild with `npm run build:native` for stealth typing'
+  329 |                     );
+  330 |                 }
+  331 |                 return null;
+  332 |             }
+  333 |             return new Ctor();
+  334 |         } catch (e) {
+  335 |             // Errors here are load failures, not user-correctable conditions —
+  336 |             // always log so build/dist issues surface. Verbose-gating these
+  337 |             // would mask real bugs.
+  338 |             console.error('[StealthKeyboardManager] failed to instantiate native tap:', e);
+  339 |             return null;
+  340 |         }
+  341 |     }
+  342 | 
+  343 |     private callNativePermissionCheck(): boolean {
+  344 |         try {
+  345 |             // eslint-disable-next-line @typescript-eslint/no-var-requires
+  346 |             const { loadNativeModule } = require('../audio/nativeModuleLoader');
+  347 |             const native = loadNativeModule();
+  348 |             return typeof native?.isAccessibilityGranted === 'function'
+  349 |                 ? native.isAccessibilityGranted()
+  350 |                 : false;
+  351 |         } catch {
+  352 |             return false;
+  353 |         }
+  354 |     }
+  355 | 
+  356 |     private handleCapturedKey(ev: CapturedKey): void {
+  357 |         // Auto-exit on Esc. ORDER MATTERS: send the captured key event
+  358 |         // FIRST, then stop() (which broadcasts the inactive state). See
+  359 |         // the renderer's escSuppressUntilNextActive flag for the matching
+  360 |         // half of the ordering invariant.
+  361 |         if (ev.isKeyDown && ev.keyCode === 53) {
+  362 |             this.sendKeyToOverlay(ev);
+  363 |             this.stop();
+  364 |             return;
+  365 |         }
+  366 |         // Drop captured events that arrive after stop().
+  367 |         if (!this.active) return;
+  368 |         this.armIdleTimer();
+  369 |         this.sendKeyToOverlay(ev);
+  370 |     }
+  371 | 
+  372 |     private sendKeyToOverlay(ev: CapturedKey): void {
+  373 |         // Captured keystrokes are sensitive — never fan out. Send only to
+  374 |         // the registered overlay webContents. If unset (e.g., overlay not
+  375 |         // yet created), drop. The user wouldn't see the result anyway.
+  376 |         if (this.overlayWebContents && !this.overlayWebContents.isDestroyed()) {
+  377 |             this.overlayWebContents.send('stealth-key-captured', ev);
+  378 |         }
+  379 |     }
+  380 | 
+  381 |     private broadcastState(state: { active: boolean; reason?: string }): void {
+  382 |         this.broadcast('stealth-tap-state', state);
+  383 |     }
+  384 | 
+  385 |     private broadcast(channel: string, payload: unknown): void {
+  386 |         for (const win of BrowserWindow.getAllWindows()) {
+  387 |             if (!win.isDestroyed()) {
+  388 |                 win.webContents.send(channel, payload);
+  389 |             }
+  390 |         }
+  391 |     }
+  392 | }
+

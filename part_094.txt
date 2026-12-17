@@ -1,0 +1,1787 @@
+===== FILE: electron/main/SafeIPC.ts | total lines: 666 =====
+    1 | /**
+    2 |  * Safe IPC Communication Layer
+    3 |  * Type-safe, validated IPC wrapper for Main-Renderer and Main-Worker communication
+    4 |  */
+    5 | 
+    6 | import { ipcMain, IpcMainInvokeEvent, WebContents, MessageChannelMain, BrowserWindow } from 'electron';
+    7 | import { z } from 'zod';
+    8 | 
+    9 | export interface IPCChannelDefinition<TInput = unknown, TOutput = unknown> {
+   10 |   name: string;
+   11 |   inputSchema?: z.ZodSchema<TInput>;
+   12 |   outputSchema?: z.ZodSchema<TOutput>;
+   13 |   description?: string;
+   14 |   timeout?: number;
+   15 | }
+   16 | 
+   17 | export interface IPCMessage<T = unknown> {
+   18 |   id: string;
+   19 |   channel: string;
+   20 |   payload: T;
+   21 |   timestamp: number;
+   22 |   requestId?: string;
+   23 | }
+   24 | 
+   25 | export interface IPCResponse<T = unknown> {
+   26 |   id: string;
+   27 |   requestId: string;
+   28 |   success: boolean;
+   29 |   data?: T;
+   30 |   error?: {
+   31 |     code: string;
+   32 |     message: string;
+   33 |     details?: unknown;
+   34 |   };
+   35 |   timestamp: number;
+   36 | }
+   37 | 
+   38 | export interface IPCError extends Error {
+   39 |   code: string;
+   40 |   channel?: string;
+   41 |   details?: unknown;
+   42 | }
+   43 | 
+   44 | class IPCValidationError extends Error implements IPCError {
+   45 |   code = 'IPC_VALIDATION_ERROR';
+   46 |   channel?: string;
+   47 |   details?: unknown;
+   48 | 
+   49 |   constructor(message: string, channel?: string, details?: unknown) {
+   50 |     super(message);
+   51 |     this.name = 'IPCValidationError';
+   52 |     this.channel = channel;
+   53 |     this.details = details;
+   54 |   }
+   55 | }
+   56 | 
+   57 | class IPCTimeoutError extends Error implements IPCError {
+   58 |   code = 'IPC_TIMEOUT';
+   59 |   channel?: string;
+   60 | 
+   61 |   constructor(channel: string, timeout: number) {
+   62 |     super(`IPC timeout on channel ${channel} after ${timeout}ms`);
+   63 |     this.name = 'IPCTimeoutError';
+   64 |     this.channel = channel;
+   65 |   }
+   66 | }
+   67 | 
+   68 | class IPCHandlerNotFoundError extends Error implements IPCError {
+   69 |   code = 'IPC_HANDLER_NOT_FOUND';
+   70 |   channel: string;
+   71 | 
+   72 |   constructor(channel: string) {
+   73 |     super(`No handler registered for channel: ${channel}`);
+   74 |     this.name = 'IPCHandlerNotFoundError';
+   75 |     this.channel = channel;
+   76 |   }
+   77 | }
+   78 | 
+   79 | export class SafeIPC {
+   80 |   private channels = new Map<string, IPCChannelDefinition>();
+   81 |   private handlers = new Map<string, (event: IpcMainInvokeEvent, payload: unknown) => Promise<unknown>>();
+   82 |   private messagePorts = new Map<string, MessageChannelMain>();
+   83 |   private pendingRequests = new Map<string, { resolve: (value: unknown) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout }>();
+   84 |   private defaultTimeout = 30000;
+   85 |   private isShuttingDown = false;
+   86 | 
+   87 |   constructor(defaultTimeout = 30000) {
+   88 |     this.defaultTimeout = defaultTimeout;
+   89 |     this.setupGlobalHandlers();
+   90 |   }
+   91 | 
+   92 |   private setupGlobalHandlers(): void {
+   93 |     // Handle incoming messages from renderer/workers
+   94 |     ipcMain.on('ipc:message', (event, message: IPCMessage) => {
+   95 |       this.handleMessage(event, message);
+   96 |     });
+   97 | 
+   98 |     // Handle responses from renderer/workers
+   99 |     ipcMain.on('ipc:response', (event, response: IPCResponse) => {
+  100 |       this.handleResponse(response);
+  101 |     });
+  102 | 
+  103 |     // Handle port transfer
+  104 |     ipcMain.on('ipc:port', (event, { portId, port }) => {
+  105 |       this.handlePortTransfer(portId, port);
+  106 |     });
+  107 |   }
+  108 | 
+  109 |   private async handleMessage(event: IpcMainInvokeEvent, message: IPCMessage): Promise<void> {
+  110 |     const { id, channel, payload, requestId } = message;
+  111 | 
+  112 |     if (this.isShuttingDown) {
+  113 |       this.sendResponse(event, {
+  114 |         id: this.generateId(),
+  115 |         requestId: id,
+  116 |         success: false,
+  117 |         error: { code: 'IPC_SHUTTING_DOWN', message: 'System is shutting down' },
+  118 |         timestamp: Date.now(),
+  119 |       });
+  120 |       return;
+  121 |     }
+  122 | 
+  123 |     const definition = this.channels.get(channel);
+  124 |     if (!definition) {
+  125 |       this.sendResponse(event, {
+  126 |         id: this.generateId(),
+  127 |         requestId: id,
+  128 |         success: false,
+  129 |         error: { code: 'CHANNEL_NOT_FOUND', message: `Channel not registered: ${channel}` },
+  130 |         timestamp: Date.now(),
+  131 |       });
+  132 |       return;
+  133 |     }
+  134 | 
+  135 |     // Validate input
+  136 |     if (definition.inputSchema) {
+  137 |       const result = definition.inputSchema.safeParse(payload);
+  138 |       if (!result.success) {
+  139 |         this.sendResponse(event, {
+  140 |           id: this.generateId(),
+  141 |           requestId: id,
+  142 |           success: false,
+  143 |           error: {
+  144 |             code: 'VALIDATION_ERROR',
+  145 |             message: 'Invalid input payload',
+  146 |             details: result.error.format(),
+  147 |           },
+  148 |           timestamp: Date.now(),
+  149 |         });
+  150 |         return;
+  151 |       }
+  152 |     }
+  153 | 
+  154 |     const handler = this.handlers.get(channel);
+  155 |     if (!handler) {
+  156 |       this.sendResponse(event, {
+  157 |         id: this.generateId(),
+  158 |         requestId: id,
+  159 |         success: false,
+  160 |         error: { code: 'HANDLER_NOT_FOUND', message: `No handler for channel: ${channel}` },
+  161 |         timestamp: Date.now(),
+  162 |       });
+  163 |       return;
+  164 |     }
+  165 | 
+  166 |     try {
+  167 |       const result = await handler(event, payload);
+  168 | 
+  169 |       // Validate output
+  170 |       if (definition.outputSchema) {
+  171 |         const outputResult = definition.outputSchema.safeParse(result);
+  172 |         if (!outputResult.success) {
+  173 |           console.warn(`[SafeIPC] Output validation failed for ${channel}:`, outputResult.error.format());
+  174 |         }
+  175 |       }
+  176 | 
+  177 |       this.sendResponse(event, {
+  178 |         id: this.generateId(),
+  179 |         requestId: id,
+  180 |         success: true,
+  181 |         data: result,
+  182 |         timestamp: Date.now(),
+  183 |       });
+  184 |     } catch (error) {
+  185 |       this.sendResponse(event, {
+  186 |         id: this.generateId(),
+  187 |         requestId: id,
+  188 |         success: false,
+  189 |         error: {
+  190 |           code: error instanceof Error ? (error as any).code || 'HANDLER_ERROR' : 'UNKNOWN_ERROR',
+  191 |           message: error instanceof Error ? error.message : String(error),
+  192 |           details: error instanceof Error ? error.stack : undefined,
+  193 |         },
+  194 |         timestamp: Date.now(),
+  195 |       });
+  196 |     }
+  197 |   }
+  198 | 
+  199 |   private handleResponse(response: IPCResponse): void {
+  200 |     const pending = this.pendingRequests.get(response.requestId);
+  201 |     if (!pending) return;
+  202 | 
+  203 |     clearTimeout(pending.timeout);
+  204 |     this.pendingRequests.delete(response.requestId);
+  205 | 
+  206 |     if (response.success) {
+  207 |       pending.resolve(response.data);
+  208 |     } else {
+  209 |       const error = new Error(response.error?.message || 'Unknown IPC error') as IPCError;
+  210 |       error.code = response.error?.code || 'IPC_ERROR';
+  211 |       error.details = response.error?.details;
+  212 |       pending.reject(error);
+  213 |     }
+  214 |   }
+  215 | 
+  216 |   private handlePortTransfer(portId: string, port: MessagePort): void {
+  217 |     this.messagePorts.set(portId, { port1: port, port2: null as any } as any);
+  218 |     console.log(`[SafeIPC] Received MessagePort: ${portId}`);
+  219 |   }
+  220 | 
+  221 |   private sendResponse(event: IpcMainInvokeEvent, response: IPCResponse): void {
+  222 |     event.sender.send('ipc:response', response);
+  223 |   }
+  224 | 
+  225 |   private generateId(): string {
+  226 |     return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  227 |   }
+  228 | 
+  229 |   // Public API
+  230 | 
+  231 |   registerChannel<TInput = unknown, TOutput = unknown>(
+  232 |     definition: IPCChannelDefinition<TInput, TOutput>
+  233 |   ): void {
+  234 |     if (this.channels.has(definition.name)) {
+  235 |       console.warn(`[SafeIPC] Channel already registered: ${definition.name}`);
+  236 |     }
+  237 |     this.channels.set(definition.name, definition);
+  238 |     console.log(`[SafeIPC] Registered channel: ${definition.name}`);
+  239 |   }
+  240 | 
+  241 |   registerHandler<TInput = unknown, TOutput = unknown>(
+  242 |     channel: string,
+  243 |     handler: (event: IpcMainInvokeEvent, payload: TInput) => Promise<TOutput>
+  244 |   ): void {
+  245 |     if (this.handlers.has(channel)) {
+  246 |       console.warn(`[SafeIPC] Handler already registered for: ${channel}`);
+  247 |     }
+  248 |     this.handlers.set(channel, handler as any);
+  249 |     console.log(`[SafeIPC] Registered handler for: ${channel}`);
+  250 |   }
+  251 | 
+  252 |   unregisterChannel(channel: string): void {
+  253 |     this.channels.delete(channel);
+  254 |     this.handlers.delete(channel);
+  255 |     console.log(`[SafeIPC] Unregistered channel: ${channel}`);
+  256 |   }
+  257 | 
+  258 |   async invoke<TInput = unknown, TOutput = unknown>(
+  259 |     webContents: WebContents,
+  260 |     channel: string,
+  261 |     payload: TInput,
+  262 |     timeout?: number
+  263 |   ): Promise<TOutput> {
+  264 |     const definition = this.channels.get(channel);
+  265 |     if (!definition) {
+  266 |       throw new IPCHandlerNotFoundError(channel);
+  267 |     }
+  268 | 
+  269 |     // Validate input
+  270 |     if (definition.inputSchema) {
+  271 |       const result = definition.inputSchema.safeParse(payload);
+  272 |       if (!result.success) {
+  273 |         throw new IPCValidationError('Invalid input payload', channel, result.error.format());
+  274 |       }
+  275 |     }
+  276 | 
+  277 |     const requestId = this.generateId();
+  278 |     const message: IPCMessage = {
+  279 |       id: requestId,
+  280 |       channel,
+  281 |       payload,
+  282 |       timestamp: Date.now(),
+  283 |     };
+  284 | 
+  285 |     return new Promise((resolve, reject) => {
+  286 |       const timeoutMs = timeout || definition.timeout || this.defaultTimeout;
+  287 |       const timeoutHandle = setTimeout(() => {
+  288 |         this.pendingRequests.delete(requestId);
+  289 |         reject(new IPCTimeoutError(channel, timeoutMs));
+  290 |       }, timeoutMs);
+  291 | 
+  292 |       this.pendingRequests.set(requestId, { resolve, reject, timeout: timeoutHandle });
+  293 | 
+  294 |       webContents.send('ipc:message', message);
+  295 |     });
+  296 |   }
+  297 | 
+  298 |   async send<TInput = unknown>(
+  299 |     webContents: WebContents,
+  300 |     channel: string,
+  301 |     payload: TInput
+  302 |   ): Promise<void> {
+  303 |     const definition = this.channels.get(channel);
+  304 |     if (!definition) {
+  305 |       throw new IPCHandlerNotFoundError(channel);
+  306 |     }
+  307 | 
+  308 |     if (definition.inputSchema) {
+  309 |       const result = definition.inputSchema.safeParse(payload);
+  310 |       if (!result.success) {
+  311 |         throw new IPCValidationError('Invalid input payload', channel, result.error.format());
+  312 |       }
+  313 |     }
+  314 | 
+  315 |     const message: IPCMessage = {
+  316 |       id: this.generateId(),
+  317 |       channel,
+  318 |       payload,
+  319 |       timestamp: Date.now(),
+  320 |     };
+  321 | 
+  322 |     webContents.send('ipc:message', message);
+  323 |   }
+  324 | 
+  325 |   broadcast(channel: string, payload: unknown): void {
+  326 |     for (const window of BrowserWindow.getAllWindows()) {
+  327 |       if (!window.isDestroyed()) {
+  328 |         this.send(window.webContents, channel, payload).catch(console.error);
+  329 |       }
+  330 |     }
+  331 |   }
+  332 | 
+  333 |   // MessagePort management
+  334 |   createMessageChannel(portId: string): MessageChannelMain {
+  335 |     const { port1, port2 } = new MessageChannelMain();
+  336 |     this.messagePorts.set(portId, { port1, port2 });
+  337 |     return { port1, port2 };
+  338 |   }
+  339 | 
+  340 |   getPort(portId: string): MessagePort | undefined {
+  341 |     const channel = this.messagePorts.get(portId);
+  342 |     return channel?.port1;
+  343 |   }
+  344 | 
+  345 |   transferPortToWindow(portId: string, window: BrowserWindow): void {
+  346 |     const channel = this.messagePorts.get(portId);
+  347 |     if (!channel) {
+  348 |       throw new Error(`MessagePort not found: ${portId}`);
+  349 |     }
+  350 | 
+  351 |     window.webContents.postMessage('ipc:port', {
+  352 |       portId,
+  353 |       port: channel.port1,
+  354 |     }, [channel.port1]);
+  355 | 
+  356 |     // Keep port2 for main process communication
+  357 |     this.messagePorts.set(portId, { port1: channel.port2, port2: null as any } as any);
+  358 |   }
+  359 | 
+  360 |   // Cleanup
+  361 |   shutdown(): void {
+  362 |     this.isShuttingDown = true;
+  363 | 
+  364 |     // Reject all pending requests
+  365 |     for (const [, pending] of this.pendingRequests) {
+  366 |       clearTimeout(pending.timeout);
+  367 |       pending.reject(new Error('IPC system shutting down'));
+  368 |     }
+  369 |     this.pendingRequests.clear();
+  370 | 
+  371 |     // Close all message ports
+  372 |     for (const [, channel] of this.messagePorts) {
+  373 |       if (channel.port1 && !channel.port1.closed) {
+  374 |         channel.port1.close();
+  375 |       }
+  376 |       if (channel.port2 && !channel.port2.closed) {
+  377 |         channel.port2.close();
+  378 |       }
+  379 |     }
+  380 |     this.messagePorts.clear();
+  381 | 
+  382 |     // Remove all handlers
+  383 |     ipcMain.removeAllListeners('ipc:message');
+  384 |     ipcMain.removeAllListeners('ipc:response');
+  385 |     ipcMain.removeAllListeners('ipc:port');
+  386 | 
+  387 |     console.log('[SafeIPC] Shutdown complete');
+  388 |   }
+  389 | 
+  390 |   getRegisteredChannels(): string[] {
+  391 |     return Array.from(this.channels.keys());
+  392 |   }
+  393 | 
+  394 |   getChannelDefinition(channel: string): IPCChannelDefinition | undefined {
+  395 |     return this.channels.get(channel);
+  396 |   }
+  397 | }
+  398 | 
+  399 | // Predefined channel definitions for common operations
+  400 | export const IPCChannels = {
+  401 |   // Knowledge Base
+  402 |   KNOWLEDGE_BASE_SEARCH: {
+  403 |     name: 'knowledge-base:search',
+  404 |     inputSchema: z.object({
+  405 |       query: z.string().min(1),
+  406 |       context: z.string().optional(),
+  407 |       threshold: z.number().min(0).max(1).optional(),
+  408 |     }),
+  409 |     outputSchema: z.object({
+  410 |       results: z.array(z.object({
+  411 |         id: z.string(),
+  412 |         question: z.string(),
+  413 |         answer: z.string(),
+  414 |         category: z.string(),
+  415 |         confidence: z.number(),
+  416 |         source: z.string(),
+  417 |       })),
+  418 |       confidence: z.number(),
+  419 |       source: z.enum(['knowledge_base', 'cache']),
+  420 |     }),
+  421 |     description: 'Search local knowledge base for Q&A matches',
+  422 |     timeout: 5000,
+  423 |   } as IPCChannelDefinition,
+  424 | 
+  425 |   KNOWLEDGE_BASE_ADD: {
+  426 |     name: 'knowledge-base:add',
+  427 |     inputSchema: z.object({
+  428 |       question: z.string().min(1),
+  429 |       answer: z.string().min(1),
+  430 |       category: z.string().optional(),
+  431 |       keywords: z.array(z.string()).optional(),
+  432 |       confidence: z.number().min(0).max(1).optional(),
+  433 |     }),
+  434 |     outputSchema: z.object({
+  435 |       id: z.string(),
+  436 |     }),
+  437 |     description: 'Add entry to knowledge base',
+  438 |     timeout: 5000,
+  439 |   } as IPCChannelDefinition,
+  440 | 
+  441 |   KNOWLEDGE_BASE_IMPORT: {
+  442 |     name: 'knowledge-base:import',
+  443 |     inputSchema: z.object({
+  444 |       filePath: z.string().min(1),
+  445 |     }),
+  446 |     outputSchema: z.object({
+  447 |       success: z.boolean(),
+  448 |       imported: z.number(),
+  449 |       errors: z.array(z.string()),
+  450 |     }),
+  451 |     description: 'Import knowledge base from file',
+  452 |     timeout: 30000,
+  453 |   } as IPCChannelDefinition,
+  454 | 
+  455 |   // Intelligent Router
+  456 |   ROUTER_ROUTE: {
+  457 |     name: 'router:route',
+  458 |     inputSchema: z.object({
+  459 |       query: z.string().min(1),
+  460 |       context: z.string().optional(),
+  461 |       mode: z.string().optional(),
+  462 |       preferences: z.object({
+  463 |         preferredProvider: z.string().optional(),
+  464 |         responseLanguage: z.string().optional(),
+  465 |         verboseMode: z.boolean().optional(),
+  466 |         enableFallback: z.boolean().optional(),
+  467 |       }).optional(),
+  468 |       maxResponseTime: z.number().optional(),
+  469 |     }),
+  470 |     outputSchema: z.object({
+  471 |       content: z.string(),
+  472 |       provider: z.string(),
+  473 |       routing: z.enum(['knowledge_base', 'web_search', 'llm_primary', 'llm_fallback', 'emergency']),
+  474 |       confidence: z.number(),
+  475 |       processingTime: z.number(),
+  476 |       error: z.string().optional(),
+  477 |       fallbackReason: z.string().optional(),
+  478 |     }),
+  479 |     description: 'Route AI request through tiered fallback pipeline',
+  480 |     timeout: 60000,
+  481 |   } as IPCChannelDefinition,
+  482 | 
+  483 |   ROUTER_STATUS: {
+  484 |     name: 'router:status',
+  485 |     inputSchema: z.object({}),
+  486 |     outputSchema: z.record(z.object({
+  487 |       state: z.enum(['CLOSED', 'OPEN', 'HALF_OPEN']),
+  488 |       metrics: z.object({
+  489 |         totalCalls: z.number(),
+  490 |         successfulCalls: z.number(),
+  491 |         failedCalls: z.number(),
+  492 |       }),
+  493 |     })),
+  494 |     description: 'Get circuit breaker status for all providers',
+  495 |     timeout: 5000,
+  496 |   } as IPCChannelDefinition,
+  497 | 
+  498 |   // Speech Provider Validation
+  499 |   SPEECH_VALIDATE: {
+  500 |     name: 'speech:validate',
+  501 |     inputSchema: z.object({
+  502 |       providerId: z.string().min(1),
+  503 |     }),
+  504 |     outputSchema: z.object({
+  505 |       valid: z.boolean(),
+  506 |       errors: z.array(z.string()),
+  507 |       warnings: z.array(z.string()),
+  508 |       checks: z.array(z.object({
+  509 |         name: z.string(),
+  510 |         passed: z.boolean(),
+  511 |         message: z.string(),
+  512 |         severity: z.enum(['error', 'warning', 'info']),
+  513 |       })),
+  514 |     }),
+  515 |     description: 'Validate speech provider configuration and dependencies',
+  516 |     timeout: 10000,
+  517 |   } as IPCChannelDefinition,
+  518 | 
+  519 |   SPEECH_HEALTH: {
+  520 |     name: 'speech:health',
+  521 |     inputSchema: z.object({
+  522 |       providerId: z.string().min(1),
+  523 |     }),
+  524 |     outputSchema: z.object({
+  525 |       healthy: z.boolean(),
+  526 |       providerId: z.string(),
+  527 |       checks: z.array(z.object({
+  528 |         name: z.string(),
+  529 |         passed: z.boolean(),
+  530 |         message: z.string(),
+  531 |         latency: z.number().optional(),
+  532 |       })),
+  533 |       timestamp: z.number(),
+  534 |       responseTime: z.number().optional(),
+  535 |     }),
+  536 |     description: 'Check speech provider health status',
+  537 |     timeout: 10000,
+  538 |   } as IPCChannelDefinition,
+  539 | 
+  540 |   // Circuit Breaker
+  541 |   CIRCUIT_BREAKER_STATUS: {
+  542 |     name: 'circuit-breaker:status',
+  543 |     inputSchema: z.object({}),
+  544 |     outputSchema: z.object({
+  545 |       states: z.record(z.enum(['CLOSED', 'OPEN', 'HALF_OPEN'])),
+  546 |       metrics: z.record(z.object({
+  547 |         totalCalls: z.number(),
+  548 |         successfulCalls: z.number(),
+  549 |         failedCalls: z.number(),
+  550 |         currentState: z.enum(['CLOSED', 'OPEN', 'HALF_OPEN']),
+  551 |         lastFailureTime: z.number(),
+  552 |         lastSuccessTime: z.number(),
+  553 |       })),
+  554 |     }),
+  555 |     description: 'Get circuit breaker states and metrics',
+  556 |     timeout: 5000,
+  557 |   } as IPCChannelDefinition,
+  558 | 
+  559 |   CIRCUIT_BREAKER_RESET: {
+  560 |     name: 'circuit-breaker:reset',
+  561 |     inputSchema: z.object({
+  562 |       providerId: z.string().optional(),
+  563 |     }),
+  564 |     outputSchema: z.object({
+  565 |       success: z.boolean(),
+  566 |     }),
+  567 |     description: 'Reset circuit breaker for provider or all providers',
+  568 |     timeout: 5000,
+  569 |   } as IPCChannelDefinition,
+  570 | 
+  571 |   // Error Handling
+  572 |   ERROR_REPORT: {
+  573 |     name: 'error:report',
+  574 |     inputSchema: z.object({
+  575 |       error: z.union([z.string(), z.object({ message: z.string(), stack: z.string().optional() })]),
+  576 |       context: z.record(z.unknown()).optional(),
+  577 |     }),
+  578 |     outputSchema: z.object({
+  579 |       success: z.boolean(),
+  580 |     }),
+  581 |     description: 'Report error from renderer to main process',
+  582 |     timeout: 5000,
+  583 |   } as IPCChannelDefinition,
+  584 | 
+  585 |   // Window Management
+  586 |   WINDOW_CREATE: {
+  587 |     name: 'window:create',
+  588 |     inputSchema: z.object({
+  589 |       id: z.string().min(1),
+  590 |       url: z.string().min(1),
+  591 |       options: z.record(z.unknown()).optional(),
+  592 |       backgroundColor: z.string().optional(),
+  593 |       showOnReady: z.boolean().optional(),
+  594 |       retryAttempts: z.number().optional(),
+  595 |       retryDelay: z.number().optional(),
+  596 |     }),
+  597 |     outputSchema: z.object({
+  598 |       success: z.boolean(),
+  599 |       windowId: z.string(),
+  600 |     }),
+  601 |     description: 'Create new BrowserWindow',
+  602 |     timeout: 10000,
+  603 |   } as IPCChannelDefinition,
+  604 | 
+  605 |   WINDOW_SHOW: {
+  606 |     name: 'window:show',
+  607 |     inputSchema: z.object({
+  608 |       id: z.string().min(1),
+  609 |     }),
+  610 |     outputSchema: z.object({
+  611 |       success: z.boolean(),
+  612 |     }),
+  613 |     description: 'Show window',
+  614 |     timeout: 5000,
+  615 |   } as IPCChannelDefinition,
+  616 | 
+  617 |   WINDOW_HIDE: {
+  618 |     name: 'window:hide',
+  619 |     inputSchema: z.object({
+  620 |       id: z.string().min(1),
+  621 |     }),
+  622 |     outputSchema: z.object({
+  623 |       success: z.boolean(),
+  624 |     }),
+  625 |     description: 'Hide window',
+  626 |     timeout: 5000,
+  627 |   } as IPCChannelDefinition,
+  628 | 
+  629 |   // Settings
+  630 |   SETTINGS_KNOWLEDGE_BASE: {
+  631 |     name: 'settings:knowledge-base',
+  632 |     inputSchema: z.object({}),
+  633 |     outputSchema: z.object({
+  634 |       files: z.array(z.object({
+  635 |         id: z.string(),
+  636 |         name: z.string(),
+  637 |         entriesCount: z.number(),
+  638 |         status: z.enum(['indexing', 'ready', 'error']),
+  639 |       })),
+  640 |     }),
+  641 |     description: 'Get knowledge base settings and files',
+  642 |     timeout: 5000,
+  643 |   } as IPCChannelDefinition,
+  644 | };
+  645 | 
+  646 | // Singleton instance
+  647 | let safeIPCInstance: SafeIPC | null = null;
+  648 | 
+  649 | export function getSafeIPC(): SafeIPC {
+  650 |   if (!safeIPCInstance) {
+  651 |     safeIPCInstance = new SafeIPC();
+  652 |   }
+  653 |   return safeIPCInstance;
+  654 | }
+  655 | 
+  656 | export function initializeSafeIPC(defaultTimeout?: number): SafeIPC {
+  657 |   safeIPCInstance = new SafeIPC(defaultTimeout);
+  658 |   return safeIPCInstance;
+  659 | }
+  660 | 
+  661 | export function shutdownSafeIPC(): void {
+  662 |   if (safeIPCInstance) {
+  663 |     safeIPCInstance.shutdown();
+  664 |     safeIPCInstance = null;
+  665 |   }
+  666 | }
+
+===== FILE: electron/main/SidecarManager.ts | total lines: 487 =====
+    1 | /**
+    2 |  * Sidecar Manager
+    3 |  * Supervises utilityProcess forks for STT and Orchestration sidecars
+    4 |  * Handles MessagePort transfer, lifecycle, and error recovery
+    5 |  */
+    6 | 
+    7 | import { EventEmitter } from 'events';
+    8 | import { utilityProcess, UtilityProcess, BrowserWindow, MessageChannelMain, app } from 'electron';
+    9 | import * as path from 'path';
+   10 | 
+   11 | export interface SidecarConfig {
+   12 |   id: string;
+   13 |   entryPoint: string;
+   14 |   args?: string[];
+   15 |   env?: Record<string, string>;
+   16 |   maxRestarts: number;
+   17 |   restartDelay: number;
+   18 |   healthCheckInterval: number;
+   19 |   healthCheckTimeout: number;
+   20 | }
+   21 | 
+   22 | export interface SidecarState {
+   23 |   id: string;
+   24 |   status: 'starting' | 'running' | 'stopping' | 'stopped' | 'failed' | 'restarting';
+   25 |   pid?: number;
+   26 |   restartCount: number;
+   27 |   lastError?: string;
+   28 |   lastHeartbeat: number;
+   29 |   startTime?: number;
+   30 |   uptime: number;
+   31 | }
+   32 | 
+   33 | export interface SidecarMessage {
+   34 |   type: string;
+   35 |   payload?: any;
+   36 |   requestId?: string;
+   37 |   timestamp: number;
+   38 | }
+   39 | 
+   40 | export interface SidecarEntry {
+   41 |   config: SidecarConfig;
+   42 |   process: UtilityProcess | null;
+   43 |   state: SidecarState;
+   44 |   messagePort: any;
+   45 |   heartbeatTimer: NodeJS.Timeout | null;
+   46 |   restartTimer: NodeJS.Timeout | null;
+   47 |   pendingRequests: Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout }>;
+   48 | }
+   49 | 
+   50 | export class SidecarManager extends EventEmitter {
+   51 |   private sidecars = new Map<string, SidecarEntry>();
+   52 | 
+   53 |   private defaultConfig = {
+   54 |     maxRestarts: 3,
+   55 |     restartDelay: 1000,
+   56 |     healthCheckInterval: 5000,
+   57 |     healthCheckTimeout: 15000,
+   58 |   };
+   59 | 
+   60 |   constructor() {
+   61 |     super();
+   62 |   }
+   63 | 
+   64 |   registerSidecar(config: SidecarConfig): void {
+   65 |     const mergedConfig = { ...this.defaultConfig, ...config };
+   66 | 
+   67 |     this.sidecars.set(config.id, {
+   68 |       config: mergedConfig,
+   69 |       process: null,
+   70 |       state: {
+   71 |         id: config.id,
+   72 |         status: 'stopped',
+   73 |         restartCount: 0,
+   74 |         lastHeartbeat: 0,
+   75 |         uptime: 0,
+   76 |       },
+   77 |       messagePort: null,
+   78 |       heartbeatTimer: null,
+   79 |       restartTimer: null,
+   80 |       pendingRequests: new Map(),
+   81 |     });
+   82 | 
+   83 |     console.log(`[SidecarManager] Registered sidecar: ${config.id}`);
+   84 |   }
+   85 | 
+   86 |   async startSidecar(id: string): Promise<void> {
+   87 |     const sidecar = this.sidecars.get(id);
+   88 |     if (!sidecar) {
+   89 |       throw new Error(`Sidecar not registered: ${id}`);
+   90 |     }
+   91 | 
+   92 |     if (sidecar.state.status === 'running' || sidecar.state.status === 'starting') {
+   93 |       console.log(`[SidecarManager] ${id} already running`);
+   94 |       return;
+   95 |     }
+   96 | 
+   97 |     sidecar.state.status = 'starting';
+   98 |     sidecar.state.startTime = Date.now();
+   99 |     sidecar.state.restartCount = 0;
+  100 |     this.emitStateChange(id);
+  101 | 
+  102 |     try {
+  103 |       await this.forkProcess(id);
+  104 |     } catch (error) {
+  105 |       sidecar.state.status = 'failed';
+  106 |       sidecar.state.lastError = error instanceof Error ? error.message : String(error);
+  107 |       this.emitStateChange(id);
+  108 |       throw error;
+  109 |     }
+  110 |   }
+  111 | 
+  112 |   private async forkProcess(id: string): Promise<void> {
+  113 |     const sidecar = this.sidecars.get(id)!;
+  114 |     const { config } = sidecar;
+  115 | 
+  116 |     return new Promise((resolve, reject) => {
+  117 |       try {
+  118 |         const childProcess = utilityProcess.fork(config.entryPoint, config.args || [], {
+  119 |           env: {
+  120 |             ...process.env,
+  121 |             NODE_ENV: process.env.NODE_ENV || 'production',
+  122 |             ...config.env,
+  123 |           },
+  124 |           stdio: ['pipe', 'pipe', 'pipe', 'ipc'],
+  125 |         });
+  126 | 
+  127 |         sidecar.process = childProcess;
+  128 |         sidecar.state.pid = childProcess.pid;
+  129 | 
+  130 |         // Create MessageChannel for direct communication
+  131 |         const { port1, port2 } = new MessageChannelMain();
+  132 |         sidecar.messagePort = port1;
+  133 | 
+  134 |         // Send port2 to child
+  135 |         childProcess.postMessage({ type: 'port', port: port2 }, [port2]);
+  136 | 
+  137 |         // Handle messages from sidecar
+  138 |         port1.on('message', (message: any) => {
+  139 |           this.handleSidecarMessage(id, message);
+  140 |         });
+  141 | 
+  142 |         port1.on('close', () => {
+  143 |           console.log(`[SidecarManager] MessagePort closed for ${id}`);
+  144 |         });
+  145 | 
+  146 |         port1.on('error', (error: Error) => {
+  147 |           console.error(`[SidecarManager] MessagePort error for ${id}:`, error);
+  148 |         });
+  149 | 
+  150 |         // Handle process events
+  151 |         childProcess.on('spawn', () => {
+  152 |           console.log(`[SidecarManager] ${id} spawned (PID: ${childProcess.pid})`);
+  153 |         });
+  154 | 
+  155 |         childProcess.on('exit', (code, signal) => {
+  156 |           console.log(`[SidecarManager] ${id} exited: code=${code}, signal=${signal}`);
+  157 |           this.handleProcessExit(id, code, signal);
+  158 |         });
+  159 | 
+  160 |         childProcess.on('error', (error) => {
+  161 |           console.error(`[SidecarManager] ${id} process error:`, error);
+  162 |         });
+  163 | 
+  164 |         // Send configuration
+  165 |         childProcess.postMessage({
+  166 |           type: 'config',
+  167 |           config: config.args ? { args: config.args } : {},
+  168 |         });
+  169 | 
+  170 |         // Wait for ready signal
+  171 |         const readyTimeout = setTimeout(() => {
+  172 |           reject(new Error(`${id} failed to initialize within 30s`));
+  173 |         }, 30000);
+  174 | 
+  175 |         const readyHandler = (message: any) => {
+  176 |           if (message.type === 'ready') {
+  177 |             clearTimeout(readyTimeout);
+  178 |             port1.off('message', readyHandler);
+  179 |             sidecar.state.status = 'running';
+  180 |             sidecar.state.lastHeartbeat = Date.now();
+  181 |             this.startHealthCheck(id);
+  182 |             this.emitStateChange(id);
+  183 |             resolve();
+  184 |           }
+  185 |         };
+  186 | 
+  187 |         port1.on('message', readyHandler);
+  188 | 
+  189 |       } catch (error) {
+  190 |         reject(error);
+  191 |       }
+  192 |     });
+  193 |   }
+  194 | 
+  195 |   private handleSidecarMessage(id: string, message: any): void {
+  196 |     const sidecar = this.sidecars.get(id)!;
+  197 |     sidecar.state.lastHeartbeat = Date.now();
+  198 | 
+  199 |     // Handle pending requests
+  200 |     if (message.requestId && sidecar.pendingRequests.has(message.requestId)) {
+  201 |       const pending = sidecar.pendingRequests.get(message.requestId)!;
+  202 |       clearTimeout(pending.timeout);
+  203 |       sidecar.pendingRequests.delete(message.requestId);
+  204 | 
+  205 |       if (message.success) {
+  206 |         pending.resolve(message.data);
+  207 |       } else {
+  208 |         const error = new Error(message.error?.message || 'Unknown error');
+  209 |         (error as any).code = message.error?.code;
+  210 |         pending.reject(error);
+  211 |       }
+  212 |       return;
+  213 |     }
+  214 | 
+  215 |     // Handle async messages
+  216 |     switch (message.type) {
+  217 |       case 'stt:token':
+  218 |       case 'vad:speech_start':
+  219 |       case 'vad:speech_end':
+  220 |       case 'stt:status':
+  221 |         this.emit(message.type, { ...message, sidecarId: id });
+  222 |         break;
+  223 |       case 'ready':
+  224 |         console.log(`[SidecarManager] ${id} ready`);
+  225 |         break;
+  226 |       case 'error':
+  227 |         this.handleSidecarError(id, message.error);
+  228 |         break;
+  229 |       case 'stats':
+  230 |         this.emit('stats', { ...message.data, sidecarId: id });
+  231 |         break;
+  232 |       case 'pong':
+  233 |         break;
+  234 |     }
+  235 |   }
+  236 | 
+  237 |   private handleSidecarError(id: string, error: any): void {
+  238 |     const sidecar = this.sidecars.get(id)!;
+  239 |     sidecar.state.lastError = error?.message || String(error);
+  240 |     console.error(`[SidecarManager] ${id} error:`, error);
+  241 |     this.emit('error', { sidecarId: id, error });
+  242 |   }
+  243 | 
+  244 |   private handleProcessExit(id: string, code: number, signal: string): void {
+  245 |     const sidecar = this.sidecars.get(id)!;
+  246 |     sidecar.process = null;
+  247 |     sidecar.state.pid = undefined;
+  248 | 
+  249 |     if (sidecar.state.status === 'stopping' || sidecar.state.status === 'stopped') {
+  250 |       sidecar.state.status = 'stopped';
+  251 |       this.emitStateChange(id);
+  252 |       return;
+  253 |     }
+  254 | 
+  255 |     const errorMsg = `Process exited: code=${code}, signal=${signal}`;
+  256 |     sidecar.state.lastError = errorMsg;
+  257 |     sidecar.state.status = 'failed';
+  258 | 
+  259 |     console.error(`[SidecarManager] ${id} crashed:`, errorMsg);
+  260 |     this.emitStateChange(id);
+  261 | 
+  262 |     // Check for segfault
+  263 |     if (signal === 'SIGSEGV' || code === 139 || code === -11) {
+  264 |       console.error(`[SidecarManager] ${id} SEGFAULT detected!`);
+  265 |       this.emit('segfault', { sidecarId: id, code, signal });
+  266 |     }
+  267 | 
+  268 |     this.scheduleRestart(id);
+  269 |   }
+  270 | 
+  271 |   private scheduleRestart(id: string): void {
+  272 |     const sidecar = this.sidecars.get(id)!;
+  273 |     const config = sidecar.config;
+  274 | 
+  275 |     if (sidecar.state.restartCount >= config.maxRestarts) {
+  276 |       console.error(`[SidecarManager] ${id} max restarts exceeded`);
+  277 |       sidecar.state.status = 'failed';
+  278 |       sidecar.state.lastError = `Max restarts (${config.maxRestarts}) exceeded`;
+  279 |       this.emitStateChange(id);
+  280 |       this.emit('maxRestartsExceeded', { sidecarId: id });
+  281 |       return;
+  282 |     }
+  283 | 
+  284 |     if (sidecar.restartTimer) {
+  285 |       clearTimeout(sidecar.restartTimer);
+  286 |     }
+  287 | 
+  288 |     const delay = Math.min(
+  289 |       config.restartDelay * Math.pow(2, sidecar.state.restartCount),
+  290 |       30000
+  291 |     );
+  292 | 
+  293 |     console.log(`[SidecarManager] Scheduling ${id} restart in ${delay}ms (attempt ${sidecar.state.restartCount + 1}/${config.maxRestarts})`);
+  294 | 
+  295 |     sidecar.state.status = 'restarting';
+  296 |     this.emitStateChange(id);
+  297 |     this.emit('restarting', { sidecarId: id, attempt: sidecar.state.restartCount + 1 });
+  298 | 
+  299 |     sidecar.restartTimer = setTimeout(async () => {
+  300 |       sidecar.state.restartCount++;
+  301 |       try {
+  302 |         await this.startSidecar(id);
+  303 |       } catch (error) {
+  304 |         console.error(`[SidecarManager] ${id} restart failed:`, error);
+  305 |         this.scheduleRestart(id);
+  306 |       }
+  307 |     }, config.restartDelay);
+  308 |   }
+  309 | 
+  310 |   private startHealthCheck(id: string): void {
+  311 |     const sidecar = this.sidecars.get(id)!;
+  312 |     const config = sidecar.config;
+  313 | 
+  314 |     if (sidecar.heartbeatTimer) {
+  315 |       clearInterval(sidecar.heartbeatTimer);
+  316 |     }
+  317 | 
+  318 |     sidecar.heartbeatTimer = setInterval(() => {
+  319 |       const now = Date.now();
+  320 |       const timeSinceHeartbeat = now - sidecar.state.lastHeartbeat;
+  321 | 
+  322 |       if (timeSinceHeartbeat > config.healthCheckTimeout) {
+  323 |         console.warn(`[SidecarManager] ${id} heartbeat timeout (${timeSinceHeartbeat}ms)`);
+  324 |         this.handleHealthCheckTimeout(id);
+  325 |       } else if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  326 |         sidecar.messagePort.postMessage({ type: 'ping', timestamp: Date.now() });
+  327 |       }
+  328 |     }, config.healthCheckInterval);
+  329 |   }
+  330 | 
+  331 |   private handleHealthCheckTimeout(id: string): void {
+  332 |     console.error(`[SidecarManager] ${id} health check timeout - forcing restart`);
+  333 |     this.forceRestart(id);
+  334 |   }
+  335 | 
+  336 |   private forceRestart(id: string): void {
+  337 |     const sidecar = this.sidecars.get(id)!;
+  338 | 
+  339 |     if (sidecar.heartbeatTimer) {
+  340 |       clearInterval(sidecar.heartbeatTimer);
+  341 |       sidecar.heartbeatTimer = null;
+  342 |     }
+  343 | 
+  344 |     if (sidecar.process) {
+  345 |       sidecar.process.kill('SIGKILL');
+  346 |       sidecar.process = null;
+  347 |     }
+  348 | 
+  349 |     if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  350 |       sidecar.messagePort.close();
+  351 |       sidecar.messagePort = null;
+  352 |     }
+  353 | 
+  354 |     sidecar.state.status = 'restarting';
+  355 |     this.emitStateChange(id);
+  356 |     this.scheduleRestart(id);
+  357 |   }
+  358 | 
+  359 |   async stopSidecar(id: string): Promise<void> {
+  360 |     const sidecar = this.sidecars.get(id)!;
+  361 | 
+  362 |     if (sidecar.heartbeatTimer) {
+  363 |       clearInterval(sidecar.heartbeatTimer);
+  364 |       sidecar.heartbeatTimer = null;
+  365 |     }
+  366 |     if (sidecar.restartTimer) {
+  367 |       clearTimeout(sidecar.restartTimer);
+  368 |       sidecar.restartTimer = null;
+  369 |     }
+  370 | 
+  371 |     sidecar.state.status = 'stopping';
+  372 |     this.emitStateChange(id);
+  373 | 
+  374 |     if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  375 |       sidecar.messagePort.close();
+  376 |       sidecar.messagePort = null;
+  377 |     }
+  378 | 
+  379 |     if (sidecar.process) {
+  380 |       sidecar.process.kill('SIGTERM');
+  381 |       sidecar.process = null;
+  382 |     }
+  383 | 
+  384 |     // Reject pending requests
+  385 |     for (const [, pending] of sidecar.pendingRequests) {
+  386 |       clearTimeout(pending.timeout);
+  387 |       pending.reject(new Error('Sidecar stopped'));
+  388 |     }
+  389 |     sidecar.pendingRequests.clear();
+  390 | 
+  391 |     sidecar.state.status = 'stopped';
+  392 |     sidecar.state.pid = undefined;
+  393 |     this.emitStateChange(id);
+  394 |   }
+  395 | 
+  396 |   async stopAll(): Promise<void> {
+  397 |     await Promise.all(
+  398 |       Array.from(this.sidecars.keys()).map(id => this.stopSidecar(id))
+  399 |     );
+  400 |   }
+  401 | 
+  402 |   async sendMessage<T>(id: string, message: any, timeout: number = 30000): Promise<T> {
+  403 |     const sidecar = this.sidecars.get(id)!;
+  404 | 
+  405 |     if (!sidecar.messagePort || sidecar.messagePort.destroyed || sidecar.state.status !== 'running') {
+  406 |       throw new Error(`Sidecar ${id} not available`);
+  407 |     }
+  408 | 
+  409 |     const requestId = `req-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  410 | 
+  411 |     return new Promise((resolve, reject) => {
+  412 |       const timeoutHandle = setTimeout(() => {
+  413 |         sidecar.pendingRequests.delete(requestId);
+  414 |         reject(new Error(`Request timeout after ${timeout}ms`));
+  415 |       }, timeout);
+  416 | 
+  417 |       sidecar.pendingRequests.set(requestId, { resolve, reject, timeout: timeoutHandle });
+  418 | 
+  419 |       sidecar.messagePort.postMessage({
+  420 |         ...message,
+  421 |         requestId,
+  422 |         timestamp: Date.now(),
+  423 |       });
+  424 |     });
+  425 |   }
+  426 | 
+  427 |   broadcast(message: any): void {
+  428 |     for (const [id, sidecar] of this.sidecars) {
+  429 |       if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  430 |         sidecar.messagePort.postMessage(message);
+  431 |       }
+  432 |     }
+  433 |   }
+  434 | 
+  435 |   getState(id: string): SidecarState {
+  436 |     return { ...this.sidecars.get(id)!.state };
+  437 |   }
+  438 | 
+  439 |   getAllStates(): Map<string, SidecarState> {
+  440 |     const states = new Map<string, SidecarState>();
+  441 |     for (const [id, sidecar] of this.sidecars) {
+  442 |       states.set(id, { ...sidecar.state });
+  443 |     }
+  444 |     return states;
+  445 |   }
+  446 | 
+  447 |   isHealthy(id: string): boolean {
+  448 |     const sidecar = this.sidecars.get(id)!;
+  449 |     return sidecar.state.status === 'running' &&
+  450 |            (Date.now() - sidecar.state.lastHeartbeat) < sidecar.config.healthCheckTimeout;
+  451 |   }
+  452 | 
+  453 |   private emitStateChange(id: string): void {
+  454 |     this.emit('stateChange', this.getState(id));
+  455 |   }
+  456 | 
+  457 |   getSidecarIds(): string[] {
+  458 |     return Array.from(this.sidecars.keys());
+  459 |   }
+  460 | 
+  461 |   async shutdown(): Promise<void> {
+  462 |     await this.stopAll();
+  463 |     this.removeAllListeners();
+  464 |   }
+  465 | }
+  466 | 
+  467 | // Singleton
+  468 | let sidecarManagerInstance: SidecarManager | null = null;
+  469 | 
+  470 | export function getSidecarManager(): SidecarManager {
+  471 |   if (!sidecarManagerInstance) {
+  472 |     sidecarManagerInstance = new SidecarManager();
+  473 |   }
+  474 |   return sidecarManagerInstance;
+  475 | }
+  476 | 
+  477 | export function initializeSidecarManager(): SidecarManager {
+  478 |   sidecarManagerInstance = new SidecarManager();
+  479 |   return sidecarManagerInstance;
+  480 | }
+  481 | 
+  482 | export function shutdownSidecarManager(): void {
+  483 |   if (sidecarManagerInstance) {
+  484 |     sidecarManagerInstance.shutdown().catch(console.error);
+  485 |     sidecarManagerInstance = null;
+  486 |   }
+  487 | }
+
+===== FILE: electron/onnx/EmbeddingEngine.ts | total lines: 220 =====
+    1 | import * as ort from 'onnxruntime-node';
+    2 | import path from 'path';
+    3 | import fs from 'fs';
+    4 | 
+    5 | const SPECIAL_TOKENS: Record<string, number> = {
+    6 |   '[PAD]': 0,
+    7 |   '[UNK]': 1,
+    8 |   '[CLS]': 101,
+    9 |   '[SEP]': 102,
+   10 | };
+   11 | 
+   12 | const VOCAB: Record<string, number> = {
+   13 |   ...SPECIAL_TOKENS,
+   14 |   'the': 2, 'a': 3, 'an': 4, 'is': 5, 'are': 6, 'was': 7, 'were': 8,
+   15 |   'be': 9, 'been': 10, 'being': 11, 'have': 12, 'has': 13, 'had': 14,
+   16 |   'do': 15, 'does': 16, 'did': 17, 'will': 18, 'would': 19, 'could': 20,
+   17 |   'should': 21, 'may': 22, 'might': 23, 'can': 24, 'shall': 25,
+   18 |   'to': 26, 'of': 27, 'in': 28, 'for': 29, 'on': 30, 'with': 31,
+   19 |   'at': 32, 'by': 33, 'from': 34, 'as': 35, 'into': 36, 'through': 37,
+   20 |   'during': 38, 'before': 39, 'after': 40, 'above': 41, 'below': 42,
+   21 |   'between': 43, 'under': 44, 'again': 45, 'further': 46, 'then': 47,
+   22 |   'once': 48, 'here': 49, 'there': 50, 'when': 51, 'where': 52, 'why': 53,
+   23 |   'how': 54, 'all': 55, 'each': 56, 'every': 57, 'both': 58, 'few': 59,
+   24 |   'more': 60, 'most': 61, 'other': 62, 'some': 63, 'such': 64, 'no': 65,
+   25 |   'nor': 66, 'not': 67, 'only': 68, 'own': 69, 'same': 70, 'so': 71,
+   26 |   'than': 72, 'too': 73, 'very': 74, 'just': 75, 'because': 76,
+   27 |   'about': 77, 'if': 78, 'or': 79, 'but': 80, 'and': 81,
+   28 |   'up': 82, 'down': 83, 'out': 84, 'off': 85, 'over': 86,
+   29 |   'what': 94, 'which': 95, 'who': 96, 'whom': 97,
+   30 |   'this': 98, 'that': 99,
+   31 |   'these': 100, 'those': 103, 'i': 104, 'me': 105, 'my': 106, 'myself': 107,
+   32 |   'we': 108, 'our': 109, 'ours': 110, 'ourselves': 111, 'you': 112,
+   33 |   'your': 113, 'yours': 114, 'yourself': 115, 'yourselves': 116,
+   34 |   'he': 117, 'him': 118, 'his': 119, 'himself': 120, 'she': 121,
+   35 |   'her': 122, 'hers': 123, 'herself': 124, 'it': 125, 'its': 126,
+   36 |   'itself': 127, 'they': 128, 'them': 129, 'their': 130, 'theirs': 131,
+   37 |   'themselves': 132, 'please': 137, 'thank': 138, 'yes': 139, 'hello': 141,
+   38 |   'hi': 142, 'goodbye': 143, 'meeting': 144, 'team': 145, 'project': 146,
+   39 |   'status': 148, 'done': 149, 'todo': 150, 'blocker': 151,
+   40 |   'issue': 152, 'bug': 153, 'fix': 154, 'feature': 155, 'release': 156,
+   41 |   'deploy': 157, 'build': 158, 'test': 159, 'code': 160, 'review': 161,
+   42 |   'merge': 162, 'push': 163, 'pull': 164, 'commit': 165, 'branch': 166,
+   43 |   'main': 167, 'dev': 168, 'staging': 169, 'production': 170, 'api': 171,
+   44 |   'endpoint': 172, 'route': 173, 'database': 174, 'schema': 175, 'query': 176,
+   45 |   'server': 177, 'client': 178, 'frontend': 179, 'backend': 180, 'ui': 181,
+   46 |   'ux': 182, 'design': 183, 'spec': 184, 'requirement': 185, 'deadline': 186,
+   47 |   'sprint': 187, 'backlog': 188, 'standup': 189, 'retro': 190, 'demo': 191,
+   48 |   'stakeholder': 192, 'customer': 193, 'user': 194, 'feedback': 195,
+   49 |   'priority': 196, 'critical': 197, 'high': 198, 'medium': 199, 'low': 200,
+   50 |   'time': 201, 'date': 202, 'week': 203, 'month': 204, 'quarter': 205,
+   51 |   'year': 206, 'today': 207, 'tomorrow': 208, 'yesterday': 209, 'next': 210,
+   52 |   'last': 211, 'current': 212, 'previous': 213, 'new': 214, 'old': 215,
+   53 |   'start': 216, 'end': 217, 'begin': 218, 'finish': 219, 'continue': 220,
+   54 |   'stop': 221, 'pause': 222, 'resume': 223, 'plan': 224, 'discuss': 225,
+   55 |   'decide': 226, 'confirm': 227, 'approve': 228, 'reject': 229, 'agree': 230,
+   56 |   'disagree': 231, 'suggest': 232, 'propose': 233, 'recommend': 234,
+   57 |   'question': 235, 'answer': 236, 'explain': 237, 'clarify': 238,
+   58 |   'summarize': 239, 'report': 240, 'document': 241, 'share': 242,
+   59 |   'send': 243, 'receive': 244, 'create': 245, 'delete': 246, 'update': 247,
+   60 |   'read': 248, 'write': 249, 'run': 250, 'configure': 251, 'setup': 252,
+   61 |   'install': 253, 'upgrade': 254, 'migrate': 255,
+   62 | };
+   63 | 
+   64 | const HASH_BASE = 10000;
+   65 | const MAX_SEQ_LEN = 256;
+   66 | 
+   67 | const PUNCTUATION_REGEX = /[^\w\s<>[\]/]/g;
+   68 | 
+   69 | function hashToken(token: string): number {
+   70 |   let hash = 0;
+   71 |   for (let i = 0; i < token.length; i++) {
+   72 |     hash = ((hash << 5) - hash) + token.charCodeAt(i);
+   73 |     hash |= 0;
+   74 |   }
+   75 |   return HASH_BASE + (Math.abs(hash) % 20000);
+   76 | }
+   77 | 
+   78 | function tokenize(text: string): string[] {
+   79 |   const cleaned = text.toLowerCase().replace(PUNCTUATION_REGEX, ' ');
+   80 |   return cleaned.split(/\s+/).filter(t => t.length > 0);
+   81 | }
+   82 | 
+   83 | function tokensToIds(tokens: string[]): number[] {
+   84 |   const ids: number[] = [SPECIAL_TOKENS['[CLS]']];
+   85 |   for (const token of tokens) {
+   86 |     const id = VOCAB[token];
+   87 |     ids.push(id !== undefined ? id : hashToken(token));
+   88 |     if (ids.length >= MAX_SEQ_LEN - 1) break;
+   89 |   }
+   90 |   ids.push(SPECIAL_TOKENS['[SEP]']);
+   91 |   return ids;
+   92 | }
+   93 | 
+   94 | function resolveModelPath(): string {
+   95 |   const envVar = process.env['NATIVELY_MODEL_PATH'];
+   96 |   if (envVar && fs.existsSync(envVar)) return envVar;
+   97 | 
+   98 |   const candidates = [
+   99 |     path.join(__dirname, '../assets/model.onnx'),
+  100 |     path.join(__dirname, '../../assets/model.onnx'),
+  101 |     path.join(__dirname, '../../../assets/model.onnx'),
+  102 |     path.join(process.cwd(), 'assets/model.onnx'),
+  103 |   ];
+  104 | 
+  105 |   const localAsset = path.resolve(process.cwd(), 'assets/model.onnx');
+  106 |   if (fs.existsSync(localAsset)) return localAsset;
+  107 | 
+  108 |   for (const c of candidates) {
+  109 |     if (fs.existsSync(c)) return c;
+  110 |   }
+  111 | 
+  112 |   return candidates[0];
+  113 | }
+  114 | 
+  115 | export class EmbeddingEngine {
+  116 |   private session: ort.InferenceSession | null = null;
+  117 |   private _ready = false;
+  118 |   private loadingPromise: Promise<void> | null = null;
+  119 |   private modelPath: string;
+  120 | 
+  121 |   constructor() {
+  122 |     this.modelPath = resolveModelPath();
+  123 |   }
+  124 | 
+  125 |   isReady(): boolean {
+  126 |     return this._ready && this.session !== null;
+  127 |   }
+  128 | 
+  129 |   async ensureLoaded(): Promise<void> {
+  130 |     return this._ensureLoaded();
+  131 |   }
+  132 | 
+  133 |   private async _ensureLoaded(): Promise<void> {
+  134 |     if (this.session) return;
+  135 |     if (this.loadingPromise) {
+  136 |       await this.loadingPromise;
+  137 |       return;
+  138 |     }
+  139 | 
+  140 |     this.loadingPromise = (async () => {
+  141 |       if (!fs.existsSync(this.modelPath)) {
+  142 |         console.warn(`[EmbeddingEngine] Model file not found at ${this.modelPath}. Embedding will be unavailable.`);
+  143 |         return;
+  144 |       }
+  145 | 
+  146 |       try {
+  147 |         this.session = await ort.InferenceSession.create(this.modelPath);
+  148 |         this._ready = true;
+  149 |         console.log('[EmbeddingEngine] ONNX model loaded successfully');
+  150 |       } catch (err) {
+  151 |         console.error('[EmbeddingEngine] Failed to load ONNX model:', err);
+  152 |         this._ready = false;
+  153 |       }
+  154 |     })();
+  155 | 
+  156 |     try {
+  157 |       await this.loadingPromise;
+  158 |     } catch {
+  159 |       this.loadingPromise = null;
+  160 |     }
+  161 |   }
+  162 | 
+  163 |   async getEmbedding(text: string): Promise<Float32Array> {
+  164 |     await this._ensureLoaded();
+  165 | 
+  166 |     if (!this.session) {
+  167 |       throw new Error('[EmbeddingEngine] Model is not loaded. Cannot generate embedding.');
+  168 |     }
+  169 | 
+  170 |     const tokens = tokenize(text);
+  171 |     const inputIds = tokensToIds(tokens);
+  172 |     const seqLen = inputIds.length;
+  173 | 
+  174 |     const attentionMask = new Array(seqLen).fill(1);
+  175 |     const tokenTypeIds = new Array(seqLen).fill(0);
+  176 | 
+  177 |     const inputIdsTensor = new ort.Tensor('int64', BigInt64Array.from(inputIds.map(BigInt)), [1, seqLen]);
+  178 |     const attentionMaskTensor = new ort.Tensor('int64', BigInt64Array.from(attentionMask.map(BigInt)), [1, seqLen]);
+  179 |     const tokenTypeIdsTensor = new ort.Tensor('int64', BigInt64Array.from(tokenTypeIds.map(BigInt)), [1, seqLen]);
+  180 | 
+  181 |     const feeds: Record<string, ort.Tensor> = {
+  182 |       input_ids: inputIdsTensor,
+  183 |       attention_mask: attentionMaskTensor,
+  184 |       token_type_ids: tokenTypeIdsTensor,
+  185 |     };
+  186 | 
+  187 |     try {
+  188 |       const results = await this.session.run(feeds);
+  189 |       const output = results[this.session.outputNames[0]];
+  190 |       return new Float32Array(output.data as unknown as ArrayBuffer);
+  191 |     } catch (err) {
+  192 |       console.error('[EmbeddingEngine] Inference failed:', err);
+  193 |       throw err;
+  194 |     }
+  195 |   }
+  196 | 
+  197 |   cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  198 |     if (a.length !== b.length) {
+  199 |       throw new Error(`Dimension mismatch: ${a.length} vs ${b.length}`);
+  200 |     }
+  201 | 
+  202 |     let dotProduct = 0;
+  203 |     let normA = 0;
+  204 |     let normB = 0;
+  205 | 
+  206 |     for (let i = 0; i < a.length; i++) {
+  207 |       dotProduct += a[i] * b[i];
+  208 |       normA += a[i] * a[i];
+  209 |       normB += b[i] * b[i];
+  210 |     }
+  211 | 
+  212 |     const magnitude = Math.sqrt(normA) * Math.sqrt(normB);
+  213 |     if (magnitude === 0) return 0;
+  214 | 
+  215 |     return dotProduct / magnitude;
+  216 |   }
+  217 | }
+  218 | 
+  219 | export const embeddingEngine = new EmbeddingEngine();
+  220 | export default EmbeddingEngine;
+
+===== FILE: electron/preload/index.ts | total lines: 367 =====
+    1 | /**
+    2 |  * Preload Script
+    3 |  * Secure context bridge for Renderer <-> Main IPC communication
+    4 |  * Receives MessagePort for high-throughput transcript streaming
+    5 |  */
+    6 | 
+    7 | import { contextBridge, ipcRenderer, webUtils } from 'electron';
+    8 | 
+    9 | // Type definitions for exposed API
+   10 | interface ElectronAPI {
+   11 |   // Knowledge Base
+   12 |   knowledgeBase: {
+   13 |     search: (query: string, context?: string, threshold?: number) => Promise<{
+   14 |       results: Array<{ id: string; question: string; answer: string; category: string; confidence: number; source: string }>;
+   15 |       confidence: number;
+   16 |       source: 'knowledge_base' | 'cache';
+   17 |     }>;
+   18 |     add: (entry: { question: string; answer: string; category?: string; keywords?: string[]; confidence?: number }) => Promise<string>;
+   19 |     import: (filePath: string) => Promise<{ success: boolean; imported: number; errors: string[] }>;
+   20 |     getFiles: () => Promise<Array<{ id: string; name: string; entriesCount: number; status: 'indexing' | 'ready' | 'error' }>>;
+   21 |     clear: () => Promise<void>;
+   22 |   };
+   23 | 
+   24 |   // Intelligent Router
+   25 |   router: {
+   26 |     route: (request: {
+   27 |       query: string;
+   28 |       context?: string;
+   29 |       mode?: string;
+   30 |       preferences?: {
+   31 |         preferredProvider?: string;
+   32 |         responseLanguage?: string;
+   33 |         verboseMode?: boolean;
+   34 |         enableFallback?: boolean;
+   35 |         confidenceThreshold?: number;
+   36 |       };
+   37 |       maxResponseTime?: number;
+   38 |     }) => Promise<{
+   39 |       content: string;
+   40 |       provider: string;
+   41 |       routing: 'knowledge_base' | 'web_search' | 'llm_primary' | 'llm_fallback' | 'emergency';
+   42 |       confidence: number;
+   43 |       processingTime: number;
+   44 |       error?: string;
+   45 |       fallbackReason?: string;
+   46 |       metadata?: Record<string, any>;
+   47 |     }>;
+   48 |     getStatus: () => Promise<Record<string, { state: string; metrics: any }>>;
+   49 |     resetCircuits: () => Promise<void>;
+   50 |     enableProvider: (id: string) => Promise<boolean>;
+   51 |     disableProvider: (id: string) => Promise<boolean>;
+   52 |     getProviders: () => Promise<any[]>;
+   53 |   };
+   54 | 
+   55 |   // Speech Provider
+   56 |   speech: {
+   57 |     validate: (providerId: string) => Promise<{
+   58 |       valid: boolean;
+   59 |       errors: string[];
+   60 |       warnings: string[];
+   61 |       checks: Array<{ name: string; passed: boolean; message: string; severity: 'error' | 'warning' | 'info' }>;
+   62 |     }>;
+   63 |     health: (providerId: string) => Promise<{
+   64 |       healthy: boolean;
+   65 |       providerId: string;
+   66 |       checks: Array<{ name: string; passed: boolean; message: string; latency?: number }>;
+   67 |       timestamp: number;
+   68 |       responseTime?: number;
+   69 |     }>;
+   70 |     validateAll: () => Promise<Record<string, { valid: boolean; errors: string[]; warnings: string[]; checks: any[] }>>;
+   71 |   };
+   72 | 
+   73 |   // Circuit Breaker
+   74 |   circuitBreaker: {
+   75 |     getStatus: () => Promise<{
+   76 |       states: Record<string, 'CLOSED' | 'OPEN' | 'HALF_OPEN'>;
+   77 |       metrics: Record<string, { totalCalls: number; successfulCalls: number; failedCalls: number }>;
+   78 |     }>;
+   79 |     reset: (providerId?: string) => Promise<void>;
+   80 |   };
+   81 | 
+   82 |   // Error Handling
+   83 |   error: {
+   84 |     report: (error: Error | string, context?: Record<string, any>) => Promise<void>;
+   85 |   };
+   86 | 
+   87 |   // Window Management
+   88 |   window: {
+   89 |     create: (id: string, url: string, options?: any) => Promise<{ success: boolean; windowId: string }>;
+   90 |     show: (id: string) => Promise<{ success: boolean }>;
+   91 |     hide: (id: string) => Promise<{ success: boolean }>;
+   92 |     close: (id: string) => Promise<{ success: boolean }>;
+   93 |     getMetrics: (id?: string) => Promise<any>;
+   94 |   };
+   95 | 
+   96 |   // Settings
+   97 |   settings: {
+   98 |     getKnowledgeBase: () => Promise<{
+   99 |       files: Array<{ id: string; name: string; entriesCount: number; status: 'indexing' | 'ready' | 'error' }>;
+  100 |     }>;
+  101 |   };
+  102 | 
+  103 |   // Notifications
+  104 |   notification: {
+  105 |     action: (notificationId: string, action: string) => Promise<void>;
+  106 |   };
+  107 | 
+  108 |   // Transcript Streaming (MessagePort)
+  109 |   transcript: {
+  110 |     onToken: (callback: (token: any) => void) => () => void;
+  111 |     onVAD: (callback: (event: any) => void) => () => void;
+  112 |     onStatus: (callback: (status: any) => void) => () => void;
+  113 |   };
+  114 | 
+  115 |   // Analytics
+  116 |   analytics: {
+  117 |     trackEvent: (type: string, category: string, data: any) => void;
+  118 |     getEvents: (startTime: number, endTime: number, types?: string[], limit?: number) => Promise<any[]>;
+  119 |     getStats: (startTime: number, endTime: number) => Promise<any>;
+  120 |   };
+  121 | 
+  122 |   // Utility
+  123 |   platform: string;
+  124 |   versions: Record<string, string>;
+  125 |   getPath: (name: string) => Promise<string>;
+  126 | }
+  127 | 
+  128 | declare global {
+  129 |   interface Window {
+  130 |     electronAPI: ElectronAPI;
+  131 |   }
+  132 | }
+  133 | 
+  134 | // MessagePort for transcript streaming
+  135 | let transcriptPort: MessagePort | null = null;
+  136 | const transcriptListeners = new Map<string, Set<Function>>();
+  137 | 
+  138 | // Initialize transcript MessagePort
+  139 | ipcRenderer.on('transcript:port', (event, port: MessagePort) => {
+  140 |   transcriptPort = port;
+  141 |   port.onmessage = (event) => {
+  142 |     const message = event.data;
+  143 |     const listeners = transcriptListeners.get(message.type) || new Set();
+  144 |     for (const listener of listeners) {
+  145 |       try {
+  146 |         listener(message);
+  147 |       } catch (error) {
+  148 |         console.error('[Preload] Transcript listener error:', error);
+  149 |       }
+  150 |     }
+  151 |   };
+  152 |   transcriptPort.start();
+  153 | });
+  154 | 
+  155 | // Secure IPC wrapper
+  156 | function createIPCWrapper() {
+  157 |   const pendingRequests = new Map<string, { resolve: (value: any) => void; reject: (error: Error) => void; timeout: NodeJS.Timeout }>();
+  158 |   let requestCounter = 0;
+  159 | 
+  160 |   function invoke(channel: string, ...args: any[]): Promise<any> {
+  161 |     return new Promise((resolve, reject) => {
+  162 |       const requestId = `req-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  163 |       const timeout = setTimeout(() => {
+  164 |         pendingRequests.delete(requestId);
+  165 |         reject(new Error(`IPC timeout on channel ${channel}`));
+  166 |       }, 30000);
+  167 | 
+  168 |       const pending = { resolve, reject, timeout };
+  169 |       const requestIdStr = `req-${++requestCounter}`;
+  170 | 
+  171 |       // Store pending request
+  172 |       const pendingRequestsMap = (window as any).__ipcPendingRequests || new Map();
+  173 |       pendingRequestsMap.set(requestIdStr, { resolve, reject, timeout });
+  174 |       (window as any).__ipcPendingRequests = pendingRequestsMap;
+  175 | 
+  176 |       ipcRenderer.send('ipc:invoke', { channel, args, requestId: requestIdStr });
+  177 |     });
+  178 |   }
+  179 | 
+  180 |   // Handle responses
+  181 |   ipcRenderer.on('ipc:response', (event, response: any) => {
+  182 |     if (response.requestId) {
+  183 |       const pendingRequestsMap = (window as any).__ipcPendingRequests;
+  184 |       if (pendingRequestsMap && pendingRequestsMap.has(response.requestId)) {
+  185 |         const pending = pendingRequestsMap.get(response.requestId);
+  186 |         clearTimeout(pending.timeout);
+  187 |         pendingRequestsMap.delete(response.requestId);
+  188 | 
+  189 |         if (response.success) {
+  190 |           pending.resolve(response.data);
+  191 |         } else {
+  192 |           const error = new Error(response.error?.message || 'IPC error');
+  193 |           (error as any).code = response.error?.code;
+  194 |           pending.reject(error);
+  195 |         }
+  196 |       }
+  197 |     }
+  198 |   });
+  199 | 
+  200 |   // Handle async events
+  201 |   ipcRenderer.on('ipc:event', (event, message: any) => {
+  202 |     window.dispatchEvent(new CustomEvent(`ipc:${message.channel}`, { detail: message.data }));
+  203 |   });
+  204 | 
+  205 |   return {
+  206 |     invoke,
+  207 |     on: (channel: string, listener: (data: any) => void) => {
+  208 |       window.addEventListener(`ipc:${channel}`, (event: CustomEvent) => listener(event.detail));
+  209 |       return () => window.removeEventListener(`ipc:${channel}`, listener);
+  210 |     },
+  211 |     send: (channel: string, ...args: any[]) => {
+  212 |       ipcRenderer.send('ipc:send', { channel, args });
+  213 |     },
+  214 |   };
+  215 | }
+  216 | 
+  217 | const ipc = createIPCWrapper();
+  218 | 
+  219 | // Build the exposed API
+  220 | const electronAPI: ElectronAPI = {
+  221 |   // Knowledge Base
+  222 |   knowledgeBase: {
+  223 |     search: (query: string, context?: string, threshold?: number) =>
+  224 |       ipc.invoke('knowledge-base:search', query, context, threshold),
+  225 |     add: (entry: any) => ipc.invoke('knowledge-base:add', entry),
+  226 |     import: (filePath: string) => ipc.invoke('knowledge-base:import', filePath),
+  227 |     getFiles: () => ipc.invoke('knowledge-base:files'),
+  228 |     clear: () => ipc.invoke('knowledge-base:clear'),
+  229 |   },
+  230 | 
+  231 |   // Intelligent Router
+  232 |   router: {
+  233 |     route: (request: any) => ipc.invoke('router:route', request),
+  234 |     getStatus: () => ipc.invoke('router:status'),
+  235 |     resetCircuits: () => ipc.invoke('circuit-breaker:reset'),
+  236 |     enableProvider: (id: string) => ipc.invoke('router:enable', id),
+  237 |     disableProvider: (id: string) => ipc.invoke('router:disable', id),
+  238 |     getProviders: () => ipc.invoke('router:providers'),
+  239 |   },
+  240 | 
+  241 |   // Speech Provider
+  242 |   speech: {
+  243 |     validate: (providerId: string) => ipc.invoke('speech:validate', providerId),
+  244 |     health: (providerId: string) => ipc.invoke('speech:health', providerId),
+  245 |     validateAll: () => ipc.invoke('speech:validate-all'),
+  246 |   },
+  247 | 
+  248 |   // Circuit Breaker
+  249 |   circuitBreaker: {
+  250 |     getStatus: () => ipc.invoke('circuit-breaker:status'),
+  251 |     reset: (providerId?: string) => ipc.invoke('circuit-breaker:reset', providerId),
+  252 |   },
+  253 | 
+  254 |   // Error Handling
+  255 |   error: {
+  256 |     report: (error: Error | string, context?: Record<string, any>) =>
+  257 |       ipc.invoke('error:report', error, context),
+  258 |   },
+  259 | 
+  260 |   // Window Management
+  261 |   window: {
+  262 |     create: (id: string, url: string, options?: any) => ipc.invoke('window:create', id, url, options),
+  263 |     show: (id: string) => ipc.invoke('window:show', id),
+  264 |     hide: (id: string) => ipc.invoke('window:hide', id),
+  265 |     close: (id: string) => ipc.invoke('window:close', id),
+  266 |     getMetrics: (id?: string) => ipc.invoke('window:metrics', id),
+  267 |   },
+  268 | 
+  269 |   // Settings
+  270 |   settings: {
+  271 |     getKnowledgeBase: () => ipc.invoke('settings:knowledge-base'),
+  272 |   },
+  273 | 
+  274 |   // Notifications
+  275 |   notification: {
+  276 |     action: (notificationId: string, action: string) => ipc.invoke('notification:action', notificationId, action),
+  277 |   },
+  278 | 
+  279 |   // Transcript Streaming
+  280 |   transcript: {
+  281 |     onToken: (callback: (token: any) => void) => {
+  282 |       const listeners = transcriptListeners.get('stt:token') || new Set();
+  283 |       listeners.add(callback);
+  284 |       transcriptListeners.set('stt:token', listeners);
+  285 |       return () => {
+  286 |         const ls = transcriptListeners.get('stt:token');
+  287 |         if (ls) ls.delete(callback);
+  288 |       };
+  289 |     },
+  290 |     onVAD: (callback: (event: any) => void) => {
+  291 |       const listeners = transcriptListeners.get('vad') || new Set();
+  292 |       listeners.add(callback);
+  293 |       transcriptListeners.set('vad', listeners);
+  294 |       return () => {
+  295 |         const ls = transcriptListeners.get('vad');
+  296 |         if (ls) ls.delete(callback);
+  297 |       };
+  298 |     },
+  299 |     onStatus: (callback: (status: any) => void) => {
+  300 |       const listeners = transcriptListeners.get('stt:status') || new Set();
+  301 |       listeners.add(callback);
+  302 |       transcriptListeners.set('stt:status', listeners);
+  303 |       return () => {
+  304 |         const ls = transcriptListeners.get('stt:status');
+  305 |         if (ls) ls.delete(callback);
+  306 |       };
+  307 |     },
+  308 |   },
+  309 | 
+  310 |   // Analytics
+  311 |   analytics: {
+  312 |     trackEvent: (type: string, category: string, data: any) => {
+  313 |       ipc.send('analytics:track', { type, category, data });
+  314 |     },
+  315 |     getEvents: (startTime: number, endTime: number, types?: string[], limit?: number) =>
+  316 |       ipc.invoke('analytics:events', startTime, endTime, types, limit),
+  317 |     getStats: (startTime: number, endTime: number) => ipc.invoke('analytics:stats', startTime, endTime),
+  318 |   },
+  319 | 
+  320 |   // Utility
+  321 |   platform: process.platform,
+  322 |   versions: process.versions,
+  323 |   getPath: (name: string) => ipc.invoke('app:getPath', name),
+  324 | };
+  325 | 
+  326 | // Expose the API
+  327 | contextBridge.exposeInMainWorld('electronAPI', electronAPI);
+  328 | 
+  329 | // Also expose minimal process info
+  330 | contextBridge.exposeInMainWorld('process', {
+  331 |   platform: process.platform,
+  332 |   versions: process.versions,
+  333 |   env: { NODE_ENV: process.env.NODE_ENV },
+  334 | });
+  335 | 
+  336 | // Handle renderer process errors
+  337 | window.addEventListener('error', (event) => {
+  338 |   console.error('[Renderer] Uncaught error:', event.error);
+  339 |   ipcRenderer.send('error:report', {
+  340 |     message: event.error?.message || event.message,
+  341 |     stack: event.error?.stack,
+  342 |     filename: event.filename,
+  343 |     lineno: event.lineno,
+  344 |     colno: event.colno,
+  345 |   });
+  346 | });
+  347 | 
+  348 | window.addEventListener('unhandledrejection', (event) => {
+  349 |   console.error('[Renderer] Unhandled rejection:', event.reason);
+  350 |   ipcRenderer.send('error:report', {
+  351 |     message: event.reason?.message || String(event.reason),
+  352 |     stack: event.reason?.stack,
+  353 |     type: 'unhandled_rejection',
+  354 |   });
+  355 | });
+  356 | 
+  357 | // Notify main process when renderer is ready
+  358 | document.addEventListener('DOMContentLoaded', () => {
+  359 |   ipcRenderer.send('renderer:ready');
+  360 | });
+  361 | 
+  362 | // Notify when page is about to unload
+  363 | window.addEventListener('beforeunload', () => {
+  364 |   ipcRenderer.send('renderer:unload');
+  365 | });
+  366 | 
+  367 | console.log('[Preload] Electron API exposed');
+
+===== FILE: electron/premium/featureGate.ts | total lines: 37 =====
+    1 | /**
+    2 |  * Centralized Feature Gate for Premium Features.
+    3 |  * 
+    4 |  * Determines at runtime whether premium modules (LicenseManager, 
+    5 |  * KnowledgeOrchestrator, etc.) are available. This allows the
+    6 |  * open-source version to compile and run without premium code.
+    7 |  */
+    8 | 
+    9 | let _premiumAvailable: boolean | null = null;
+   10 | 
+   11 | /**
+   12 |  * Check if premium modules are available in this build.
+   13 |  * Result is cached after the first call.
+   14 |  */
+   15 | export function isPremiumAvailable(): boolean {
+   16 |     if (_premiumAvailable !== null) return _premiumAvailable;
+   17 | 
+   18 |     try {
+   19 |         // Probe for the critical premium modules in the premium/ directory
+   20 |         require('../../premium/electron/services/LicenseManager');
+   21 |         require('../../premium/electron/knowledge/KnowledgeOrchestrator');
+   22 |         _premiumAvailable = true;
+   23 |     } catch {
+   24 |         _premiumAvailable = false;
+   25 |         console.log('[FeatureGate] Premium modules not available — running in open-source mode.');
+   26 |     }
+   27 | 
+   28 |     return _premiumAvailable;
+   29 | }
+   30 | 
+   31 | /**
+   32 |  * Reset the cached premium availability check.
+   33 |  * Useful for testing.
+   34 |  */
+   35 | export function resetFeatureGate(): void {
+   36 |     _premiumAvailable = null;
+   37 | }
+

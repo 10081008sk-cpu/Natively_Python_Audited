@@ -1,0 +1,1209 @@
+===== FILE: src/components/Launcher.tsx | total lines: 1207 =====
+    1 | import React, { useState, useEffect } from 'react';
+    2 | import { ToggleLeft, ToggleRight, Search, Calendar, ArrowRight, ArrowLeft, MoreHorizontal, Globe, Clock, ChevronRight, Settings, LayoutGrid, RefreshCw, Eye, EyeOff, Ghost, Plus, Mail, Link as LinkIcon, ChevronDown, Trash2, Bell, Check, Download, DownloadCloud, CheckCircle, AlertCircle, User, UserSearch } from 'lucide-react';
+    3 | import { generateMeetingPDF } from '../utils/pdfGenerator';
+    4 | import icon from "./icon.png";
+    5 | import mainui from "../UI_comp/mainui.png";
+    6 | import calender from "../UI_comp/calender.png";
+    7 | import ConnectCalendarButton from './ui/ConnectCalendarButton';
+    8 | import MeetingDetails from './MeetingDetails';
+    9 | import TopSearchPill from './TopSearchPill';
+   10 | import GlobalChatOverlay from './GlobalChatOverlay';
+   11 | import { motion, AnimatePresence } from 'framer-motion';
+   12 | import { FeatureSpotlight } from './FeatureSpotlight';
+   13 | import { analytics } from '../lib/analytics/analytics.service'; // Added analytics import
+   14 | import { useShortcuts } from '../hooks/useShortcuts';
+   15 | import { useResolvedTheme } from '../hooks/useResolvedTheme';
+   16 | import { isMac } from '../utils/platformUtils';
+   17 | import WindowControls from './WindowControls';
+   18 | 
+   19 | interface Meeting {
+   20 |     id: string;
+   21 |     title: string;
+   22 |     date: string;
+   23 |     duration: string;
+   24 |     summary: string;
+   25 |     detailedSummary?: {
+   26 |         actionItems: string[];
+   27 |         keyPoints: string[];
+   28 |     };
+   29 |     transcript?: Array<{
+   30 |         speaker: string;
+   31 |         text: string;
+   32 |         timestamp: number;
+   33 |     }>;
+   34 |     usage?: Array<{
+   35 |         type: 'assist' | 'followup' | 'chat' | 'followup_questions';
+   36 |         timestamp: number;
+   37 |         question?: string;
+   38 |         answer?: string;
+   39 |         items?: string[];
+   40 |     }>;
+   41 |     active?: boolean; // UI state
+   42 |     time?: string; // Optional for compatibility
+   43 | }
+   44 | 
+   45 | interface LauncherProps {
+   46 |     onStartMeeting: () => void;
+   47 |     onOpenSettings: (tab?: string) => void;
+   48 |     onOpenProfile?: () => void;
+   49 |     onOpenModes?: () => void;
+   50 |     onPageChange?: (isMain: boolean) => void;
+   51 |     ollamaPullStatus?: 'idle' | 'downloading' | 'complete' | 'failed';
+   52 |     ollamaPullPercent?: number;
+   53 |     ollamaPullMessage?: string;
+   54 | }
+   55 | 
+   56 | // Helper to format date groups
+   57 | const getGroupLabel = (dateStr: string) => {
+   58 |     if (dateStr === "Today") return "Today"; // Backward compatibility
+   59 | 
+   60 |     const date = new Date(dateStr);
+   61 |     const now = new Date();
+   62 |     const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+   63 |     const yesterday = new Date(today);
+   64 |     yesterday.setDate(yesterday.getDate() - 1);
+   65 | 
+   66 |     const checkDate = new Date(date.getFullYear(), date.getMonth(), date.getDate());
+   67 | 
+   68 |     if (checkDate.getTime() === today.getTime()) return "Today";
+   69 |     if (checkDate.getTime() === yesterday.getTime()) return "Yesterday";
+   70 | 
+   71 |     return date.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
+   72 | };
+   73 | 
+   74 | // Helper to format time (e.g. 3:14pm)
+   75 | const formatTime = (dateStr: string) => {
+   76 |     if (dateStr === "Today") return "Just now"; // Legacy
+   77 |     const date = new Date(dateStr);
+   78 |     return date.toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true }).toLowerCase();
+   79 | };
+   80 | 
+   81 | const Launcher: React.FC<LauncherProps> = ({ onStartMeeting, onOpenSettings, onOpenProfile, onOpenModes, onPageChange, ollamaPullStatus = 'idle', ollamaPullPercent = 0, ollamaPullMessage = '' }) => {
+   82 |     const [meetings, setMeetings] = useState<Meeting[]>([]);
+   83 |     const [isDetectable, setIsDetectable] = useState(false);
+   84 |     const [isMeetingActive, setIsMeetingActive] = useState(false);
+   85 |     const [selectedMeeting, setSelectedMeeting] = useState<Meeting | null>(null);
+   86 |     const [upcomingEvents, setUpcomingEvents] = useState<any[]>([]);
+   87 |     const [isCalendarConnected, setIsCalendarConnected] = useState(false);
+   88 |     const [isRefreshing, setIsRefreshing] = useState(false);
+   89 |     const [showNotification, setShowNotification] = useState(false);
+   90 | 
+   91 |     // Global search state (for AI chat overlay)
+   92 |     const [isGlobalChatOpen, setIsGlobalChatOpen] = useState(false);
+   93 |     const [submittedGlobalQuery, setSubmittedGlobalQuery] = useState('');
+   94 | 
+   95 |     const [showModesOnboarding, setShowModesOnboarding] = useState(false);
+   96 |     const [showProfileOnboarding, setShowProfileOnboarding] = useState(false);
+   97 | 
+   98 |     const fetchMeetings = () => {
+   99 |         if (window.electronAPI && window.electronAPI.getRecentMeetings) {
+  100 |             window.electronAPI.getRecentMeetings().then(setMeetings).catch(err => console.error("Failed to fetch meetings:", err));
+  101 |         }
+  102 |     };
+  103 | 
+  104 |     const fetchEvents = () => {
+  105 |         if (window.electronAPI && window.electronAPI.getUpcomingEvents) {
+  106 |             window.electronAPI.getUpcomingEvents().then(setUpcomingEvents).catch(err => console.error("Failed to fetch events:", err));
+  107 |         }
+  108 |     }
+  109 | 
+  110 |     const handleRefresh = async () => {
+  111 |         setIsRefreshing(true);
+  112 |         analytics.trackCommandExecuted('refresh_calendar');
+  113 |         try {
+  114 |             if (window.electronAPI && window.electronAPI.calendarRefresh) {
+  115 |                 setShowNotification(true);
+  116 |                 await window.electronAPI.calendarRefresh();
+  117 |                 fetchEvents();
+  118 |                 fetchMeetings();
+  119 |                 setTimeout(() => {
+  120 |                     setShowNotification(false);
+  121 |                 }, 3000);
+  122 |             } else {
+  123 |                 console.warn("electronAPI.calendarRefresh not found");
+  124 |             }
+  125 |         } catch (e) {
+  126 |             console.error("Refresh failed in handleRefresh:", e);
+  127 |         } finally {
+  128 |             // Ensure distinct feedback provided (min 500ms spin)
+  129 |             setTimeout(() => setIsRefreshing(false), 500);
+  130 |         }
+  131 |     };
+  132 | 
+  133 |     // Keybinds
+  134 |     const { isShortcutPressed } = useShortcuts();
+  135 |     const isLight = useResolvedTheme() === 'light';
+  136 |     useEffect(() => {
+  137 |         let mounted = true;
+  138 |         console.log("Launcher mounted");
+  139 |         // Seed demo data if needed (safe to call always — runs ONCE on mount)
+  140 |         if (window.electronAPI && window.electronAPI.seedDemo) {
+  141 |             window.electronAPI.seedDemo().catch(err => console.error("Failed to seed demo:", err));
+  142 |         }
+  143 | 
+  144 |         // Onboarding Check
+  145 |         const hasSeenModesOnboarding = localStorage.getItem('natively_seen_modes_onboarding_v5');
+  146 |         if (!hasSeenModesOnboarding) {
+  147 |             setTimeout(() => {
+  148 |                 if (mounted) setShowModesOnboarding(true);
+  149 |             }, 8000); // Increased delay so it doesn't overlap with other startup notifications
+  150 |         }
+  151 | 
+  152 |         const hasSeenProfileOnboarding = localStorage.getItem('natively_seen_profile_onboarding_v1');
+  153 |         if (!hasSeenProfileOnboarding && hasSeenModesOnboarding) {
+  154 |             setTimeout(() => {
+  155 |                 if (mounted) setShowProfileOnboarding(true);
+  156 |             }, 9000);
+  157 |         } else if (!hasSeenProfileOnboarding && !hasSeenModesOnboarding) {
+  158 |              // If both haven't been seen, show profile after modes
+  159 |              setTimeout(() => {
+  160 |                 if (mounted) setShowProfileOnboarding(true);
+  161 |             }, 18000);
+  162 |         }
+  163 | 
+  164 |         // Sync initial undetectable state
+  165 |         if (window.electronAPI?.getUndetectable) {
+  166 |             window.electronAPI.getUndetectable().then((undetectable) => {
+  167 |                 if (mounted) setIsDetectable(!undetectable);
+  168 |             });
+  169 |         }
+  170 | 
+  171 |         // Listen for undetectable changes
+  172 |         let removeUndetectableListener: (() => void) | undefined;
+  173 |         if (window.electronAPI?.onUndetectableChanged) {
+  174 |             removeUndetectableListener = window.electronAPI.onUndetectableChanged((undetectable) => {
+  175 |                 setIsDetectable(!undetectable);
+  176 |             });
+  177 |         }
+  178 | 
+  179 |         fetchMeetings();
+  180 |         fetchEvents();
+  181 | 
+  182 |         // Sync initial meeting active state — guarded so unmounted component isn't written to
+  183 |         if (window.electronAPI?.getMeetingActive) {
+  184 |             window.electronAPI.getMeetingActive()
+  185 |                 .then((active) => { if (mounted) setIsMeetingActive(active); })
+  186 |                 .catch(() => {});
+  187 |         }
+  188 | 
+  189 |         // Listen for meeting state changes (e.g. meeting started/ended from overlay)
+  190 |         let removeMeetingStateListener: (() => void) | undefined;
+  191 |         if (window.electronAPI?.onMeetingStateChanged) {
+  192 |             removeMeetingStateListener = window.electronAPI.onMeetingStateChanged(({ isActive }) => {
+  193 |                 setIsMeetingActive(isActive);
+  194 |             });
+  195 |         }
+  196 | 
+  197 |         // Listen for background updates (e.g. after meeting processing finishes)
+  198 |         const removeMeetingsListener = window.electronAPI.onMeetingsUpdated(() => {
+  199 |             console.log("Received meetings-updated event");
+  200 |             fetchMeetings();
+  201 |         });
+  202 | 
+  203 |         // Simple polling for events every minute
+  204 |         const interval = setInterval(fetchEvents, 60000);
+  205 | 
+  206 |         return () => {
+  207 |             mounted = false;
+  208 |             if (removeMeetingsListener) removeMeetingsListener();
+  209 |             if (removeUndetectableListener) removeUndetectableListener();
+  210 |             if (removeMeetingStateListener) removeMeetingStateListener();
+  211 |             clearInterval(interval);
+  212 |         };
+  213 |     // eslint-disable-next-line react-hooks/exhaustive-deps
+  214 |     }, []); // Mount-only: stable setup that must run exactly once
+  215 | 
+  216 |     // Separate effect for keyboard listener — re-registers when isShortcutPressed changes
+  217 |     useEffect(() => {
+  218 |         const handleKeyDown = (e: KeyboardEvent) => {
+  219 |             if (isShortcutPressed(e, 'toggleVisibility')) {
+  220 |                 e.preventDefault();
+  221 |                 window.electronAPI.toggleWindow();
+  222 |             } else if (isShortcutPressed(e, 'moveWindowUp')) {
+  223 |                 e.preventDefault();
+  224 |                 window.electronAPI.moveWindowUp?.();
+  225 |             } else if (isShortcutPressed(e, 'moveWindowDown')) {
+  226 |                 e.preventDefault();
+  227 |                 window.electronAPI.moveWindowDown?.();
+  228 |             } else if (isShortcutPressed(e, 'moveWindowLeft')) {
+  229 |                 e.preventDefault();
+  230 |                 window.electronAPI.moveWindowLeft?.();
+  231 |             } else if (isShortcutPressed(e, 'moveWindowRight')) {
+  232 |                 e.preventDefault();
+  233 |                 window.electronAPI.moveWindowRight?.();
+  234 |             }
+  235 |         };
+  236 |         window.addEventListener('keydown', handleKeyDown);
+  237 |         return () => {
+  238 |             window.removeEventListener('keydown', handleKeyDown);
+  239 |         };
+  240 |     }, [isShortcutPressed]);
+  241 | 
+  242 |     // Upcoming meetings (in-progress up to 5 min ago, or any future event in the API's 7-day
+  243 |     // window), sorted soonest-first. Cap at 3 for the right-side calendar card peek stack.
+  244 |     const upcomingMeetings = upcomingEvents
+  245 |         .filter(e => new Date(e.startTime).getTime() - Date.now() > -5 * 60000)
+  246 |         .sort((a, b) => new Date(a.startTime).getTime() - new Date(b.startTime).getTime());
+  247 |     const visibleMeetings = upcomingMeetings.slice(0, 3);
+  248 |     const nextMeeting = visibleMeetings[0];
+  249 |     const moreMeetingsCount = Math.max(0, upcomingMeetings.length - visibleMeetings.length);
+  250 | 
+  251 |     if (!window.electronAPI) {
+  252 |         return <div className="text-white p-10">Error: Electron API not initialized. Check preload script.</div>;
+  253 |     }
+  254 | 
+  255 |     const toggleDetectable = () => {
+  256 |         const newState = !isDetectable;
+  257 |         setIsDetectable(newState);
+  258 |         window.electronAPI?.setUndetectable(!newState); // Note: setUndetectable takes the *undetectable* state, which is inverse of *detectable*
+  259 |         analytics.trackModeSelected(newState ? 'launcher' : 'undetectable'); // If visible (detectable), mode is normal/launcher. If not detectable, mode is undetectable.
+  260 |     };
+  261 | 
+  262 |     // Group meetings
+  263 |     const groupedMeetings = meetings.reduce((acc, meeting) => {
+  264 |         const label = getGroupLabel(meeting.date);
+  265 |         if (!acc[label]) acc[label] = [];
+  266 |         acc[label].push(meeting);
+  267 |         return acc;
+  268 |     }, {} as Record<string, Meeting[]>);
+  269 | 
+  270 |     // Group order (Today, Yesterday, then others sorted new to old is implicit via API return order ideally, 
+  271 |     // but JS object key order isn't guaranteed. We can use a Map or just known keys.)
+  272 |     // Simple sort for keys:
+  273 |     const sortedGroups = Object.keys(groupedMeetings).sort((a, b) => {
+  274 |         if (a === 'Today') return -1;
+  275 |         if (b === 'Today') return 1;
+  276 |         if (a === 'Yesterday') return -1;
+  277 |         if (b === 'Yesterday') return 1;
+  278 |         // Approximation for others: parse date
+  279 |         return new Date(b).getTime() - new Date(a).getTime();
+  280 |     });
+  281 | 
+  282 | 
+  283 |     const [forwardMeeting, setForwardMeeting] = useState<Meeting | null>(null);
+  284 |     const [activeMenuId, setActiveMenuId] = useState<string | null>(null);
+  285 |     const [menuEntered, setMenuEntered] = useState(false);
+  286 | 
+  287 |     useEffect(() => {
+  288 |         setMenuEntered(false);
+  289 |     }, [activeMenuId]);
+  290 | 
+  291 |     // Global click listener to close menu
+  292 |     useEffect(() => {
+  293 |         const handleClickOutside = () => setActiveMenuId(null);
+  294 |         window.addEventListener('click', handleClickOutside);
+  295 |         return () => window.removeEventListener('click', handleClickOutside);
+  296 |     }, []);
+  297 | 
+  298 |     // Notify parent if we are on the main launcher list view
+  299 |     useEffect(() => {
+  300 |         if (onPageChange) {
+  301 |             onPageChange(!selectedMeeting && !isGlobalChatOpen);
+  302 |         }
+  303 |     }, [selectedMeeting, isGlobalChatOpen, onPageChange]);
+  304 | 
+  305 |     const handleOpenMeeting = async (meeting: Meeting) => {
+  306 |         setForwardMeeting(null); // Clear forward history on new navigation
+  307 |         console.log("[Launcher] Opening meeting:", meeting.id);
+  308 |         analytics.trackCommandExecuted('open_meeting_details');
+  309 | 
+  310 |         // Fetch full meeting details including transcript and usage
+  311 |         if (window.electronAPI && window.electronAPI.getMeetingDetails) {
+  312 |             try {
+  313 |                 console.log("[Launcher] Fetching full meeting details...");
+  314 |                 const fullMeeting = await window.electronAPI.getMeetingDetails(meeting.id);
+  315 |                 console.log("[Launcher] Got meeting details:", fullMeeting);
+  316 |                 console.log("[Launcher] Transcript count:", fullMeeting?.transcript?.length);
+  317 |                 console.log("[Launcher] Usage count:", fullMeeting?.usage?.length);
+  318 |                 if (fullMeeting) {
+  319 |                     setSelectedMeeting(fullMeeting);
+  320 |                     return;
+  321 |                 }
+  322 |             } catch (err) {
+  323 |                 console.error("[Launcher] Failed to fetch meeting details:", err);
+  324 |             }
+  325 |         } else {
+  326 |             console.warn("[Launcher] getMeetingDetails not available on electronAPI");
+  327 |         }
+  328 |         // Fallback to list-view data if fetch fails
+  329 |         setSelectedMeeting(meeting);
+  330 |     };
+  331 | 
+  332 |     const handleBack = () => {
+  333 |         setForwardMeeting(selectedMeeting);
+  334 |         setSelectedMeeting(null);
+  335 |     };
+  336 | 
+  337 |     const handleForward = () => {
+  338 |         if (forwardMeeting) {
+  339 |             setSelectedMeeting(forwardMeeting);
+  340 |             setForwardMeeting(null);
+  341 |         }
+  342 |     };
+  343 | 
+  344 |     // Helper to format duration to mm:ss or mmm:ss
+  345 |     // Helper to format duration to mm:ss or mmm:ss
+  346 |     const formatDurationPill = (durationStr: string) => {
+  347 |         if (!durationStr) return "00:00";
+  348 | 
+  349 |         // Check if it's already in colon format (e.g. "5:30", "105:20")
+  350 |         if (durationStr.includes(':')) {
+  351 |             const parts = durationStr.split(':');
+  352 |             const mins = parts[0];
+  353 |             const secs = parts[1] || "00";
+  354 | 
+  355 |             // Allow 3 digits for mins if >= 100, otherwise pad to 2
+  356 |             const formattedMins = mins.length >= 3 ? mins : mins.padStart(2, '0');
+  357 |             return `${formattedMins}:${secs}`;
+  358 |         }
+  359 | 
+  360 |         // Fallback for "X min" format (legacy)
+  361 |         const minutes = parseInt(durationStr.replace('min', '').trim()) || 0;
+  362 |         const mm = minutes.toString().padStart(2, '0');
+  363 |         return `${mm}:00`;
+  364 |     };
+  365 | 
+  366 |     return (
+  367 |         <div className="h-full w-full flex flex-col bg-bg-primary text-text-primary font-sans overflow-hidden selection:bg-accent-secondary/30">
+  368 |             {/* 1. Header (Static) */}
+  369 |             <header className="relative w-full h-[40px] shrink-0 flex items-center justify-between pl-0 drag-region select-none bg-bg-secondary border-b border-border-subtle z-[200]">
+  370 |                 {/* Left: Spacing for Traffic Lights + Navigation Arrows */}
+  371 |                 <div className="flex items-center gap-1 no-drag">
+  372 |                     {isMac && <div className="w-[70px]" />} {/* Traffic Light Spacer (macOS only) */}
+  373 | 
+  374 |                     {/* Back Button */}
+  375 |                     <button
+  376 |                         onClick={selectedMeeting ? handleBack : undefined}
+  377 |                         disabled={!selectedMeeting}
+  378 |                         className={`
+  379 |                             transition-all duration-300 p-1 flex items-center justify-center mt-1 ml-2
+  380 |                             ${selectedMeeting
+  381 |                                 ? `text-text-secondary hover:text-text-primary ${isLight ? 'hover:drop-shadow-[0_0_6px_rgba(0,0,0,0.25)]' : 'hover:drop-shadow-[0_0_8px_rgba(255,255,255,0.5)]'}`
+  382 |                                 : 'text-text-tertiary opacity-50 cursor-default'}
+  383 |                         `}
+  384 |                     >
+  385 |                         <ArrowLeft size={16} />
+  386 |                     </button>
+  387 | 
+  388 |                     {/* Forward Button */}
+  389 |                     <button
+  390 |                         onClick={handleForward}
+  391 |                         disabled={!forwardMeeting}
+  392 |                         className={`
+  393 |                             transition-all duration-300 p-1 flex items-center justify-center mt-1
+  394 |                             ${forwardMeeting
+  395 |                                 ? `text-text-secondary hover:text-text-primary ${isLight ? 'hover:drop-shadow-[0_0_6px_rgba(0,0,0,0.25)]' : 'hover:drop-shadow-[0_0_8px_rgba(255,255,255,0.5)]'}`
+  396 |                                 : 'text-text-tertiary opacity-0 cursor-default'}
+  397 |                         `}
+  398 |                     >
+  399 |                         <ArrowRight size={16} />
+  400 |                     </button>
+  401 |                 </div>
+  402 | 
+  403 | 
+  404 |                 {/* Center: Spotlight-style Search Pill */}
+  405 |                 <TopSearchPill
+  406 |                     meetings={meetings}
+  407 |                     onAIQuery={(query) => {
+  408 |                         analytics.trackCommandExecuted('ai_query_search');
+  409 |                         setSubmittedGlobalQuery(query);
+  410 |                         setIsGlobalChatOpen(true);
+  411 |                     }}
+  412 |                     onLiteralSearch={(query) => {
+  413 |                         // For now, also use AI query for literal search
+  414 |                         // Could be enhanced to do fuzzy filtering in the UI
+  415 |                         analytics.trackCommandExecuted('literal_search');
+  416 |                         setSubmittedGlobalQuery(query);
+  417 |                         setIsGlobalChatOpen(true);
+  418 |                     }}
+  419 |                     onOpenMeeting={(meetingId) => {
+  420 |                         const meeting = meetings.find(m => m.id === meetingId);
+  421 |                         if (meeting) {
+  422 |                             handleOpenMeeting(meeting);
+  423 |                             analytics.trackCommandExecuted('open_meeting_from_search');
+  424 |                         }
+  425 |                     }}
+  426 |                 />
+  427 | 
+  428 |                 {/* Right: Actions */}
+  429 |                 <div className={`flex items-center gap-1 no-drag shrink-0 ${isMac ? 'mr-1' : ''}`}>
+  430 |                     <div className="relative group/profile-btn select-none">
+  431 |                         <button
+  432 |                             onClick={() => {
+  433 |                                 setShowProfileOnboarding(false);
+  434 |                                 localStorage.setItem('natively_seen_profile_onboarding_v1', 'true');
+  435 |                                 onOpenProfile?.();
+  436 |                             }}
+  437 |                             title="Profile Intelligence"
+  438 |                             className={`p-2 text-text-secondary hover:text-text-primary transition-all duration-300 ${isLight ? 'hover:drop-shadow-[0_0_6px_rgba(0,0,0,0.25)]' : 'hover:drop-shadow-[0_0_8px_rgba(255,255,255,0.5)]'}`}
+  439 |                         >
+  440 |                             <UserSearch size={18} />
+  441 |                         </button>
+  442 |                         
+  443 |                         <AnimatePresence>
+  444 |                             {showProfileOnboarding && (
+  445 |                                 <motion.div
+  446 |                                     initial={{ opacity: 0, y: 6, scale: 0.96, filter: "blur(4px)" }}
+  447 |                                     animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
+  448 |                                     exit={{ opacity: 0, y: -2, scale: 0.98, filter: "blur(2px)", transition: { duration: 0.15, ease: "easeOut" } }}
+  449 |                                     transition={{ type: "spring", stiffness: 350, damping: 25, mass: 1 }}
+  450 |                                     className={`absolute top-[38px] right-2 w-[270px] rounded-[20px] p-4 z-[300] origin-top-right backdrop-blur-[40px] saturate-[180%] transform-gpu ${
+  451 |                                         isLight 
+  452 |                                         ? 'bg-white/70 shadow-[0_8px_30px_rgb(0,0,0,0.12),0_0_0_1px_rgba(0,0,0,0.04)]' 
+  453 |                                         : 'bg-[#18181A]/70 shadow-[0_8px_30px_rgb(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.08)]'
+  454 |                                     }`}
+  455 |                                 >
+  456 |                                     {/* Triangle Pointer */}
+  457 |                                     <div className={`absolute -top-[5px] right-[14px] w-2.5 h-2.5 rotate-45 rounded-tl-[3px] ${
+  458 |                                         isLight 
+  459 |                                         ? 'bg-white/70 border-t border-l border-black/5 backdrop-blur-[40px]' 
+  460 |                                         : 'bg-[#18181A]/70 border-t border-l border-white/5 backdrop-blur-[40px]'
+  461 |                                     }`} />
+  462 |                                     
+  463 |                                     <div className="relative flex gap-3">
+  464 |                                         <div className={`w-9 h-9 flex items-center justify-center shrink-0 rounded-full ${
+  465 |                                             isLight
+  466 |                                             ? 'bg-blue-500 bg-opacity-10 text-blue-500'
+  467 |                                             : 'bg-blue-500 bg-opacity-15 text-blue-400'
+  468 |                                         }`}>
+  469 |                                             <UserSearch size={18} />
+  470 |                                         </div>
+  471 |                                         <div className="flex-1 pt-[2px]">
+  472 |                                             <h3 className="text-[14px] font-semibold tracking-[-0.015em] mb-1 flex items-center gap-2">
+  473 |                                                 <span className={isLight ? 'text-slate-900' : 'text-slate-100'}>Profile Intel</span>
+  474 |                                                 <span className={`text-[10px] font-medium px-1.5 py-[1px] rounded-[5px] ${
+  475 |                                                     isLight
+  476 |                                                     ? 'bg-blue-50 text-blue-600 border border-blue-100/50'
+  477 |                                                     : 'bg-blue-500/10 text-blue-400'
+  478 |                                                 }`}>
+  479 |                                                     Beta
+  480 |                                                 </span>
+  481 |                                             </h3>
+  482 |                                             <p className={`text-[12px] leading-[1.35] mb-3.5 tracking-[-0.01em] ${
+  483 |                                                 isLight ? 'text-slate-500' : 'text-slate-400'
+  484 |                                             }`}>
+  485 |                                                 Manage your persona, career history, and active job description.
+  486 |                                             </p>
+  487 |                                             <div className="flex justify-end gap-1.5 isolate">
+  488 |                                                 <button 
+  489 |                                                     onClick={(e) => { 
+  490 |                                                         e.stopPropagation(); 
+  491 |                                                         setShowProfileOnboarding(false); 
+  492 |                                                         localStorage.setItem('natively_seen_profile_onboarding_v1', 'true'); 
+  493 |                                                     }}
+  494 |                                                     className={`text-[12px] font-medium px-3.5 py-[6px] rounded-full transition-all active:scale-95 ${
+  495 |                                                         isLight
+  496 |                                                         ? 'text-slate-500 hover:text-slate-800 hover:bg-slate-100/60'
+  497 |                                                         : 'text-slate-400 hover:text-slate-100 hover:bg-white/10'
+  498 |                                                     }`}
+  499 |                                                 >
+  500 |                                                     Dismiss
+  501 |                                                 </button>
+  502 |                                                 <button 
+  503 |                                                     onClick={(e) => { 
+  504 |                                                         e.stopPropagation(); 
+  505 |                                                         onOpenProfile?.(); 
+  506 |                                                         setShowProfileOnboarding(false); 
+  507 |                                                         localStorage.setItem('natively_seen_profile_onboarding_v1', 'true'); 
+  508 |                                                     }}
+  509 |                                                     className={`text-[12px] font-medium px-4 py-[6px] rounded-full transition-all active:scale-95 shadow-sm ${
+  510 |                                                         isLight
+  511 |                                                         ? 'bg-slate-900 text-white hover:bg-slate-800'
+  512 |                                                         : 'bg-slate-100 text-slate-900 hover:bg-white'
+  513 |                                                     }`}
+  514 |                                                 >
+  515 |                                                     Try it out
+  516 |                                                 </button>
+  517 |                                             </div>
+  518 |                                         </div>
+  519 |                                     </div>
+  520 |                                 </motion.div>
+  521 |                             )}
+  522 |                         </AnimatePresence>
+  523 |                     </div>
+  524 |                     <div className="relative group/modes-btn select-none">
+  525 |                         <button
+  526 |                             onClick={() => {
+  527 |                                 setShowModesOnboarding(false);
+  528 |                                 localStorage.setItem('natively_seen_modes_onboarding_v5', 'true');
+  529 |                                 onOpenModes?.();
+  530 |                             }}
+  531 |                             title="Modes"
+  532 |                             className={`p-2 text-text-secondary hover:text-text-primary transition-all duration-300 ${isLight ? 'hover:drop-shadow-[0_0_6px_rgba(0,0,0,0.25)]' : 'hover:drop-shadow-[0_0_8px_rgba(255,255,255,0.5)]'}`}
+  533 |                         >
+  534 |                             <svg width={18} height={18} viewBox="0 0 14 14" fill="none">
+  535 |                                 <rect x="1" y="1" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.9"/>
+  536 |                                 <rect x="7.5" y="1" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.9"/>
+  537 |                                 <rect x="1" y="7.5" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.9"/>
+  538 |                                 <rect x="7.5" y="7.5" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.35"/>
+  539 |                             </svg>
+  540 |                         </button>
+  541 |                         
+  542 |                         <AnimatePresence>
+  543 |                             {showModesOnboarding && (
+  544 |                                 <motion.div
+  545 |                                     initial={{ opacity: 0, y: 6, scale: 0.96, filter: "blur(4px)" }}
+  546 |                                     animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
+  547 |                                     exit={{ opacity: 0, y: -2, scale: 0.98, filter: "blur(2px)", transition: { duration: 0.15, ease: "easeOut" } }}
+  548 |                                     transition={{ type: "spring", stiffness: 350, damping: 25, mass: 1 }}
+  549 |                                     className={`absolute top-[38px] right-2 w-[270px] rounded-[20px] p-4 z-[300] origin-top-right backdrop-blur-[40px] saturate-[180%] transform-gpu ${
+  550 |                                         isLight 
+  551 |                                         ? 'bg-white/70 shadow-[0_8px_30px_rgb(0,0,0,0.12),0_0_0_1px_rgba(0,0,0,0.04)]' 
+  552 |                                         : 'bg-[#18181A]/70 shadow-[0_8px_30px_rgb(0,0,0,0.6),0_0_0_1px_rgba(255,255,255,0.08)]'
+  553 |                                     }`}
+  554 |                                 >
+  555 |                                     {/* Triangle Pointer */}
+  556 |                                     <div className={`absolute -top-[5px] right-[14px] w-2.5 h-2.5 rotate-45 rounded-tl-[3px] ${
+  557 |                                         isLight 
+  558 |                                         ? 'bg-white/70 border-t border-l border-black/5 backdrop-blur-[40px]' 
+  559 |                                         : 'bg-[#18181A]/70 border-t border-l border-white/5 backdrop-blur-[40px]'
+  560 |                                     }`} />
+  561 |                                     
+  562 |                                     <div className="relative flex gap-3">
+  563 |                                         <div className={`w-9 h-9 flex items-center justify-center shrink-0 rounded-full ${
+  564 |                                             isLight
+  565 |                                             ? 'bg-orange-500 bg-opacity-10 text-orange-500'
+  566 |                                             : 'bg-orange-500 bg-opacity-15 text-orange-400'
+  567 |                                         }`}>
+  568 |                                             <svg width="18" height="18" viewBox="0 0 14 14" fill="none">
+  569 |                                                 <rect x="1" y="1" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.9"/>
+  570 |                                                 <rect x="7.5" y="1" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.9"/>
+  571 |                                                 <rect x="1" y="7.5" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.9"/>
+  572 |                                                 <rect x="7.5" y="7.5" width="5.5" height="5.5" rx="1.5" fill="currentColor" opacity="0.4"/>
+  573 |                                             </svg>
+  574 |                                         </div>
+  575 |                                         <div className="flex-1 pt-[2px]">
+  576 |                                             <h3 className="text-[14px] font-semibold tracking-[-0.015em] mb-1 flex items-center gap-2">
+  577 |                                                 <span className={isLight ? 'text-slate-900' : 'text-slate-100'}>Modes</span>
+  578 |                                                 <span className={`text-[10px] font-medium px-1.5 py-[1px] rounded-[5px] ${
+  579 |                                                     isLight
+  580 |                                                     ? 'bg-orange-50 text-orange-600 border border-orange-100/50'
+  581 |                                                     : 'bg-orange-500/10 text-orange-400'
+  582 |                                                 }`}>
+  583 |                                                     Beta
+  584 |                                                 </span>
+  585 |                                             </h3>
+  586 |                                             <p className={`text-[12px] leading-[1.35] mb-3.5 tracking-[-0.01em] ${
+  587 |                                                 isLight ? 'text-slate-500' : 'text-slate-400'
+  588 |                                             }`}>
+  589 |                                                 Custom instructions and formulas designed for different meeting contexts.
+  590 |                                             </p>
+  591 |                                             <div className="flex justify-end gap-1.5 isolate">
+  592 |                                                 <button 
+  593 |                                                     onClick={(e) => { 
+  594 |                                                         e.stopPropagation(); 
+  595 |                                                         setShowModesOnboarding(false); 
+  596 |                                                         localStorage.setItem('natively_seen_modes_onboarding_v5', 'true'); 
+  597 |                                                     }}
+  598 |                                                     className={`text-[12px] font-medium px-3.5 py-[6px] rounded-full transition-all active:scale-95 ${
+  599 |                                                         isLight
+  600 |                                                         ? 'text-slate-500 hover:text-slate-800 hover:bg-slate-100/60'
+  601 |                                                         : 'text-slate-400 hover:text-slate-100 hover:bg-white/10'
+  602 |                                                     }`}
+  603 |                                                 >
+  604 |                                                     Dismiss
+  605 |                                                 </button>
+  606 |                                                 <button 
+  607 |                                                     onClick={(e) => { 
+  608 |                                                         e.stopPropagation(); 
+  609 |                                                         onOpenModes?.(); 
+  610 |                                                         setShowModesOnboarding(false); 
+  611 |                                                         localStorage.setItem('natively_seen_modes_onboarding_v5', 'true'); 
+  612 |                                                     }}
+  613 |                                                     className={`text-[12px] font-medium px-4 py-[6px] rounded-full transition-all active:scale-95 shadow-sm ${
+  614 |                                                         isLight
+  615 |                                                         ? 'bg-slate-900 text-white hover:bg-slate-800'
+  616 |                                                         : 'bg-slate-100 text-slate-900 hover:bg-white'
+  617 |                                                     }`}
+  618 |                                                 >
+  619 |                                                     Try it out
+  620 |                                                 </button>
+  621 |                                             </div>
+  622 |                                         </div>
+  623 |                                     </div>
+  624 |                                 </motion.div>
+  625 |                             )}
+  626 |                         </AnimatePresence>
+  627 |                     </div>
+  628 |                     <button
+  629 |                         onClick={() => {
+  630 |                             onOpenSettings();
+  631 |                         }}
+  632 |                         title="Settings"
+  633 |                         className={`p-2 text-text-secondary hover:text-text-primary transition-all duration-300 ${isLight ? 'hover:drop-shadow-[0_0_6px_rgba(0,0,0,0.25)]' : 'hover:drop-shadow-[0_0_8px_rgba(255,255,255,0.5)]'}`}
+  634 |                     >
+  635 |                         <Settings size={18} />
+  636 |                     </button>
+  637 |                     {!isMac && <WindowControls />}
+  638 |                 </div>
+  639 |             </header>
+  640 | 
+  641 |             <div className="relative flex-1 flex flex-col overflow-hidden">
+  642 |                 {!isDetectable && (
+  643 |                     <div className={`absolute inset-1 border-2 border-dashed rounded-2xl pointer-events-none z-[100] ${isLight ? 'border-black/15' : 'border-white/20'}`} />
+  644 |                 )}
+  645 |                 <AnimatePresence mode="wait">
+  646 |                     {selectedMeeting ? (
+  647 |                         <motion.div
+  648 |                             key="details"
+  649 |                             className="flex-1 overflow-hidden"
+  650 |                             initial={{ opacity: 0 }}
+  651 |                             animate={{ opacity: 1 }}
+  652 |                             exit={{ opacity: 0 }}
+  653 |                             transition={{ duration: 0.15 }}
+  654 |                         >
+  655 |                             <MeetingDetails
+  656 |                                 meeting={selectedMeeting}
+  657 |                                 onBack={handleBack}
+  658 |                                 onOpenSettings={onOpenSettings}
+  659 |                             />
+  660 |                         </motion.div>
+  661 |                     ) : (
+  662 |                         <motion.div
+  663 |                             key="launcher"
+  664 |                             className="flex-1 flex flex-col overflow-hidden"
+  665 |                             initial={{ opacity: 0 }}
+  666 |                             animate={{ opacity: 1 }}
+  667 |                             exit={{ opacity: 0 }}
+  668 |                             transition={{ duration: 0.15 }}
+  669 |                         >
+  670 | 
+  671 |                             {/* Main Area - Fixed Top, Scrollable Bottom */}
+  672 |                             {/* Top Section is now effectively static due to parent flex col */}
+  673 | 
+  674 |                             {/* TOP SECTION: Grey Background (Scrolls with content) */}
+  675 |                             <section className={`${isLight ? 'bg-bg-primary' : 'bg-bg-elevated'} px-8 pt-6 pb-8 border-b border-border-subtle shrink-0`}>
+  676 |                                 <div className="max-w-4xl mx-auto space-y-6">
+  677 |                                     {/* 1.5. Hero Header (Title + Controls + CTA) */}
+  678 |                                     <div className="flex items-center justify-between">
+  679 |                                         <div className="flex items-center gap-4">
+  680 |                                             <h1 className="text-3xl font-celeb-light font-medium text-text-primary tracking-wide drop-shadow-sm">My Natively</h1>
+  681 | 
+  682 |                                             {/* Refresh Button */}
+  683 |                                             <button
+  684 |                                                 onClick={handleRefresh}
+  685 |                                                 disabled={isRefreshing}
+  686 |                                                 className={`p-2 text-text-secondary hover:text-text-primary rounded-full transition-colors ${isRefreshing ? 'animate-spin text-blue-400' : ''} ${isLight ? 'hover:bg-black/8' : 'hover:bg-white/10'}`}
+  687 |                                                 title="Refresh State"
+  688 |                                             >
+  689 |                                                 <RefreshCw size={18} />
+  690 |                                             </button>
+  691 | 
+  692 |                                             {/* Detectable Toggle Pill */}
+  693 |                                             <div className={`flex items-center gap-3 border rounded-full px-3 py-1.5 min-w-[140px] transition-colors ${isLight ? 'bg-bg-elevated border-border-muted shadow-sm' : 'bg-[#101011] border-border-muted'}`}>
+  694 |                                                 {isDetectable ? (
+  695 |                                                     <Ghost
+  696 |                                                         size={14}
+  697 |                                                         strokeWidth={2}
+  698 |                                                         className="text-text-secondary transition-colors"
+  699 |                                                     />
+  700 |                                                 ) : (
+  701 |                                                     <svg
+  702 |                                                         width="14"
+  703 |                                                         height="14"
+  704 |                                                         viewBox="0 0 24 24"
+  705 |                                                         fill="none"
+  706 |                                                         xmlns="http://www.w3.org/2000/svg"
+  707 |                                                         className="transition-colors"
+  708 |                                                     >
+  709 |                                                         <path
+  710 |                                                             d="M12 2C7.58172 2 4 5.58172 4 10V22L7 19L9.5 21.5L12 19L14.5 21.5L17 19L20 22V10C20 5.58172 16.4183 2 12 2Z"
+  711 |                                                             fill={isLight ? '#48484A' : 'white'}
+  712 |                                                         />
+  713 |                                                         <circle cx="9" cy="10" r="1.5" fill={isLight ? 'white' : 'black'} />
+  714 |                                                         <circle cx="15" cy="10" r="1.5" fill={isLight ? 'white' : 'black'} />
+  715 |                                                     </svg>
+  716 |                                                 )}
+  717 |                                                 <span className="text-xs font-medium flex-1 transition-colors text-text-secondary">
+  718 |                                                     {isDetectable ? "Detectable" : "Undetectable"}
+  719 |                                                 </span>
+  720 |                                                 <div
+  721 |                                                     className={`w-8 h-4 rounded-full relative transition-colors cursor-pointer ${!isDetectable ? 'bg-accent-primary' : 'bg-bg-toggle-switch'}`}
+  722 |                                                     onClick={toggleDetectable}
+  723 |                                                 >
+  724 |                                                     <div className={`absolute top-0.5 w-3 h-3 rounded-full bg-white shadow-sm transition-all ${!isDetectable ? 'left-[18px]' : 'left-0.5'}`} />
+  725 |                                                 </div>
+  726 |                                             </div>
+  727 |                                         </div>
+  728 | 
+  729 |                                         {/* Center: Ollama Pull Status Pill (flex-1 to center evenly) */}
+  730 |                                         <div className="flex-1 flex justify-center mx-4">
+  731 |                                             <AnimatePresence>
+  732 |                                                 {ollamaPullStatus !== 'idle' && (
+  733 |                                                     <motion.div
+  734 |                                                         initial={{ opacity: 0, scale: 0.9, y: 10 }}
+  735 |                                                         animate={{ opacity: 1, scale: 1, y: 0 }}
+  736 |                                                         exit={{ opacity: 0, scale: 0.9, y: 10 }}
+  737 |                                                         transition={{ type: "spring", stiffness: 400, damping: 25 }}
+  738 |                                                         className={`flex items-center gap-2 px-4 py-2 rounded-full backdrop-blur-xl ${isLight ? 'bg-bg-elevated border border-border-muted shadow-[0_4px_16px_rgba(0,0,0,0.1)]' : 'bg-bg-elevated/80 border border-white/10 shadow-[0_4px_16px_rgba(0,0,0,0.3)]'}`}
+  739 |                                                     >
+  740 |                                                         {ollamaPullStatus === 'downloading' ? (
+  741 |                                                             <DownloadCloud size={14} className="text-blue-400 animate-pulse shrink-0" />
+  742 |                                                         ) : ollamaPullStatus === 'complete' ? (
+  743 |                                                             <CheckCircle size={14} className="text-emerald-400 shrink-0" />
+  744 |                                                         ) : (
+  745 |                                                             <AlertCircle size={14} className="text-red-400 shrink-0" />
+  746 |                                                         )}
+  747 |                                                         <div className="flex flex-col">
+  748 |                                                             <span className="text-[11px] font-medium text-text-secondary whitespace-nowrap">
+  749 |                                                                 {ollamaPullStatus === 'downloading' ? `Setting up AI memory... ${ollamaPullPercent}%` : ollamaPullMessage}
+  750 |                                                             </span>
+  751 |                                                             {ollamaPullStatus === 'downloading' && (
+  752 |                                                                 <div className="w-full h-[3px] bg-white/10 rounded-full mt-1 overflow-hidden">
+  753 |                                                                     <div
+  754 |                                                                         className="h-full bg-blue-500 rounded-full transition-all duration-300"
+  755 |                                                                         style={{ width: `${ollamaPullPercent}%` }}
+  756 |                                                                     />
+  757 |                                                                 </div>
+  758 |                                                             )}
+  759 |                                                         </div>
+  760 |                                                     </motion.div>
+  761 |                                                 )}
+  762 |                                             </AnimatePresence>
+  763 |                                         </div>
+  764 | 
+  765 |                                         {/* Unified CTA pill — same jelly shape, morphs between idle and active-meeting state */}
+  766 |                                         <motion.button
+  767 |                                             onClick={() => {
+  768 |                                                 if (isMeetingActive) {
+  769 |                                                     // inactive=true: overlay appears on top but doesn't activate
+  770 |                                                     // the Natively app or steal OS focus — preserves stealth.
+  771 |                                                     // setWindowMode (not showWindow) is required because
+  772 |                                                     // logo-click set currentWindowMode='launcher', so showWindow()
+  773 |                                                     // would re-show the launcher rather than switch to overlay.
+  774 |                                                     window.electronAPI?.setWindowMode?.('overlay', true);
+  775 |                                                     analytics.trackCommandExecuted('resume_meeting_from_launcher');
+  776 |                                                 } else {
+  777 |                                                     onStartMeeting();
+  778 |                                                     analytics.trackCommandExecuted('start_natively_cta');
+  779 |                                                 }
+  780 |                                             }}
+  781 |                                             whileHover={{ scale: 1.01, filter: 'brightness(1.1)' }}
+  782 |                                             whileTap={{ scale: 0.99 }}
+  783 |                                             transition={{ duration: 0.18, ease: 'easeOut' }}
+  784 |                                             className="group relative overflow-hidden text-white px-6 py-3 rounded-full font-celeb font-medium tracking-normal flex items-center justify-center gap-3 backdrop-blur-xl shrink-0"
+  785 |                                             style={{
+  786 |                                                 boxShadow: isMeetingActive
+  787 |                                                     ? 'inset 0 1px 1px rgba(255,255,255,0.7), inset 0 -1px 2px rgba(0,0,0,0.1), 0 2px 10px rgba(16,185,129,0.45), 0 0 0 1px rgba(255,255,255,0.15)'
+  788 |                                                     : 'inset 0 1px 1px rgba(255,255,255,0.7), inset 0 -1px 2px rgba(0,0,0,0.1), 0 2px 10px rgba(14,165,233,0.4), 0 0 0 1px rgba(255,255,255,0.15)',
+  789 |                                                 transition: 'box-shadow 0.5s ease-out',
+  790 |                                             }}
+  791 |                                         >
+  792 |                                             {/* Blue gradient layer (idle) */}
+  793 |                                             <div
+  794 |                                                 className="absolute inset-0 bg-gradient-to-b from-sky-400 via-sky-500 to-blue-600 transition-opacity duration-500 ease-out"
+  795 |                                                 style={{ opacity: isMeetingActive ? 0 : 1 }}
+  796 |                                             />
+  797 |                                             {/* Green gradient layer (meeting active) */}
+  798 |                                             <div
+  799 |                                                 className="absolute inset-0 bg-gradient-to-b from-emerald-400 via-emerald-500 to-green-600 transition-opacity duration-500 ease-out"
+  800 |                                                 style={{ opacity: isMeetingActive ? 1 : 0 }}
+  801 |                                             />
+  802 | 
+  803 |                                             {/* Top highlight band — shared between both states */}
+  804 |                                             <div className="absolute inset-x-3 top-0 h-[40%] bg-gradient-to-b from-white/40 to-transparent blur-[2px] rounded-b-lg opacity-80 pointer-events-none z-10" />
+  805 |                                             {/* Internal suspended-light hover glow */}
+  806 |                                             <div className="absolute inset-0 bg-gradient-to-tr from-transparent via-white/5 to-white/10 opacity-0 group-hover:opacity-100 transition-opacity duration-700 pointer-events-none z-10" />
+  807 | 
+  808 |                                             {/* Button content — crossfade between idle and meeting states */}
+  809 |                                             <div className="relative z-20 flex items-center gap-3">
+  810 |                                                 <AnimatePresence mode="wait" initial={false}>
+  811 |                                                     {isMeetingActive ? (
+  812 |                                                         <motion.div
+  813 |                                                             key="meeting"
+  814 |                                                             initial={{ opacity: 0, y: 6 }}
+  815 |                                                             animate={{ opacity: 1, y: 0 }}
+  816 |                                                             exit={{ opacity: 0, y: -6 }}
+  817 |                                                             transition={{ duration: 0.22, ease: 'easeOut' }}
+  818 |                                                             className="flex items-center gap-3"
+  819 |                                                         >
+  820 |                                                             {/* Ping live-indicator dot */}
+  821 |                                                             <span className="relative flex h-[9px] w-[9px] shrink-0">
+  822 |                                                                 <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-white opacity-60" />
+  823 |                                                                 <span className="relative inline-flex rounded-full h-[9px] w-[9px] bg-white" />
+  824 |                                                             </span>
+  825 |                                                             <span className="drop-shadow-[0_1px_1px_rgba(0,0,0,0.1)] text-[20px] leading-none">Meeting ongoing</span>
+  826 |                                                         </motion.div>
+  827 |                                                     ) : (
+  828 |                                                         <motion.div
+  829 |                                                             key="start"
+  830 |                                                             initial={{ opacity: 0, y: 6 }}
+  831 |                                                             animate={{ opacity: 1, y: 0 }}
+  832 |                                                             exit={{ opacity: 0, y: -6 }}
+  833 |                                                             transition={{ duration: 0.22, ease: 'easeOut' }}
+  834 |                                                             className="flex items-center gap-3"
+  835 |                                                         >
+  836 |                                                             <img src={icon} alt="Logo" className="w-[18px] h-[18px] object-contain brightness-0 invert drop-shadow-[0_1px_2px_rgba(0,0,0,0.1)] opacity-90" />
+  837 |                                                             <span className="drop-shadow-[0_1px_1px_rgba(0,0,0,0.1)] text-[20px] leading-none">Start Natively</span>
+  838 |                                                         </motion.div>
+  839 |                                                     )}
+  840 |                                                 </AnimatePresence>
+  841 |                                             </div>
+  842 |                                         </motion.button>
+  843 |                                     </div>
+  844 | 
+  845 |                                     {/* 2. Hero Section Cards */}
+  846 |                                     <div className="grid grid-cols-1 md:grid-cols-3 gap-3 h-[198px]">
+  847 |                                         {/* Default Intro — natively support & upcoming features.
+  848 |                                             Calendar "Up Next" lives in Settings → Calendar, not here. */}
+  849 |                                         <div className="md:col-span-2 h-full">
+  850 |                                             <FeatureSpotlight />
+  851 |                                         </div>
+  852 | 
+  853 | 
+  854 | 
+  855 |                                         {/* Right Secondary Card — violet-tinted, "Calendar Connected" + peeking next meeting */}
+  856 |                                         <div className="md:col-span-1 rounded-xl overflow-hidden bg-bg-elevated relative group flex flex-col shadow-[inset_0_1px_1px_rgba(255,255,255,0.08)]">
+  857 |                                             {/* Backdrop image with violet tint mask */}
+  858 |                                             <div className="absolute inset-0">
+  859 |                                                 <img
+  860 |                                                     src={calender}
+  861 |                                                     alt=""
+  862 |                                                     className="w-full h-full object-cover scale-105 translate-y-[1px]"
+  863 |                                                 />
+  864 |                                                 {/* Violet tint mask — only when connected, washes the calendar image into the brand purple */}
+  865 |                                                 {isCalendarConnected && (
+  866 |                                                     <>
+  867 |                                                         <div className="absolute inset-0 bg-[#3a2a99]/55 mix-blend-multiply" />
+  868 |                                                         <div className="absolute inset-0 bg-gradient-to-b from-violet-700/25 via-violet-800/20 to-indigo-950/35" />
+  869 |                                                         {/* Soft top-glow */}
+  870 |                                                         <div className="absolute -top-16 left-1/2 -translate-x-1/2 w-[260px] h-[200px] bg-violet-300/20 blur-[80px] pointer-events-none" />
+  871 |                                                     </>
+  872 |                                                 )}
+  873 |                                                 {/* Subtle grain */}
+  874 |                                                 <div
+  875 |                                                     className="absolute inset-0 opacity-[0.05] mix-blend-overlay pointer-events-none"
+  876 |                                                     style={{ backgroundImage: "url(\"data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)' opacity='0.55'/></svg>\")" }}
+  877 |                                                 />
+  878 |                                             </div>
+  879 | 
+  880 |                                             {/* Content Layer */}
+  881 |                                             {isCalendarConnected ? (() => {
+  882 |                                                 const eventCount = upcomingMeetings.length;
+  883 |                                                 const summaryLabel = eventCount === 0
+  884 |                                                     ? 'No upcoming events'
+  885 |                                                     : `${eventCount} upcoming event${eventCount === 1 ? '' : 's'}`;
+  886 | 
+  887 |                                                 const formatTimeLabel = (startTime: string) => {
+  888 |                                                     const start = new Date(startTime);
+  889 |                                                     const now = new Date();
+  890 |                                                     const tomorrow = new Date(now.getTime() + 86400000);
+  891 |                                                     const isToday = start.toDateString() === now.toDateString();
+  892 |                                                     const isTomorrow = start.toDateString() === tomorrow.toDateString();
+  893 |                                                     const t = start.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  894 |                                                     return isToday ? `Today at ${t}`
+  895 |                                                         : isTomorrow ? `Tomorrow at ${t}`
+  896 |                                                         : `${start.toLocaleDateString([], { weekday: 'short' })} at ${t}`;
+  897 |                                                 };
+  898 | 
+  899 |                                                 // Deterministic avatar palette from email/name
+  900 |                                                 const avatarPalette = [
+  901 |                                                     'bg-rose-300/90 text-rose-900',
+  902 |                                                     'bg-amber-200/90 text-amber-900',
+  903 |                                                     'bg-emerald-200/90 text-emerald-900',
+  904 |                                                     'bg-sky-200/90 text-sky-900',
+  905 |                                                     'bg-violet-200/90 text-violet-900',
+  906 |                                                     'bg-teal-200/90 text-teal-900',
+  907 |                                                 ];
+  908 |                                                 const initialsFor = (a: { email: string; name?: string }) => {
+  909 |                                                     const src = (a.name || a.email).trim();
+  910 |                                                     const parts = src.split(/[\s._-]+/).filter(Boolean);
+  911 |                                                     if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+  912 |                                                     return src.slice(0, 2).toUpperCase();
+  913 |                                                 };
+  914 |                                                 const colorFor = (key: string) => {
+  915 |                                                     let h = 0;
+  916 |                                                     for (let i = 0; i < key.length; i++) h = (h * 31 + key.charCodeAt(i)) | 0;
+  917 |                                                     return avatarPalette[Math.abs(h) % avatarPalette.length];
+  918 |                                                 };
+  919 | 
+  920 |                                                 const visibleAttendees = (nextMeeting?.attendees || []).slice(0, 3);
+  921 |                                                 const remaining = Math.max(0, (nextMeeting?.attendees?.length || 0) - visibleAttendees.length);
+  922 |                                                 const peekMeetings = visibleMeetings.slice(1); // up to 2 behind the front card
+  923 | 
+  924 |                                                 return (
+  925 |                                                     <div className="relative z-10 w-full flex flex-col h-full">
+  926 |                                                         {/* Heading block — top-centered */}
+  927 |                                                         <div className="px-4 pt-5 text-center">
+  928 |                                                             <h3 className="text-[20px] font-semibold text-white leading-[1.15] tracking-[-0.01em]">Calendar linked</h3>
+  929 |                                                             <p className="text-[13px] text-white/55 font-medium mt-0.5 tabular-nums">{summaryLabel}</p>
+  930 |                                                         </div>
+  931 | 
+  932 |                                                         {/* Calendar Connected pill — translucent violet glass with check */}
+  933 |                                                         <div className="px-4 mt-3 flex justify-center">
+  934 |                                                             <div className="inline-flex items-center gap-2 rounded-full bg-violet-500/20 ring-1 ring-violet-300/25 backdrop-blur-md px-2 py-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.12),0_4px_18px_-6px_rgba(99,102,241,0.45)]">
+  935 |                                                                 <span className="w-5 h-5 rounded-full bg-violet-500 ring-1 ring-violet-300/40 flex items-center justify-center shadow-[inset_0_1px_0_rgba(255,255,255,0.25)]">
+  936 |                                                                     <Check size={11} strokeWidth={3} className="text-white" />
+  937 |                                                                 </span>
+  938 |                                                                 <span className="text-[12px] font-semibold text-white/95 pr-1.5 tracking-[-0.005em]">Calendar Connected</span>
+  939 |                                                             </div>
+  940 |                                                         </div>
+  941 | 
+  942 |                                                         {/* Real stacked peek of upcoming meetings — front card is full, 1–2 behind show just titles */}
+  943 |                                                         {nextMeeting && (
+  944 |                                                             <div className="mt-auto px-2 pb-0">
+  945 |                                                                 <div className="relative">
+  946 |                                                                     {/* Real peek cards behind — show actual subsequent meetings */}
+  947 |                                                                     {peekMeetings[1] && (
+  948 |                                                                         <div
+  949 |                                                                             className="absolute -top-3 left-3 right-3 h-7 rounded-t-[14px] bg-white/[0.06] ring-1 ring-white/[0.06] backdrop-blur-sm overflow-hidden"
+  950 |                                                                             title={peekMeetings[1].title}
+  951 |                                                                         >
+  952 |                                                                             <div className="px-3 pt-1 text-[10.5px] font-medium text-white/55 line-clamp-1 tracking-[-0.005em]">
+  953 |                                                                                 {peekMeetings[1].title}
+  954 |                                                                             </div>
+  955 |                                                                         </div>
+  956 |                                                                     )}
+  957 |                                                                     {peekMeetings[0] && (
+  958 |                                                                         <div
+  959 |                                                                             className="absolute -top-1.5 left-1.5 right-1.5 h-7 rounded-t-[14px] bg-white/[0.09] ring-1 ring-white/[0.08] backdrop-blur-sm overflow-hidden"
+  960 |                                                                             title={peekMeetings[0].title}
+  961 |                                                                         >
+  962 |                                                                             <div className="px-3 pt-1 text-[11px] font-medium text-white/70 line-clamp-1 tracking-[-0.005em]">
+  963 |                                                                                 {peekMeetings[0].title}
+  964 |                                                                             </div>
+  965 |                                                                         </div>
+  966 |                                                                     )}
+  967 | 
+  968 |                                                                     {/* Front card — display only, no click */}
+  969 |                                                                     <div
+  970 |                                                                         className="relative w-full text-left rounded-[14px] bg-white/[0.07] ring-1 ring-white/[0.1] backdrop-blur-md px-3.5 py-3 shadow-[inset_0_1px_0_rgba(255,255,255,0.1),0_8px_24px_-12px_rgba(0,0,0,0.55)]"
+  971 |                                                                     >
+  972 |                                                                         <div className="flex items-start justify-between gap-2">
+  973 |                                                                             <h4 className="text-[15px] font-semibold text-white leading-tight tracking-[-0.01em] line-clamp-1">
+  974 |                                                                                 {nextMeeting.title}
+  975 |                                                                             </h4>
+  976 |                                                                             {moreMeetingsCount > 0 && (
+  977 |                                                                                 <span className="shrink-0 inline-flex items-center rounded-full bg-white/10 ring-1 ring-white/15 px-1.5 py-0.5 text-[10px] font-semibold text-white/80 tabular-nums">
+  978 |                                                                                     +{moreMeetingsCount} more
+  979 |                                                                                 </span>
+  980 |                                                                             )}
+  981 |                                                                         </div>
+  982 |                                                                         <div className="mt-1.5 flex items-center justify-between gap-2">
+  983 |                                                                             <span className="text-[11.5px] text-cyan-200/85 font-medium tabular-nums">
+  984 |                                                                                 {formatTimeLabel(nextMeeting.startTime)}
+  985 |                                                                             </span>
+  986 |                                                                             {visibleAttendees.length > 0 && (
+  987 |                                                                                 <div className="flex -space-x-1.5">
+  988 |                                                                                     {visibleAttendees.map((a: { email: string; name?: string }) => (
+  989 |                                                                                         <span
+  990 |                                                                                             key={a.email}
+  991 |                                                                                             title={a.name || a.email}
+  992 |                                                                                             className={`inline-flex items-center justify-center w-[18px] h-[18px] rounded-full ring-[1.5px] ring-[#1f1740] text-[8.5px] font-bold ${colorFor(a.email)}`}
+  993 |                                                                                         >
+  994 |                                                                                             {initialsFor(a)}
+  995 |                                                                                         </span>
+  996 |                                                                                     ))}
+  997 |                                                                                     {remaining > 0 && (
+  998 |                                                                                         <span className="inline-flex items-center justify-center w-[18px] h-[18px] rounded-full ring-[1.5px] ring-[#1f1740] bg-white/15 text-[8.5px] font-bold text-white/85 tabular-nums">
+  999 |                                                                                             +{remaining}
+ 1000 |                                                                                         </span>
+ 1001 |                                                                                     )}
+ 1002 |                                                                                 </div>
+ 1003 |                                                                             )}
+ 1004 |                                                                         </div>
+ 1005 |                                                                     </div>
+ 1006 |                                                                 </div>
+ 1007 |                                                             </div>
+ 1008 |                                                         )}
+ 1009 |                                                     </div>
+ 1010 |                                                 );
+ 1011 |                                             })() : (
+ 1012 |                                                 <div className="relative z-10 w-full flex flex-col items-center h-full pt-6 text-center">
+ 1013 |                                                     <h3 className="text-[19px] leading-tight mb-4 tracking-[-0.01em]">
+ 1014 |                                                         <span className="block font-semibold text-white">Link your calendar to</span>
+ 1015 |                                                         <span className="block font-medium text-white/60 text-[0.95em]">see upcoming events</span>
+ 1016 |                                                     </h3>
+ 1017 | 
+ 1018 |                                                     <ConnectCalendarButton
+ 1019 |                                                         className="-translate-x-0.5"
+ 1020 |                                                         onConnect={() => setIsCalendarConnected(true)}
+ 1021 |                                                     />
+ 1022 |                                                 </div>
+ 1023 |                                             )}
+ 1024 |                                         </div>
+ 1025 |                                     </div>
+ 1026 |                                 </div>
+ 1027 |                             </section>
+ 1028 | 
+ 1029 |                             {/* BOTTOM SECTION: Black Background (Scrollable content) */}
+ 1030 |                             <main className="flex-1 overflow-y-auto custom-scrollbar bg-bg-primary">
+ 1031 |                                 <section className="px-8 py-8 min-h-full">
+ 1032 |                                     <div className="max-w-4xl mx-auto space-y-8">
+ 1033 | 
+ 1034 |                                         {/* Iterating Date Groups */}
+ 1035 |                                         {sortedGroups.map((label) => (
+ 1036 |                                             <section key={label}>
+ 1037 |                                                 <h3 className="text-[13px] font-medium text-text-secondary mb-3 pl-1">{label}</h3>
+ 1038 |                                                 <div className="space-y-1">
+ 1039 |                                                     {groupedMeetings[label].map((m) => (
+ 1040 |                                                         <motion.div
+ 1041 |                                                             key={m.id}
+ 1042 |                                                             layoutId={`meeting-${m.id}`}
+ 1043 |                                                             className="group relative flex items-center justify-between px-3 py-2 rounded-lg bg-transparent hover:bg-bg-elevated transition-colors"
+ 1044 |                                                             onClick={() => handleOpenMeeting(m)}
+ 1045 |                                                         >
+ 1046 |                                                             <div className={`font-medium text-[14px] max-w-[60%] truncate ${m.title === 'Processing...' ? 'text-blue-400 italic animate-pulse' : 'text-text-primary'}`}>
+ 1047 |                                                                 {m.title}
+ 1048 |                                                             </div>
+ 1049 | 
+ 1050 |                                                             {/* Time & Duration Section */}
+ 1051 |                                                             <div className="flex items-center gap-4">
+ 1052 |                                                                 {m.title === 'Processing...' ? (
+ 1053 |                                                                     <div className="flex items-center gap-2 transition-all duration-200 ease-out group-hover:opacity-0 group-hover:translate-x-2 delayed-hover-exit">
+ 1054 |                                                                         <RefreshCw size={12} className="animate-spin text-blue-500" />
+ 1055 |                                                                         <span className="text-xs text-blue-500 font-medium">Finalizing...</span>
+ 1056 |                                                                     </div>
+ 1057 |                                                                 ) : (
+ 1058 |                                                                     <>
+ 1059 |                                                                         <span className="relative z-10 bg-bg-elevated text-text-secondary text-[9px] px-1.5 py-0.5 rounded-full font-medium min-w-[35px] text-center tracking-wide">
+ 1060 |                                                                             {formatDurationPill(m.duration)}
+ 1061 |                                                                         </span>
+ 1062 | 
+ 1063 |                                                                         {/* Time Text (Should fade out on hover) */}
+ 1064 |                                                                         <span className="text-[13px] text-text-secondary font-medium min-w-[60px] text-right transition-all duration-200 ease-out group-hover:opacity-0 group-hover:translate-x-2 delayed-hover-exit">
+ 1065 |                                                                             {formatTime(m.date)}
+ 1066 |                                                                         </span>
+ 1067 |                                                                     </>
+ 1068 |                                                                 )}
+ 1069 |                                                             </div>
+ 1070 | 
+ 1071 |                                                             {/* Context Menu Trigger (Slides in on hover) */}
+ 1072 |                                                             <div className="absolute right-3 top-1/2 -translate-y-1/2 opacity-0 translate-x-4 transition-all duration-300 ease-out group-hover:opacity-100 group-hover:translate-x-0">
+ 1073 |                                                                 <button
+ 1074 |                                                                     className="p-1.5 text-text-secondary hover:text-text-primary transition-colors"
+ 1075 |                                                                     onClick={(e) => {
+ 1076 |                                                                         e.stopPropagation();
+ 1077 |                                                                         setActiveMenuId(activeMenuId === m.id ? null : m.id);
+ 1078 |                                                                     }}
+ 1079 |                                                                 >
+ 1080 |                                                                     <MoreHorizontal size={16} />
+ 1081 |                                                                 </button>
+ 1082 |                                                             </div>
+ 1083 | 
+ 1084 |                                                             {/* Dropdown Menu */}
+ 1085 |                                                             <AnimatePresence>
+ 1086 |                                                                 {activeMenuId === m.id && (
+ 1087 |                                                                     <motion.div
+ 1088 |                                                                         initial={{ opacity: 0, scale: 0.95, y: 10 }}
+ 1089 |                                                                         animate={{ opacity: 1, scale: 1, y: 0 }}
+ 1090 |                                                                         exit={{ opacity: 0, scale: 0.95, y: 5 }}
+ 1091 |                                                                         transition={{ duration: 0.1 }}
+ 1092 |                                                                         className={`absolute right-0 top-full mt-1 w-[90px] backdrop-blur-xl rounded-lg shadow-2xl z-50 overflow-hidden border ${isLight ? 'bg-bg-elevated border-border-muted shadow-[0_8px_24px_rgba(0,0,0,0.12)]' : 'bg-[#1E1E1E]/80 border-white/10'}`}
+ 1093 |                                                                         onClick={(e) => e.stopPropagation()}
+ 1094 |                                                                         onMouseEnter={() => setMenuEntered(true)}
+ 1095 |                                                                         onMouseLeave={() => {
+ 1096 |                                                                             if (menuEntered) setActiveMenuId(null);
+ 1097 |                                                                         }}
+ 1098 |                                                                     >
+ 1099 |                                                                         <div className="p-1 flex flex-col gap-0.5">
+ 1100 |                                                                             <button
+ 1101 |                                                                                 className={`w-full flex items-center gap-2 px-3 py-1.5 text-[12px] text-text-primary rounded-lg transition-colors text-left ${isLight ? 'hover:bg-bg-item-surface' : 'hover:bg-white/10'}`}
+ 1102 |                                                                                 onClick={async () => {
+ 1103 |                                                                                     setActiveMenuId(null);
+ 1104 |                                                                                     analytics.trackPdfExported();
+ 1105 |                                                                                     // Fetch full details if needed
+ 1106 |                                                                                     if (window.electronAPI && window.electronAPI.getMeetingDetails) {
+ 1107 |                                                                                         try {
+ 1108 |                                                                                             const fullMeeting = await window.electronAPI.getMeetingDetails(m.id);
+ 1109 |                                                                                             if (fullMeeting) {
+ 1110 |                                                                                                 generateMeetingPDF(fullMeeting);
+ 1111 |                                                                                             } else {
+ 1112 |                                                                                                 generateMeetingPDF(m);
+ 1113 |                                                                                             }
+ 1114 |                                                                                         } catch (e) {
+ 1115 |                                                                                             console.error("Failed to fetch details for PDF", e);
+ 1116 |                                                                                             generateMeetingPDF(m);
+ 1117 |                                                                                         }
+ 1118 |                                                                                     } else {
+ 1119 |                                                                                         generateMeetingPDF(m);
+ 1120 |                                                                                     }
+ 1121 |                                                                                 }}
+ 1122 |                                                                             >
+ 1123 |                                                                                 <Download size={13} />
+ 1124 |                                                                                 Export
+ 1125 |                                                                             </button>
+ 1126 |                                                                             <button
+ 1127 |                                                                                 className="w-full flex items-center gap-2 px-3 py-1.5 text-[12px] text-red-400 hover:bg-red-500/10 hover:text-red-300 rounded-lg transition-colors text-left"
+ 1128 |                                                                                 onClick={async () => {
+ 1129 |                                                                                     if (window.electronAPI && window.electronAPI.deleteMeeting) {
+ 1130 |                                                                                         const success = await window.electronAPI.deleteMeeting(m.id);
+ 1131 |                                                                                         if (success) {
+ 1132 |                                                                                             // Optimistic update or refetch
+ 1133 |                                                                                             setMeetings(prev => prev.filter(meeting => meeting.id !== m.id));
+ 1134 |                                                                                         }
+ 1135 |                                                                                     }
+ 1136 |                                                                                     setActiveMenuId(null);
+ 1137 |                                                                                 }}
+ 1138 |                                                                             >
+ 1139 |                                                                                 <Trash2 size={13} />
+ 1140 |                                                                                 Delete
+ 1141 |                                                                             </button>
+ 1142 |                                                                         </div>
+ 1143 |                                                                     </motion.div>
+ 1144 |                                                                 )}
+ 1145 |                                                             </AnimatePresence>
+ 1146 |                                                         </motion.div>
+ 1147 |                                                     ))}
+ 1148 |                                                 </div>
+ 1149 |                                             </section>
+ 1150 |                                         ))}
+ 1151 | 
+ 1152 |                                         {meetings.length === 0 && (
+ 1153 |                                             <div className="p-4 text-text-tertiary text-sm">No recent meetings.</div>
+ 1154 |                                         )}
+ 1155 | 
+ 1156 |                                     </div>
+ 1157 |                                 </section>
+ 1158 |                             </main>
+ 1159 |                         </motion.div>
+ 1160 |                     )}
+ 1161 |                 </AnimatePresence>
+ 1162 |             </div>
+ 1163 | 
+ 1164 | 
+ 1165 | 
+ 1166 |             {/* Notification Toast - Liquid Glass (macOS 26 Tahoe Concept) */}
+ 1167 |             <AnimatePresence>
+ 1168 |                 {showNotification && (
+ 1169 |                     <motion.div
+ 1170 |                         initial={{ x: 300, opacity: 0, scale: 0.9 }}
+ 1171 |                         animate={{ x: 0, opacity: 1, scale: 1 }}
+ 1172 |                         exit={{ x: 300, opacity: 0, scale: 0.95 }}
+ 1173 |                         transition={{ type: "spring", stiffness: 350, damping: 30, mass: 1 }}
+ 1174 |                         className={`fixed bottom-10 right-10 z-[2000] flex items-center gap-4 pl-4 pr-6 py-3.5 rounded-[18px] backdrop-blur-xl saturate-[180%] ring-1 ring-black/10 ${isLight ? 'bg-bg-elevated/90 border border-border-muted shadow-[0_8px_32px_rgba(0,0,0,0.15),inset_0_1px_0_rgba(255,255,255,0.9)]' : 'bg-[#2A2A2E]/40 border border-white/10 shadow-[0_40px_80px_-20px_rgba(0,0,0,0.6),inset_0_1px_0_rgba(255,255,255,0.3),inset_0_-1px_0_rgba(255,255,255,0.05)]'}`}
+ 1175 |                     >
+ 1176 |                         {/* Liquid Icon Orb */}
+ 1177 |                         <div className="relative flex items-center justify-center w-9 h-9 rounded-full bg-gradient-to-b from-blue-400/20 to-blue-600/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.2)] border border-white/5">
+ 1178 |                             <div className="absolute inset-0 rounded-full bg-blue-500/20 blur-md" />
+ 1179 |                             <RefreshCw size={15} className="text-blue-300 animate-[spin_2s_linear_infinite] drop-shadow-[0_0_5px_rgba(59,130,246,0.6)]" />
+ 1180 |                         </div>
+ 1181 | 
+ 1182 |                         {/* Text Content */}
+ 1183 |                         <div className="flex flex-col gap-0.5">
+ 1184 |                             <span className="text-[14px] font-semibold text-text-primary leading-none tracking-tight">Refreshed</span>
+ 1185 |                             <span className="text-[11px] text-text-tertiary font-medium leading-none tracking-wide">Synced with calendar</span>
+ 1186 |                         </div>
+ 1187 | 
+ 1188 |                         {/* Specular Highlight Overlay */}
+ 1189 |                         <div className="absolute inset-0 rounded-[18px] bg-gradient-to-tr from-white/5 via-transparent to-transparent pointer-events-none" />
+ 1190 |                     </motion.div>
+ 1191 |                 )}
+ 1192 |             </AnimatePresence>
+ 1193 | 
+ 1194 |             {/* Global Chat Overlay */}
+ 1195 |             <GlobalChatOverlay
+ 1196 |                 isOpen={isGlobalChatOpen}
+ 1197 |                 onClose={() => {
+ 1198 |                     setIsGlobalChatOpen(false);
+ 1199 |                     setSubmittedGlobalQuery('');
+ 1200 |                 }}
+ 1201 |                 initialQuery={submittedGlobalQuery}
+ 1202 |             />
+ 1203 |         </div >
+ 1204 |     );
+ 1205 | };
+ 1206 | 
+ 1207 | export default Launcher;
+

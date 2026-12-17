@@ -1,0 +1,1296 @@
+===== FILE: electron_backup_safe/MeetingPersistence.ts | total lines: 499 =====
+    1 | // MeetingPersistence.ts
+    2 | // Handles meeting lifecycle: stop, save, and recovery.
+    3 | // Extracted from IntelligenceManager to decouple DB operations from LLM orchestration.
+    4 | 
+    5 | import { SessionTracker, TranscriptSegment } from './SessionTracker';
+    6 | import { SettingsManager } from './services/SettingsManager';
+    7 | import { LLMHelper } from './LLMHelper';
+    8 | import { DatabaseManager, Meeting } from './db/DatabaseManager';
+    9 | import { GROQ_TITLE_PROMPT, GROQ_SUMMARY_JSON_PROMPT } from './llm';
+   10 | import { buildPostCallEnhancements } from './services/post-call/PostCallWorkflow';
+   11 | import { telemetryService } from './services/telemetry/TelemetryService';
+   12 | const crypto = require('crypto');
+   13 | 
+   14 | export class MeetingPersistence {
+   15 |     private session: SessionTracker;
+   16 |     private llmHelper: LLMHelper;
+   17 | 
+   18 |     constructor(session: SessionTracker, llmHelper: LLMHelper) {
+   19 |         this.session = session;
+   20 |         this.llmHelper = llmHelper;
+   21 |     }
+   22 | 
+   23 |     /**
+   24 |      * Stops the meeting immediately, snapshots data, and triggers background processing.
+   25 |      * Returns immediately so UI can switch.
+   26 |      */
+   27 |     public async stopMeeting(): Promise<string | null> {
+   28 |         console.log('[MeetingPersistence] Stopping meeting and queueing save...');
+   29 | 
+   30 |         // 0. Force-save any pending interim transcript
+   31 |         this.session.flushInterimTranscript();
+   32 | 
+   33 |         // 1. Snapshot valid data BEFORE resetting
+   34 |         const durationMs = Date.now() - this.session.getSessionStartTime();
+   35 |         if (durationMs < 1000) {
+   36 |             console.log("Meeting too short, ignoring.");
+   37 |             this.session.reset();
+   38 |             return null;
+   39 |         }
+   40 | 
+   41 |         // Phase 9 — privacy gate: 'never' retention or per-meeting do-not-persist
+   42 |         // skips persistence entirely. We still emit telemetry (sanitized) so
+   43 |         // usage analytics work, but NO transcript / NO summary / NO DB row.
+   44 |         let doNotPersist = false;
+   45 |         try {
+   46 |             const retention = SettingsManager.getInstance().get('meetingRetention');
+   47 |             if (retention === 'never') doNotPersist = true;
+   48 |             // Dynamic session mode flag
+   49 |             if (SettingsManager.getInstance().get('session.mode') === 'mock') doNotPersist = true;
+   50 |             // Per-meeting toggle is read from SessionTracker meeting metadata
+   51 |             // (e.g. set via the renderer "Do not persist this meeting" toggle).
+   52 |             const meta = this.session.getMeetingMetadata?.();
+   53 |             if (meta && (meta as any).doNotPersist === true) doNotPersist = true;
+   54 |         } catch { /* non-fatal */ }
+   55 |         if (doNotPersist) {
+   56 |             console.log('[MeetingPersistence] doNotPersist set — skipping save (no DB row, no summary).');
+   57 |             try {
+   58 |                 const { telemetryService } = require('./services/telemetry/TelemetryService');
+   59 |                 telemetryService.track({
+   60 |                     name: 'meeting_stop',
+   61 |                     properties: { persisted: false, reason: 'do_not_persist', durationMs },
+   62 |                 });
+   63 |             } catch { /* non-fatal */ }
+   64 |             this.session.reset();
+   65 |             return null;
+   66 |         }
+   67 | 
+   68 |         const snapshot = {
+   69 |             transcript: [...this.session.getFullTranscript()],
+   70 |             usage: [...this.session.getFullUsage()],
+   71 |             startTime: this.session.getSessionStartTime(),
+   72 |             durationMs: durationMs,
+   73 |             context: this.session.getFullSessionContext()
+   74 |         };
+   75 | 
+   76 |         // BUG-04 fix: snapshot metadata BEFORE reset() clears it so the
+   77 |         // background processAndSaveMeeting worker receives the calendar info.
+   78 |         const metadataSnapshot = this.session.getMeetingMetadata();
+   79 | 
+   80 |         // BUG-MODE-BLEEDING fix: snapshot the active mode BEFORE reset() so the
+   81 |         // background processAndSaveMeeting worker uses the correct mode's note
+   82 |         // sections even if the user switches modes before async processing completes.
+   83 |         let modeSnapshot: { id: string; name: string; templateType: string } | null = null;
+   84 |         try {
+   85 |             const { ModesManager } = require('./services/ModesManager');
+   86 |             const activeMode = ModesManager.getInstance().getActiveMode();
+   87 |             if (activeMode) {
+   88 |                 modeSnapshot = { id: activeMode.id, name: activeMode.name, templateType: activeMode.templateType };
+   89 |                 console.log(`[MeetingPersistence] Mode snapshot captured: "${activeMode.name}" (${activeMode.templateType})`);
+   90 |             }
+   91 |         } catch (modeErr: any) {
+   92 |             console.warn('[MeetingPersistence] Failed to capture mode snapshot:', modeErr?.message);
+   93 |         }
+   94 | 
+   95 |         // 2. Reset state immediately so new meeting can start or UI is clean
+   96 |         this.session.reset();
+   97 | 
+   98 |         const meetingId = crypto.randomUUID();
+   99 | 
+  100 |         // 4. Initial Save (Placeholder)
+  101 |         const minutes = Math.floor(durationMs / 60000);
+  102 |         const seconds = ((durationMs % 60000) / 1000).toFixed(0);
+  103 |         const durationStr = `${minutes}:${Number(seconds) < 10 ? '0' : ''}${seconds}`;
+  104 | 
+  105 |         const placeholder: Meeting = {
+  106 |             id: meetingId,
+  107 |             title: "Processing...",
+  108 |             date: new Date().toISOString(),
+  109 |             duration: durationStr,
+  110 |             summary: "Generating summary...",
+  111 |             detailedSummary: { actionItems: [], keyPoints: [] },
+  112 |             transcript: snapshot.transcript,
+  113 |             usage: snapshot.usage,
+  114 |             isProcessed: false
+  115 |         };
+  116 | 
+  117 |         try {
+  118 |             DatabaseManager.getInstance().saveMeeting(placeholder, snapshot.startTime, durationMs);
+  119 |             // Notify Frontend
+  120 |             const wins = require('electron').BrowserWindow.getAllWindows();
+  121 |             wins.forEach((w: any) => w.webContents.send('meetings-updated'));
+  122 |         } catch (e) {
+  123 |             console.error("Failed to save placeholder", e);
+  124 |         }
+  125 | 
+  126 |         this.processAndSaveMeeting(snapshot, meetingId, metadataSnapshot, modeSnapshot).catch(err => {
+  127 |             console.error('[MeetingPersistence] Background processing failed:', err);
+  128 |         });
+  129 | 
+  130 |         return meetingId;
+  131 |     }
+  132 | 
+  133 |     /**
+  134 |      * Heavy lifting: LLM Title, Summary, and DB Write
+  135 |      */
+  136 |     private async processAndSaveMeeting(
+  137 |         data: { transcript: TranscriptSegment[], usage: any[], startTime: number, durationMs: number, context: string },
+  138 |         meetingId: string,
+  139 |         // BUG-04 fix: accept metadata snapshot so calendar info is not lost after session.reset()
+  140 |         metadata?: { title?: string; calendarEventId?: string; source?: 'manual' | 'calendar' } | null,
+  141 |         // BUG-MODE-BLEEDING fix: accept mode snapshot so async summary uses the mode that was
+  142 |         // active when meeting stopped, not whatever mode is active when async processing runs.
+  143 |         modeSnapshot?: { id: string; name: string; templateType: string } | null
+  144 |     ): Promise<void> {
+  145 |         let title = "Untitled Session";
+  146 |         let summaryData: { overview?: string; actionItems: string[], keyPoints: string[], sections?: Array<{ title: string; bullets: string[] }> } = { actionItems: [], keyPoints: [] };
+  147 |         // Phase 6 — post_call_summary lifecycle telemetry. Wrapped in try/catch
+  148 |         // around track calls so a telemetry sink fault never breaks persistence.
+  149 |         const _postCallStart = Date.now();
+  150 |         try {
+  151 |             telemetryService.track({
+  152 |                 name: 'post_call_summary_started',
+  153 |                 modeId: modeSnapshot?.id,
+  154 |                 properties: {
+  155 |                     modeTemplateType: modeSnapshot?.templateType,
+  156 |                     transcriptSegmentCount: data.transcript.length,
+  157 |                     durationMs: data.durationMs,
+  158 |                 },
+  159 |             });
+  160 |         } catch { /* non-fatal */ }
+  161 | 
+  162 |         // Use passed-in metadata snapshot (NOT this.session.getMeetingMetadata() which is already cleared)
+  163 |         let calendarEventId: string | undefined;
+  164 |         let source: 'manual' | 'calendar' = 'manual';
+  165 | 
+  166 |         if (metadata) {
+  167 |             if (metadata.title) title = metadata.title;
+  168 |             if (metadata.calendarEventId) calendarEventId = metadata.calendarEventId;
+  169 |             if (metadata.source) source = metadata.source;
+  170 |         }
+  171 | 
+  172 |         try {
+  173 |             // Generate Title (only if not set by calendar)
+  174 |             if (!metadata || !metadata.title) {
+  175 |                 const titlePrompt = `Generate a concise 3-6 word title for this meeting context. Output ONLY the title text. Do not use quotes or conversational filler.`;
+  176 |                 const groqTitlePrompt = GROQ_TITLE_PROMPT;
+  177 | 
+  178 |                 const generatedTitle = await this.llmHelper.generateMeetingSummary(titlePrompt, data.context.substring(0, 5000), groqTitlePrompt);
+  179 |                 if (generatedTitle) title = generatedTitle.replace(/["*]/g, '').trim();
+  180 |             }
+  181 | 
+  182 |             // Load template note sections for the mode that was active when meeting stopped.
+  183 |             // BUG-MODE-BLEEDING fix: use the snapshotted mode, not getActiveMode() which may
+  184 |             // return a different mode if the user switched modes before async processing completed.
+  185 |             let modeNoteSections: Array<{ title: string; description: string }> = [];
+  186 |             let modeContextBlock = '';
+  187 |             try {
+  188 |                 const { ModesManager, TEMPLATE_NOTE_SECTIONS } = require('./services/ModesManager');
+  189 |                 const modesMgr = ModesManager.getInstance();
+  190 | 
+  191 |                 // Use snapshot mode if available, otherwise fall back to current active mode (for recovery scenarios)
+  192 |                 const targetModeId = modeSnapshot?.id ?? modesMgr.getActiveMode()?.id;
+  193 |                 if (!targetModeId) {
+  194 |                     console.log('[MeetingPersistence] No mode active — using generic summary.');
+  195 |                 } else {
+  196 |                     // Get the mode's templateType from snapshot or look it up
+  197 |                     const templateType = modeSnapshot?.templateType ?? modesMgr.getModes().find((m: { id: string; templateType?: string }) => m.id === targetModeId)?.templateType;
+  198 |                     const modeName = modeSnapshot?.name ?? modesMgr.getModes().find((m: { id: string; name?: string }) => m.id === targetModeId)?.name ?? 'Unknown';
+  199 | 
+  200 |                     // Prefer user's customized DB sections; fall back to canonical template
+  201 |                     const dbSections: Array<{ title: string; description: string }> = modesMgr.getNoteSections(targetModeId);
+  202 |                     modeNoteSections = dbSections.length > 0
+  203 |                         ? dbSections
+  204 |                         : (templateType ? (TEMPLATE_NOTE_SECTIONS[templateType as keyof typeof TEMPLATE_NOTE_SECTIONS] ?? []) : []);
+  205 |                     console.log(`[MeetingPersistence] Summary mode: "${modeName}" (${templateType}), sections: ${modeNoteSections.length} (${dbSections.length > 0 ? 'custom DB' : 'canonical template'})`);
+  206 | 
+  207 |                     // Build the summary-safe mode context block.
+  208 |                     // Phase 6 — never inject raw reference-file bodies into post-call summary
+  209 |                     // prompts. Use ModesManager.buildSummarySafeModeContextBlock(), which keeps
+  210 |                     // the mode's customContext (trusted, low-token) and only adds retrieved
+  211 |                     // reference snippets. Honors the providerDataScopes policy:
+  212 |                     //   - `post_call_summary === false` → no mode context at all
+  213 |                     //   - `reference_files === false`   → customContext only, no retrieved snippets
+  214 |                     if (modeSnapshot) {
+  215 |                         let scopePolicy: any = undefined;
+  216 |                         try {
+  217 |                             const { SettingsManager } = require('./services/SettingsManager');
+  218 |                             scopePolicy = SettingsManager.getInstance().get('providerDataScopes');
+  219 |                         } catch { /* non-fatal */ }
+  220 |                         const summaryAllowed = scopePolicy?.post_call_summary !== false;
+  221 |                         const referenceSnippetsAllowed = scopePolicy?.reference_files !== false;
+  222 | 
+  223 |                         if (summaryAllowed) {
+  224 |                             const transcriptHint = data.context.substring(0, 4000);
+  225 |                             modeContextBlock = modesMgr.buildSummarySafeModeContextBlock(modeSnapshot.id, {
+  226 |                                 query: 'meeting summary',
+  227 |                                 transcript: transcriptHint,
+  228 |                                 tokenBudget: 1200,
+  229 |                                 includeReferenceSnippets: referenceSnippetsAllowed,
+  230 |                             }) || '';
+  231 |                         } else {
+  232 |                             console.log('[MeetingPersistence] post_call_summary scope denied — skipping mode context injection');
+  233 |                             modeContextBlock = '';
+  234 |                         }
+  235 |                     }
+  236 |                 }
+  237 |             } catch (modeErr: any) {
+  238 |                 console.warn('[MeetingPersistence] Failed to load mode sections:', modeErr?.message);
+  239 |             }
+  240 | 
+  241 |             // Generate Structured Summary
+  242 |             if (data.transcript.length > 2) {
+  243 |                 const baseRules = `RULES:
+  244 | - Do NOT invent information not present in the context
+  245 | - You MAY infer implied action items or next steps if they are logical consequences of the discussion
+  246 | - Do NOT explain or define concepts mentioned
+  247 | - Do NOT use filler phrases like "The meeting covered..." or "Discussed various..."
+  248 | - Do NOT mention transcripts, AI, or summaries
+  249 | - Do NOT sound like an AI assistant
+  250 | - Sound like a senior PM's internal notes
+  251 | 
+  252 | STYLE: Calm, neutral, professional, skim-friendly. Short bullets, no sub-bullets.`;
+  253 | 
+  254 |                 let summaryPrompt: string;
+  255 |                 let groqSummaryPrompt: string;
+  256 | 
+  257 |                 if (modeNoteSections.length > 0) {
+  258 |                     // Mode-specific structured notes — sections as object with title keys
+  259 |                     const sectionList = modeNoteSections
+  260 |                         .map(s => s.description?.trim()
+  261 |                             ? `- "${s.title}": ${s.description}`
+  262 |                             : `- "${s.title}"`)
+  263 |                         .join('\n');
+  264 |                     const sectionKeys = modeNoteSections
+  265 |                         .map(s => `    "${s.title}": []`)
+  266 |                         .join(',\n');
+  267 | 
+  268 |                     summaryPrompt = `You are a silent meeting note-taker. Extract structured notes from the conversation transcript below.
+  269 | ${modeContextBlock}
+  270 | ${baseRules}
+  271 | 
+  272 | SECTIONS TO FILL (extract only what is present in the transcript):
+  273 | ${sectionList}
+  274 | 
+  275 | Return ONLY valid JSON — no markdown fences, no comments, no extra keys. Each section value is an array of concise factual bullet strings taken directly from the conversation. Use [] if a section has no relevant content.
+  276 | 
+  277 | {
+  278 |   "overview": "1-2 sentence summary of what was discussed",
+  279 |   "sections": {
+  280 | ${sectionKeys}
+  281 |   }
+  282 | }`;
+  283 |                     console.log('[MeetingPersistence] Using mode-specific prompt with sections:', modeNoteSections.map(s => s.title));
+  284 |                     groqSummaryPrompt = summaryPrompt;
+  285 |                 } else {
+  286 |                     // Default generic notes
+  287 |                     summaryPrompt = `You are a silent meeting summarizer. Convert this conversation into concise internal meeting notes.
+  288 | 
+  289 | ${baseRules}
+  290 | 
+  291 | Return ONLY valid JSON (no markdown code blocks):
+  292 | {
+  293 |   "overview": "1-2 sentence description of what was discussed",
+  294 |   "keyPoints": ["3-6 specific bullets - each = one concrete topic or point discussed"],
+  295 |   "actionItems": ["specific next steps, assigned tasks, or implied follow-ups. If absolutely none found, return empty array"]
+  296 | }`;
+  297 |                     groqSummaryPrompt = GROQ_SUMMARY_JSON_PROMPT;
+  298 |                 }
+  299 | 
+  300 |                 const generatedSummary = await this.llmHelper.generateMeetingSummary(summaryPrompt, data.context.substring(0, 10000), groqSummaryPrompt);
+  301 | 
+  302 |                 if (generatedSummary) {
+  303 |                     // Strip markdown fences if present
+  304 |                     const jsonMatch = generatedSummary.match(/```(?:json)?\n?([\s\S]*?)\n?```/) || [null, generatedSummary];
+  305 |                     const jsonStr = (jsonMatch[1] || generatedSummary).trim();
+  306 |                     console.log('[MeetingPersistence] LLM summary response received', { length: jsonStr.length });
+  307 |                     try {
+  308 |                         const parsed = JSON.parse(jsonStr);
+  309 |                         if (modeNoteSections.length > 0 && parsed.sections && typeof parsed.sections === 'object') {
+  310 |                             // Convert sections object into typed array preserving template order
+  311 |                             const sectionsArr: Array<{ title: string; bullets: string[] }> = modeNoteSections
+  312 |                                 .map(s => ({
+  313 |                                     title: s.title,
+  314 |                                     bullets: Array.isArray(parsed.sections[s.title]) ? parsed.sections[s.title] as string[] : [],
+  315 |                                 }));
+  316 |                             console.log('[MeetingPersistence] Parsed mode sections:', sectionsArr.map(s => `${s.title}(${s.bullets.length})`));
+  317 |                             summaryData = {
+  318 |                                 overview: parsed.overview,
+  319 |                                 actionItems: [],
+  320 |                                 keyPoints: [],
+  321 |                                 sections: sectionsArr,
+  322 |                             };
+  323 |                         } else {
+  324 |                             if (modeNoteSections.length > 0) {
+  325 |                                 console.warn('[MeetingPersistence] Mode sections expected but LLM did not return "sections" key. Falling back to generic.');
+  326 |                             }
+  327 |                             summaryData = parsed;
+  328 |                         }
+  329 |                     } catch (e) {
+  330 |                         console.error('[MeetingPersistence] Failed to parse summary JSON', { responseLength: jsonStr.length, error: e });
+  331 |                     }
+  332 |                 }
+  333 |             } else {
+  334 |                 console.log("Transcript too short for summary generation.");
+  335 |             }
+  336 | 
+  337 |             summaryData = {
+  338 |                 ...summaryData,
+  339 |                 ...buildPostCallEnhancements({
+  340 |                     transcript: data.transcript,
+  341 |                     modeTemplateType: modeSnapshot?.templateType,
+  342 |                     summaryData,
+  343 |                 }),
+  344 |             };
+  345 |         } catch (e) {
+  346 |             console.error("Error generating meeting metadata", e);
+  347 |         }
+  348 | 
+  349 |         try {
+  350 |             const minutes = Math.floor(data.durationMs / 60000);
+  351 |             const seconds = ((data.durationMs % 60000) / 1000).toFixed(0);
+  352 |             const durationStr = `${minutes}:${Number(seconds) < 10 ? '0' : ''}${seconds}`;
+  353 | 
+  354 |             const meetingData: Meeting = {
+  355 |                 id: meetingId,
+  356 |                 title: title,
+  357 |                 date: new Date().toISOString(),
+  358 |                 duration: durationStr,
+  359 |                 summary: "See detailed summary",
+  360 |                 detailedSummary: summaryData,
+  361 |                 transcript: data.transcript,
+  362 |                 usage: data.usage,
+  363 |                 calendarEventId: calendarEventId,
+  364 |                 source: source,
+  365 |                 isProcessed: true
+  366 |             };
+  367 | 
+  368 |             DatabaseManager.getInstance().saveMeeting(meetingData, data.startTime, data.durationMs);
+  369 | 
+  370 |             // Metadata was already snapshotted before session.reset() — nothing to clear here.
+  371 | 
+  372 |             // Notify Frontend to refresh list
+  373 |             const wins = require('electron').BrowserWindow.getAllWindows();
+  374 |             wins.forEach((w: any) => w.webContents.send('meetings-updated'));
+  375 | 
+  376 |             // Phase 6 — post_call_summary_completed (no transcript / no summary text;
+  377 |             // counts and durations only).
+  378 |             try {
+  379 |                 const enhancements = (summaryData as any) || {};
+  380 |                 telemetryService.track({
+  381 |                     name: 'post_call_summary_completed',
+  382 |                     modeId: modeSnapshot?.id,
+  383 |                     durationMs: Date.now() - _postCallStart,
+  384 |                     properties: {
+  385 |                         modeTemplateType: modeSnapshot?.templateType,
+  386 |                         actionItemCount: Array.isArray(enhancements.actionItemsStructured) ? enhancements.actionItemsStructured.length : 0,
+  387 |                         coachingInsightCount: Array.isArray(enhancements.coachingInsights) ? enhancements.coachingInsights.length : 0,
+  388 |                         sectionsCount: Array.isArray(enhancements.sections) ? enhancements.sections.length : 0,
+  389 |                     },
+  390 |                 });
+  391 |             } catch { /* non-fatal */ }
+  392 | 
+  393 |         } catch (error) {
+  394 |             console.error('[MeetingPersistence] Failed to save meeting:', error);
+  395 |             try {
+  396 |                 telemetryService.track({
+  397 |                     name: 'post_call_summary_failed',
+  398 |                     modeId: modeSnapshot?.id,
+  399 |                     durationMs: Date.now() - _postCallStart,
+  400 |                     properties: { errorClass: (error as Error)?.constructor?.name ?? 'Unknown' },
+  401 |                 });
+  402 |             } catch { /* non-fatal */ }
+  403 |         }
+  404 |     }
+  405 | 
+  406 |     /**
+  407 |      * Recover meetings that were started but not fully processed (e.g. app crash)
+  408 |      */
+  409 |     public async recoverUnprocessedMeetings(): Promise<void> {
+  410 |         console.log('[MeetingPersistence] Checking for unprocessed meetings...');
+  411 |         const db = DatabaseManager.getInstance();
+  412 |         const unprocessed = db.getUnprocessedMeetings();
+  413 | 
+  414 |         if (unprocessed.length === 0) {
+  415 |             console.log('[MeetingPersistence] No unprocessed meetings found.');
+  416 |             return;
+  417 |         }
+  418 | 
+  419 |         console.log(`[MeetingPersistence] Found ${unprocessed.length} unprocessed meetings. recovering...`);
+  420 | 
+  421 |         for (const m of unprocessed) {
+  422 |             try {
+  423 |                 const details = db.getMeetingDetails(m.id);
+  424 |                 if (!details) continue;
+  425 | 
+  426 |                 console.log(`[MeetingPersistence] Recovering meeting ${m.id}...`);
+  427 | 
+  428 |                 const context = details.transcript?.map(t => {
+  429 |                     const label = t.speaker === 'interviewer' ? 'INTERVIEWER' :
+  430 |                         t.speaker === 'user' ? 'ME' : 'ASSISTANT';
+  431 |                     return `[${label}]: ${t.text}`;
+  432 |                 }).join('\n') || "";
+  433 | 
+  434 |                 const parts = (details.duration || '0:00').split(':');
+  435 |                 // EC-07 fix: guard against malformed duration strings (e.g. corrupted DB row)
+  436 |                 const mins = parseInt(parts[0]) || 0;
+  437 |                 const secs = parseInt(parts[1]) || 0;
+  438 |                 const durationMs = ((mins * 60) + secs) * 1000;
+  439 |                 const startTime = new Date(details.date).getTime();
+  440 | 
+  441 |                 const snapshot = {
+  442 |                     transcript: details.transcript as TranscriptSegment[],
+  443 |                     usage: details.usage,
+  444 |                     startTime: startTime,
+  445 |                     durationMs: durationMs,
+  446 |                     context: context
+  447 |                 };
+  448 | 
+  449 |                 await this.processAndSaveMeeting(snapshot, m.id);
+  450 |                 console.log(`[MeetingPersistence] Recovered meeting ${m.id}`);
+  451 | 
+  452 |             } catch (e) {
+  453 |                 console.error(`[MeetingPersistence] Failed to recover meeting ${m.id}`, e);
+  454 |             }
+  455 |         }
+  456 |     }
+  457 | 
+  458 |     /**
+  459 |      * Phase 1.6 — Retention auto-cleanup.
+  460 |      * Reads the current meetingRetention setting and deletes meetings
+  461 |      * older than the configured threshold.
+  462 |      *
+  463 |      * Retention values:
+  464 |      *   '7d'     → delete meetings older than 7 days
+  465 |      *   '30d'    → delete meetings older than 30 days
+  466 |      *   'never'  → delete ALL meetings immediately (privacy kill-switch)
+  467 |      *   'forever'→ no-op (keep everything)
+  468 |      *
+  469 |      * Returns the number of deleted meetings, or 0.
+  470 |      */
+  471 |     public runRetentionCleanup(): number {
+  472 |         try {
+  473 |             const { SettingsManager } = require('./services/SettingsManager');
+  474 |             const retention = SettingsManager.getInstance().get('meetingRetention') ?? 'forever';
+  475 |             if (retention === 'forever') return 0;
+  476 | 
+  477 |             const db = DatabaseManager.getInstance();
+  478 | 
+  479 |             if (retention === 'never') {
+  480 |                 // Delete every meeting immediately
+  481 |                 const meetings = db.getRecentMeetings(999999);
+  482 |                 let count = 0;
+  483 |                 for (const m of meetings) {
+  484 |                     if (db.deleteMeeting(m.id)) count++;
+  485 |                 }
+  486 |                 console.log(`[MeetingPersistence] Retention cleanup ("never"): deleted ${count} meeting(s)`);
+  487 |                 return count;
+  488 |             }
+  489 | 
+  490 |             const days = retention === '7d' ? 7 : retention === '30d' ? 30 : 0;
+  491 |             if (days <= 0) return 0;
+  492 | 
+  493 |             return db.deleteMeetingsOlderThan(days);
+  494 |         } catch (e) {
+  495 |             console.error('[MeetingPersistence] runRetentionCleanup error:', e);
+  496 |             return 0;
+  497 |         }
+  498 |     }
+  499 | }
+
+===== FILE: electron_backup_safe/ModelSelectorWindowHelper.ts | total lines: 316 =====
+    1 | import { BrowserWindow, screen, app } from "electron"
+    2 | import path from "node:path"
+    3 | 
+    4 | const isDev = process.env.NODE_ENV === "development"
+    5 | 
+    6 | const startUrl = isDev
+    7 |     ? "http://127.0.0.1:5180"
+    8 |     : `file://${path.join(app.getAppPath(), "dist/index.html")}`
+    9 | 
+   10 | import type { WindowHelper } from "./WindowHelper"
+   11 | 
+   12 | type WindowActivationOptions = {
+   13 |     activate?: boolean
+   14 | }
+   15 | 
+   16 | export class ModelSelectorWindowHelper {
+   17 |     private window: BrowserWindow | null = null
+   18 |     private contentProtection: boolean = false
+   19 |     private opacityTimeout: NodeJS.Timeout | null = null;
+   20 | 
+   21 |     // Store offsets relative to main window if needed, but absolute positioning is simpler for dropdowns
+   22 |     private lastBlurTime: number = 0
+   23 |     private ignoreBlur: boolean = false;
+   24 | 
+   25 |     constructor() { }
+   26 | 
+   27 |   // Forward unified protection to WindowHelper and this window
+   28 |   public setContentProtection(state: boolean): void {
+   29 |     this.contentProtection = state;
+   30 |     if (this.window && !this.window.isDestroyed()) {
+   31 |       // Apply to all main windows via WindowHelper (covers launcher/overlay)
+   32 |       this.windowHelper?.setWindowContentProtection(state);
+   33 |       // Also apply to this dropdown window itself
+   34 |       this.window.setContentProtection(state);
+   35 |     }
+   36 |   }
+   37 | 
+   38 |     public setIgnoreBlur(ignore: boolean): void {
+   39 |         this.ignoreBlur = ignore;
+   40 |     }
+   41 | 
+   42 |     private windowHelper: WindowHelper | null = null;
+   43 | 
+   44 |     public setWindowHelper(wh: WindowHelper): void {
+   45 |         this.windowHelper = wh;
+   46 |     }
+   47 | 
+   48 |     public getWindow(): BrowserWindow | null {
+   49 |         return this.window
+   50 |     }
+   51 | 
+   52 |     public preloadWindow(): void {
+   53 |         if (!this.window || this.window.isDestroyed()) {
+   54 |             this.createWindow(-10000, -10000, false);
+   55 |         }
+   56 |     }
+   57 | 
+   58 |     public showWindow(x: number, y: number, options: WindowActivationOptions = {}): void {
+   59 |         if (!this.window || this.window.isDestroyed()) {
+   60 |             this.createWindow(x, y)
+   61 |             return
+   62 |         }
+   63 | 
+   64 |         const activate = options.activate ?? true;
+   65 | 
+   66 |         // Set parent and align window settings
+   67 |         const mainWin = this.windowHelper?.getMainWindow();
+   68 |         const isOverlay = mainWin === this.windowHelper?.getOverlayWindow();
+   69 | 
+   70 |         if (mainWin && !mainWin.isDestroyed()) {
+   71 |             this.window.setParentWindow(mainWin);
+   72 |         }
+   73 | 
+   74 |         if (process.platform === "darwin") {
+   75 |             // Align with parent window behavior
+   76 |             this.window.setVisibleOnAllWorkspaces(isOverlay, { visibleOnFullScreen: isOverlay });
+   77 |             // Only set alwaysOnTop if the value is actually changing — calling it unnecessarily
+   78 |             // triggers NSApp activation on macOS, stealing focus from other apps.
+   79 |             const currentAlwaysOnTop = this.window.isAlwaysOnTop();
+   80 |             if (currentAlwaysOnTop !== isOverlay) {
+   81 |                 this.window.setAlwaysOnTop(isOverlay, "floating");
+   82 |             }
+   83 |             // Always hide from MC as it's a dropdown
+   84 |             this.window.setHiddenInMissionControl(true);
+   85 |         }
+   86 | 
+   87 |         // Standard dropdown positioning
+   88 |         this.window.setPosition(Math.round(x), Math.round(y))
+   89 |         this.ensureVisibleOnScreen();
+   90 | 
+   91 |         if (process.platform === 'win32' && this.contentProtection) {
+   92 |             this.window.setOpacity(0);
+   93 |             if (activate) this.window.show(); else this.window.showInactive();
+   94 |             this.window.setContentProtection(true);
+   95 | 
+   96 |             if (this.opacityTimeout) clearTimeout(this.opacityTimeout);
+   97 |             this.opacityTimeout = setTimeout(() => {
+   98 |                 if (this.window && !this.window.isDestroyed()) {
+   99 |                     this.window.setOpacity(1);
+  100 |                     if (activate) this.window.focus();
+  101 |                 }
+  102 |             }, 60);
+  103 |         } else {
+  104 |             this.window.setContentProtection(this.contentProtection);
+  105 |             if (activate) this.window.show(); else this.window.showInactive();
+  106 |             if (activate) this.window.focus();
+  107 |         }
+  108 |     }
+  109 | 
+  110 |     public hideWindow(): void {
+  111 |         if (this.window && !this.window.isDestroyed()) {
+  112 |             this.window.setParentWindow(null);
+  113 |             this.window.hide();
+  114 |             // Do NOT call mainWin.focus() here — the model selector is a floating dropdown.
+  115 |             // Explicitly focusing the main window steals OS focus from whatever the user
+  116 |             // had active (Zoom, browser, etc.) before opening the selector.
+  117 |         }
+  118 |     }
+  119 | 
+  120 |     public toggleWindow(x: number, y: number): void {
+  121 |         if (this.window && !this.window.isDestroyed()) {
+  122 |             // Fix: If window was just closed by blur (e.g. clicking the toggle button), don't re-open immediately
+  123 |             if (!this.window.isVisible() && (Date.now() - this.lastBlurTime < 250)) {
+  124 |                 return;
+  125 |             }
+  126 | 
+  127 |             if (this.window.isVisible()) {
+  128 |                 this.hideWindow()
+  129 |             } else {
+  130 |                 this.showWindow(x, y)
+  131 |             }
+  132 |         } else {
+  133 |             this.createWindow(x, y)
+  134 |         }
+  135 |     }
+  136 | 
+  137 |     public closeWindow(): void {
+  138 |         this.hideWindow();
+  139 |     }
+  140 | 
+  141 |     private createWindow(x?: number, y?: number, showWhenReady: boolean = true): void {
+  142 |         const isMac = process.platform === 'darwin';
+  143 |         const windowSettings: Electron.BrowserWindowConstructorOptions = {
+  144 |             width: 300,
+  145 |             height: 400,
+  146 |             frame: false,
+  147 |             transparent: true,
+  148 |             resizable: false,
+  149 |             fullscreenable: false,
+  150 |             hasShadow: true,
+  151 |             alwaysOnTop: true,
+  152 |             backgroundColor: "#00000000",
+  153 |             show: false,
+  154 |             skipTaskbar: true,
+  155 |             webPreferences: {
+  156 |                 nodeIntegration: false,
+  157 |                 contextIsolation: true,
+  158 |                 preload: path.join(__dirname, "preload.js"),
+  159 |                 backgroundThrottling: false
+  160 |             },
+  161 |             // ROUND 3 FIX: type:'panel' makes this an NSPanel rather than a
+  162 |             // regular NSWindow. Required for becomesKeyOnlyIfNeeded and
+  163 |             // _setPreventsActivation: SPI calls in applyStealthToWindow to
+  164 |             // actually take effect (those are NSPanel-only properties).
+  165 |             // Without this, the previous applyStealthToWindow call was a
+  166 |             // no-op and clicking the model selector still stole focus from
+  167 |             // the user's foreground app.
+  168 |             //
+  169 |             // KNOWN INTERACTION: this window has an on('blur') auto-close
+  170 |             // handler. With panel-nonactivating + becomesKeyOnlyIfNeeded,
+  171 |             // the window may not become key on click → blur may not fire
+  172 |             // as expected. Watch for "model selector won't close" reports;
+  173 |             // remediation is a click-outside handler on the parent overlay.
+  174 |             ...(isMac ? { type: 'panel' as const, acceptFirstMouse: true } : {}),
+  175 |         }
+  176 | 
+  177 |         if (x !== undefined && y !== undefined) {
+  178 |             windowSettings.x = Math.round(x)
+  179 |             windowSettings.y = Math.round(y)
+  180 |         }
+  181 | 
+  182 |         this.window = new BrowserWindow(windowSettings)
+  183 | 
+  184 |         if (process.platform === "darwin") {
+  185 |             // Initial defaults - will be updated in showWindow
+  186 |             this.window.setHiddenInMissionControl(true)
+  187 |         }
+  188 | 
+  189 |         // STEALTH: Force content protection immediately so the model
+  190 |         // selector dropdown never appears in screen recordings or captures.
+  191 |         console.log(`[ModelSelectorWindowHelper] Creating window with Content Protection: ${this.contentProtection}`);
+  192 |         this.window.setContentProtection(true)
+  193 | 
+  194 |         // Load with query param for routing
+  195 |         const url = isDev
+  196 |             ? `${startUrl}?window=model-selector`
+  197 |             : `${startUrl}?window=model-selector`
+  198 | 
+  199 |         this.loadModelSelectorUrlWithRetry(url).catch(e => {
+  200 |             console.error('[ModelSelectorWindowHelper] Model Selector loadURL permanently failed:', e);
+  201 |         });
+  202 | 
+  203 |         this.window.once('ready-to-show', () => {
+  204 |             // Apply NSPanel stealth attributes BEFORE any show() so clicking
+  205 |             // the model selector on the Natively overlay doesn't activate
+  206 |             // Natively and dim the user's foreground app (Zoom/browser) mid
+  207 |             // meeting. Without this, model-switch was a regular focusable
+  208 |             // window and every interaction stole focus. Failure non-fatal.
+  209 |             //
+  210 |             // NOTE: model selector also uses `on('blur')` to auto-close
+  211 |             // (line below). With panel-nonactivating + becomesKeyOnlyIfNeeded,
+  212 |             // blur semantics are subtle — the window may not become key on
+  213 |             // click and therefore never receives blur. If that proves
+  214 |             // problematic, the close-on-blur handler should switch to a
+  215 |             // click-outside listener registered on the parent overlay.
+  216 |             if (process.platform === 'darwin' && this.window && !this.window.isDestroyed()) {
+  217 |                 try {
+  218 |                     // eslint-disable-next-line @typescript-eslint/no-var-requires
+  219 |                     const { loadNativeModule } = require('./audio/nativeModuleLoader');
+  220 |                     const native = loadNativeModule();
+  221 |                     if (native && typeof native.applyStealthToWindow === 'function') {
+  222 |                         native.applyStealthToWindow(this.window.getNativeWindowHandle(), true);
+  223 |                     }
+  224 |                 } catch (e) {
+  225 |                     console.error('[ModelSelectorWindowHelper] applyStealthToWindow failed:', e);
+  226 |                 }
+  227 |             }
+  228 |             if (showWhenReady) {
+  229 |                 this.showWindow(this.window?.getBounds().x || 0, this.window?.getBounds().y || 0)
+  230 |             }
+  231 |         })
+  232 | 
+  233 |         // Close on blur (click outside) — NOTE: with NSPanel-nonactivating
+  234 |         // + becomesKeyOnlyIfNeeded, this fires unreliably (panel may never
+  235 |         // become key on click → blur never fires). Click-outside close is
+  236 |         // handled by the overlay-side IPC `model-selector:close-on-outside`
+  237 |         // (registered when this window is shown). Keeping the blur handler
+  238 |         // as belt-and-braces for the cases where it does fire (e.g. user
+  239 |         // clicks a text input we don't know about).
+  240 |         this.window.on('blur', () => {
+  241 |             if (this.ignoreBlur) return;
+  242 |             this.lastBlurTime = Date.now();
+  243 |             this.hideWindow();
+  244 |         })
+  245 | 
+  246 |         // ROUND 3 FIX (#1): stop the stealth tap when Model Selector shows,
+  247 |         // mirroring the Settings handler. While brief (model selector is a
+  248 |         // dropdown), interaction with the dropdown still requires keystrokes
+  249 |         // to reach this window's React tree, which the tap would otherwise
+  250 |         // intercept at OS level.
+  251 |         this.window.on('show', () => {
+  252 |             // ROUND 4 FIX (#7): see SettingsWindowHelper for rationale —
+  253 |             // reset blur timestamp on show so the 250ms toggle-protection
+  254 |             // guard doesn't latch open from a stale prior-session blur.
+  255 |             this.lastBlurTime = 0;
+  256 | 
+  257 |             if (process.platform !== 'darwin') return;
+  258 |             try {
+  259 |                 // eslint-disable-next-line @typescript-eslint/no-var-requires
+  260 |                 const { StealthKeyboardManager } = require('./services/StealthKeyboardManager');
+  261 |                 StealthKeyboardManager.getInstance().stop();
+  262 |             } catch (e) {
+  263 |                 console.error('[ModelSelectorWindowHelper] failed to stop stealth tap on show:', e);
+  264 |             }
+  265 |         });
+  266 |     }
+  267 | 
+  268 |     private ensureVisibleOnScreen() {
+  269 |         if (!this.window) return;
+  270 |         const { x, y, width, height } = this.window.getBounds();
+  271 |         const display = screen.getDisplayNearestPoint({ x, y });
+  272 |         const bounds = display.workArea;
+  273 | 
+  274 |         let newX = x;
+  275 |         let newY = y;
+  276 | 
+  277 |         // Keep within horizontal bounds
+  278 |         if (x + width > bounds.x + bounds.width) {
+  279 |             newX = bounds.x + bounds.width - width;
+  280 |         }
+  281 |         if (x < bounds.x) {
+  282 |             newX = bounds.x;
+  283 |         }
+  284 | 
+  285 |         // Keep within vertical bounds
+  286 |         if (y + height > bounds.y + bounds.height) {
+  287 |             newY = bounds.y + bounds.height - height;
+  288 |         }
+  289 |         if (y < bounds.y) {
+  290 |             newY = bounds.y;
+  291 |         }
+  292 | 
+  293 |         this.window.setPosition(newX, newY);
+  294 |     }
+  295 | 
+  296 | 
+  297 | 
+  298 |     private async loadModelSelectorUrlWithRetry(url: string, maxRetries = 3, retryDelayMs = 1000): Promise<void> {
+  299 |         for (let attempt = 1; attempt <= maxRetries; attempt++) {
+  300 |             try {
+  301 |                 if (!this.window || this.window.isDestroyed()) return;
+  302 |                 await this.window.loadURL(url);
+  303 |                 console.log(`[ModelSelectorWindowHelper] URL loaded successfully (attempt ${attempt})`);
+  304 |                 return;
+  305 |             } catch (error) {
+  306 |                 console.error(`[ModelSelectorWindowHelper] Failed to load URL (attempt ${attempt}/${maxRetries}):`, error);
+  307 |                 if (attempt === maxRetries) {
+  308 |                     throw error;
+  309 |                 }
+  310 |                 const delay = retryDelayMs * attempt;
+  311 |                 console.log(`[ModelSelectorWindowHelper] Retrying Model Selector load in ${delay}ms...`);
+  312 |                 await new Promise(resolve => setTimeout(resolve, delay));
+  313 |             }
+  314 |         }
+  315 |     }
+  316 | }
+
+===== FILE: electron_backup_safe/NativePipelineManager.ts | total lines: 207 =====
+    1 | import { EmbeddingEngine } from './onnx/EmbeddingEngine';
+    2 | import { IntentClassifier } from './IntentClassifier';
+    3 | import { ConversationStateManager } from './ConversationStateManager';
+    4 | import { SilenceDetector } from './SilenceDetector';
+    5 | import { SpeakerDiarization } from './SpeakerDiarization';
+    6 | 
+    7 | export interface PipelineConfig {
+    8 |   enableEmbedding?: boolean;
+    9 |   enableDiarization?: boolean;
+   10 |   enableSilenceDetection?: boolean;
+   11 |   enableIntentClassification?: boolean;
+   12 |   maxHistoryLength?: number;
+   13 | }
+   14 | 
+   15 | const PROGRAMMING_LANGUAGES = [
+   16 |   'javascript', 'typescript', 'python', 'java', 'c++', 'c#', 'go', 'rust',
+   17 |   'ruby', 'php', 'swift', 'kotlin', 'scala', 'perl', 'r', 'dart',
+   18 | ];
+   19 | 
+   20 | export class NativePipelineManager {
+   21 |   private static instance: NativePipelineManager | null = null;
+   22 | 
+   23 |   private embeddingEngine: EmbeddingEngine;
+   24 |   private intentClassifier: IntentClassifier;
+   25 |   private conversationState: ConversationStateManager;
+   26 |   private silenceDetector: SilenceDetector;
+   27 |   private speakerDiarization: SpeakerDiarization;
+   28 |   private abortController: AbortController | null = null;
+   29 |   private awaitingLanguage = false;
+   30 |   private cachedQuery: string | null = null;
+   31 |   private config: Required<PipelineConfig>;
+   32 | 
+   33 |   private constructor(config?: PipelineConfig) {
+   34 |     this.embeddingEngine = new EmbeddingEngine();
+   35 |     this.intentClassifier = IntentClassifier.getInstance();
+   36 |     this.conversationState = new ConversationStateManager();
+   37 |     this.silenceDetector = new SilenceDetector();
+   38 |     this.speakerDiarization = new SpeakerDiarization();
+   39 |     this.config = {
+   40 |       enableEmbedding: config?.enableEmbedding ?? true,
+   41 |       enableDiarization: config?.enableDiarization ?? true,
+   42 |       enableSilenceDetection: config?.enableSilenceDetection ?? true,
+   43 |       enableIntentClassification: config?.enableIntentClassification ?? true,
+   44 |       maxHistoryLength: config?.maxHistoryLength ?? 50,
+   45 |     };
+   46 |   }
+   47 | 
+   48 |   static getInstance(config?: PipelineConfig): NativePipelineManager {
+   49 |     if (!NativePipelineManager.instance) {
+   50 |       NativePipelineManager.instance = new NativePipelineManager(config);
+   51 |     }
+   52 |     return NativePipelineManager.instance;
+   53 |   }
+   54 | 
+   55 |   async initialize(): Promise<void> {
+   56 |     if (this.config.enableDiarization) {
+   57 |       this.speakerDiarization.reset();
+   58 |     }
+   59 |     if (this.config.enableSilenceDetection) {
+   60 |       this.silenceDetector.reset();
+   61 |     }
+   62 |   }
+   63 | 
+   64 |   processAudioChunk(
+   65 |     chunk: Buffer,
+   66 |     sourceType: 'desktopCapturer' | 'microphone'
+   67 |   ): void {
+   68 |     if (this.config.enableDiarization) {
+   69 |       this.speakerDiarization.routeSource({
+   70 |         sourceType,
+   71 |         sourceId: undefined,
+   72 |         deviceId: undefined,
+   73 |         speaker: sourceType === 'desktopCapturer' ? 'INTERVIEWER' : 'CANDIDATE',
+   74 |       });
+   75 |       const speaker = sourceType === 'desktopCapturer' ? 'INTERVIEWER' : 'CANDIDATE';
+   76 |       this.speakerDiarization.updateSpeakingState(speaker, true);
+   77 |     }
+   78 | 
+   79 |     if (this.config.enableSilenceDetection) {
+   80 |       const speaker = sourceType === 'desktopCapturer' ? 'INTERVIEWER' : 'CANDIDATE';
+   81 |       const isSilence = chunk.length === 0 || chunk.every((b) => b === 0);
+   82 |       this.silenceDetector.feedAudio(isSilence, speaker);
+   83 |     }
+   84 |   }
+   85 | 
+   86 |   async processTranscript(
+   87 |     text: string,
+   88 |     speaker: string,
+   89 |     isFinal: boolean,
+   90 |     _confidence?: number
+   91 |   ): Promise<void> {
+   92 |     const gate = this.speakerDiarization.enforceCandidateGate(speaker, text);
+   93 |     if (gate.blocked) {
+   94 |       return;
+   95 |     }
+   96 | 
+   97 |     const silenceResult = this.silenceDetector.feedTranscript(text, speaker, isFinal);
+   98 |     if (silenceResult.filtered) {
+   99 |       return;
+  100 |     }
+  101 | 
+  102 |     let category = 'general';
+  103 |     let isAllowed = false;
+  104 |     let confidence = 0;
+  105 | 
+  106 |     if (this.config.enableIntentClassification) {
+  107 |       const classification = await this.intentClassifier.classify(text);
+  108 |       category = classification.category;
+  109 |       isAllowed = classification.isAllowed;
+  110 |       confidence = classification.confidence;
+  111 |     }
+  112 | 
+  113 |     this.handleClarificationMerge(text, speaker, category);
+  114 | 
+  115 |     if (silenceResult.isComplete && speaker === 'INTERVIEWER' && isAllowed) {
+  116 |       await this.generateAnswer(text, category);
+  117 |     }
+  118 | 
+  119 |     this.conversationState.addInteraction({
+  120 |       id: `interaction-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+  121 |       speaker: speaker as 'INTERVIEWER' | 'CANDIDATE',
+  122 |       text: silenceResult.text || text,
+  123 |       category,
+  124 |       confidence,
+  125 |       timestamp: Date.now(),
+  126 |     });
+  127 |   }
+  128 | 
+  129 |   private handleClarificationMerge(text: string, speaker: string, category: string): void {
+  130 |     if (speaker !== 'INTERVIEWER') return;
+  131 | 
+  132 |     if (category === 'CODING' && !this.hasLanguageKeyword(text)) {
+  133 |       this.awaitingLanguage = true;
+  134 |       this.cachedQuery = text;
+  135 |       return;
+  136 |     }
+  137 | 
+  138 |     if (this.awaitingLanguage && this.hasLanguageKeyword(text)) {
+  139 |       const completePrompt = this.cachedQuery + ' in ' + text;
+  140 |       this.cachedQuery = completePrompt;
+  141 |       this.awaitingLanguage = false;
+  142 |     }
+  143 |   }
+  144 | 
+  145 |   private hasLanguageKeyword(text: string): boolean {
+  146 |     const lower = text.toLowerCase();
+  147 |     return PROGRAMMING_LANGUAGES.some((lang) => lower.includes(lang));
+  148 |   }
+  149 | 
+  150 |   cancelActiveStream(): void {
+  151 |     if (this.abortController) {
+  152 |       this.abortController.abort();
+  153 |       this.abortController = null;
+  154 |     }
+  155 |   }
+  156 | 
+  157 |   clearAwaitingLanguage(): void {
+  158 |     this.awaitingLanguage = false;
+  159 |     this.cachedQuery = null;
+  160 |   }
+  161 | 
+  162 |   getConversationHistory(): { speaker: string; text: string; category?: string; timestamp: number }[] {
+  163 |     return this.conversationState.getRecentInteractions().map((entry) => ({
+  164 |       speaker: entry.speaker,
+  165 |       text: entry.text,
+  166 |       category: entry.category,
+  167 |       timestamp: entry.timestamp,
+  168 |     }));
+  169 |   }
+  170 | 
+  171 |   async generateAnswer(question: string, category: string): Promise<{ success: boolean }> {
+  172 |     this.abortController = new AbortController();
+  173 |     const signal = this.abortController.signal;
+  174 | 
+  175 |     await new Promise<void>((resolve) => {
+  176 |       const timer = setTimeout(() => {
+  177 |         if (!signal.aborted) {
+  178 |           resolve();
+  179 |         }
+  180 |       }, 100);
+  181 | 
+  182 |       if (signal.aborted) {
+  183 |         clearTimeout(timer);
+  184 |       }
+  185 |     });
+  186 | 
+  187 |     if (signal.aborted) {
+  188 |       this.abortController = null;
+  189 |       return { success: false };
+  190 |     }
+  191 | 
+  192 |     this.abortController = null;
+  193 |     return { success: true };
+  194 |   }
+  195 | 
+  196 |   shutdown(): void {
+  197 |     this.cancelActiveStream();
+  198 |     this.silenceDetector.reset();
+  199 |     this.speakerDiarization.reset();
+  200 |     this.conversationState.clear();
+  201 |     this.awaitingLanguage = false;
+  202 |     this.cachedQuery = null;
+  203 |   }
+  204 | }
+  205 | 
+  206 | export const nativePipelineManager = NativePipelineManager.getInstance();
+  207 | export default NativePipelineManager;
+
+===== FILE: electron_backup_safe/ProcessingHelper.ts | total lines: 266 =====
+    1 | // ProcessingHelper.ts
+    2 | 
+    3 | import { AppState } from "./main"
+    4 | import { LLMHelper } from "./LLMHelper"
+    5 | import { CredentialsManager } from "./services/CredentialsManager"
+    6 | import { app } from "electron"
+    7 | // import dotenv from "dotenv" // Removed static import
+    8 | 
+    9 | if (!app.isPackaged) {
+   10 |   require("dotenv").config()
+   11 | }
+   12 | 
+   13 | const isDev = process.env.NODE_ENV === "development"
+   14 | const isDevTest = process.env.IS_DEV_TEST === "true"
+   15 | const MOCK_API_WAIT_TIME = Number(process.env.MOCK_API_WAIT_TIME) || 500
+   16 | 
+   17 | export class ProcessingHelper {
+   18 |   private appState: AppState
+   19 |   private llmHelper: LLMHelper
+   20 |   private currentProcessingAbortController: AbortController | null = null
+   21 |   private currentExtraProcessingAbortController: AbortController | null = null
+   22 | 
+   23 |   constructor(appState: AppState) {
+   24 |     this.appState = appState
+   25 | 
+   26 |     // Check if user wants to use Ollama
+   27 |     const useOllama = process.env.USE_OLLAMA === "true"
+   28 |     const ollamaModel = process.env.OLLAMA_MODEL // Don't set default here, let LLMHelper auto-detect
+   29 |     const ollamaUrl = process.env.OLLAMA_URL || "http://localhost:11434"
+   30 | 
+   31 |     if (useOllama) {
+   32 |       // console.log("[ProcessingHelper] Initializing with Ollama")
+   33 |       this.llmHelper = new LLMHelper(undefined, true, ollamaModel, ollamaUrl)
+   34 |     } else {
+   35 |       // Try environment first (for development)
+   36 |       let apiKey = process.env.GEMINI_API_KEY
+   37 |       let groqApiKey = process.env.GROQ_API_KEY
+   38 |       let openaiApiKey = process.env.OPENAI_API_KEY
+   39 |       let claudeApiKey = process.env.CLAUDE_API_KEY
+   40 | 
+   41 |       // Allow initializing without key (will be loaded in loadStoredCredentials or via Settings)
+   42 |       if (!apiKey) {
+   43 |         console.warn("[ProcessingHelper] GEMINI_API_KEY not found in env. Will try CredentialsManager after ready.")
+   44 |       }
+   45 | 
+   46 |       this.llmHelper = new LLMHelper(apiKey, false, undefined, undefined, groqApiKey, openaiApiKey, claudeApiKey)
+   47 |     }
+   48 |   }
+   49 | 
+   50 |   /**
+   51 |    * Load stored credentials from CredentialsManager
+   52 |    * Should be called after app.whenReady() when CredentialsManager is initialized
+   53 |    */
+   54 |   public loadStoredCredentials(): void {
+   55 |     const credManager = CredentialsManager.getInstance();
+   56 | 
+   57 |     const geminiKey = credManager.getGeminiApiKey();
+   58 |     const groqKey = credManager.getGroqApiKey();
+   59 |     const openaiKey = credManager.getOpenaiApiKey();
+   60 |     const claudeKey = credManager.getClaudeApiKey();
+   61 | 
+   62 |     if (geminiKey) {
+   63 |       console.log("[ProcessingHelper] Loading stored Gemini API Key from CredentialsManager");
+   64 |       this.llmHelper.setApiKey(geminiKey);
+   65 |     }
+   66 | 
+   67 |     if (groqKey) {
+   68 |       console.log("[ProcessingHelper] Loading stored Groq API Key from CredentialsManager");
+   69 |       this.llmHelper.setGroqApiKey(groqKey);
+   70 |     }
+   71 | 
+   72 |     if (openaiKey) {
+   73 |       console.log("[ProcessingHelper] Loading stored OpenAI API Key from CredentialsManager");
+   74 |       this.llmHelper.setOpenaiApiKey(openaiKey);
+   75 |     }
+   76 | 
+   77 |     if (claudeKey) {
+   78 |       console.log("[ProcessingHelper] Loading stored Claude API Key from CredentialsManager");
+   79 |       this.llmHelper.setClaudeApiKey(claudeKey);
+   80 |     }
+   81 | 
+   82 |     const nativelyKey = credManager.getNativelyApiKey();
+   83 |     if (nativelyKey) {
+   84 |       console.log("[ProcessingHelper] Loading stored Natively API Key from CredentialsManager");
+   85 |       this.llmHelper.setNativelyKey(nativelyKey);
+   86 |     }
+   87 | 
+   88 |     // CRITICAL: Re-initialize IntelligenceManager now that keys are loaded
+   89 |     // This fixes the issue where buttons don't work in production because of late key loading
+   90 |     this.appState.getIntelligenceManager().initializeLLMs();
+   91 | 
+   92 |     // CRITICAL: Initialize RAGManager (Embeddings) with loaded keys
+   93 |     // This fixes "RAG unavailable" in production where process.env is empty
+   94 |     const ragManager = this.appState.getRAGManager();
+   95 |     if (ragManager) {
+   96 |       console.log("[ProcessingHelper] Initializing RAGManager embeddings with available keys");
+   97 |       ragManager.initializeEmbeddings({
+   98 |           openaiKey: openaiKey || undefined,
+   99 |           geminiKey: geminiKey || undefined,
+  100 |           // ollamaUrl is not fetched in CredentialsManager yet by default, but we pass these keys
+  101 |           providerDataScopes: (() => { try { const { SettingsManager } = require('./services/SettingsManager'); return SettingsManager.getInstance().get('providerDataScopes'); } catch { return undefined; } })()
+  102 |       });
+  103 | 
+  104 |       // CRITICAL: Retry pending embeddings now that we have a key
+  105 |       // This ensures any meetings that failed or were queued during startup get processed
+  106 |       console.log("[ProcessingHelper] Retrying pending embeddings...");
+  107 |       ragManager.retryPendingEmbeddings().catch(console.error);
+  108 | 
+  109 |       // CRITICAL: Ensure demo meeting has chunks
+  110 |       ragManager.ensureDemoMeetingProcessed().catch(console.error);
+  111 | 
+  112 |       // CRITICAL: Cleanup stale queue items to prevent "Chunk not found" errors
+  113 |       ragManager.cleanupStaleQueueItems();
+  114 |     }
+  115 | 
+  116 |     // Initialize self-improving model version manager (background, non-blocking)
+  117 |     this.llmHelper.initModelVersionManager().catch(err => {
+  118 |       console.warn('[ProcessingHelper] ModelVersionManager initialization failed (non-critical):', err.message);
+  119 |     });
+  120 | 
+  121 |     // NEW: Load Default Model Config
+  122 |     const defaultModel = credManager.getDefaultModel();
+  123 |     if (defaultModel) {
+  124 |       console.log(`[ProcessingHelper] Loading stored Default Model: ${defaultModel}`);
+  125 |       const customProviders = credManager.getCustomProviders();
+  126 |       const curlProviders = credManager.getCurlProviders();
+  127 |       const allProviders = [...(customProviders || []), ...(curlProviders || [])];
+  128 |       this.llmHelper.setModel(defaultModel, allProviders);
+  129 |     }
+  130 | 
+  131 |     // Load Languages
+  132 |     const sttLanguage = credManager.getSttLanguage();
+  133 |     const aiResponseLanguage = credManager.getAiResponseLanguage();
+  134 |     
+  135 |     if (sttLanguage) {
+  136 |       this.llmHelper.setSttLanguage(sttLanguage);
+  137 |     }
+  138 |     
+  139 |     if (aiResponseLanguage) {
+  140 |       this.llmHelper.setAiResponseLanguage(aiResponseLanguage);
+  141 |     }
+  142 |   }
+  143 | 
+  144 |   public async processScreenshots(): Promise<void> {
+  145 |     const mainWindow = this.appState.getMainWindow()
+  146 |     if (!mainWindow) return
+  147 | 
+  148 |     const view = this.appState.getView()
+  149 | 
+  150 |     if (view === "queue") {
+  151 |       const screenshotQueue = this.appState.getScreenshotHelper().getScreenshotQueue()
+  152 |       if (screenshotQueue.length === 0) {
+  153 |         mainWindow.webContents.send(this.appState.PROCESSING_EVENTS.NO_SCREENSHOTS)
+  154 |         return
+  155 |       }
+  156 | 
+  157 | 
+  158 | 
+  159 |       const allPaths = this.appState.getScreenshotHelper().getScreenshotQueue();
+  160 | 
+  161 |       mainWindow.webContents.send(this.appState.PROCESSING_EVENTS.INITIAL_START)
+  162 |       this.appState.setView("solutions")
+  163 |       this.currentProcessingAbortController = new AbortController()
+  164 |       try {
+  165 |         // Generate the structured 4-phase rolling interview script
+  166 |         const rollingScript = await this.llmHelper.generateRollingScript(allPaths);
+  167 | 
+  168 |         const problemInfo = {
+  169 |           problem_statement: rollingScript.problem_identifier_script,
+  170 |           input_format: { description: "Generated from screenshot", parameters: [] as any[] },
+  171 |           output_format: { description: "Generated from screenshot", type: "string", subtype: "structured" },
+  172 |           complexity: { time: rollingScript.time_complexity, space: rollingScript.space_complexity },
+  173 |           test_cases: [] as any[],
+  174 |           validation_type: "structured",
+  175 |           difficulty: "custom"
+  176 |         };
+  177 |         mainWindow.webContents.send(this.appState.PROCESSING_EVENTS.PROBLEM_EXTRACTED, problemInfo);
+  178 |         this.appState.setProblemInfo(problemInfo);
+  179 | 
+  180 |         // Send the full structured solution so Solutions.tsx renders the 4 phases
+  181 |         mainWindow.webContents.send(this.appState.PROCESSING_EVENTS.SOLUTION_SUCCESS, {
+  182 |           solution: {
+  183 |             problem_identifier_script: rollingScript.problem_identifier_script,
+  184 |             brainstorm_script: rollingScript.brainstorm_script,
+  185 |             code: rollingScript.code,
+  186 |             dry_run_script: rollingScript.dry_run_script,
+  187 |             time_complexity: rollingScript.time_complexity,
+  188 |             space_complexity: rollingScript.space_complexity,
+  189 |           }
+  190 |         });
+  191 |       } catch (error: any) {
+  192 |         console.error("[ProcessingHelper] Rolling script generation failed:", error);
+  193 |         mainWindow.webContents.send(this.appState.PROCESSING_EVENTS.INITIAL_SOLUTION_ERROR, error.message)
+  194 |       } finally {
+  195 |         this.currentProcessingAbortController = null
+  196 |       }
+  197 |       return;
+  198 | 
+  199 |     } else {
+  200 |       // Debug mode
+  201 |       const extraScreenshotQueue = this.appState.getScreenshotHelper().getExtraScreenshotQueue()
+  202 |       if (extraScreenshotQueue.length === 0) {
+  203 |         // console.log("No extra screenshots to process")
+  204 |         mainWindow.webContents.send(this.appState.PROCESSING_EVENTS.NO_SCREENSHOTS)
+  205 |         return
+  206 |       }
+  207 | 
+  208 |       mainWindow.webContents.send(this.appState.PROCESSING_EVENTS.DEBUG_START)
+  209 |       this.currentExtraProcessingAbortController = new AbortController()
+  210 | 
+  211 |       try {
+  212 |         // Get problem info and current solution
+  213 |         const problemInfo = this.appState.getProblemInfo()
+  214 |         if (!problemInfo) {
+  215 |           throw new Error("No problem info available")
+  216 |         }
+  217 | 
+  218 |         // Get current solution from state
+  219 |         const currentSolution = await this.llmHelper.generateSolution(problemInfo)
+  220 |         const currentCode = currentSolution.solution.code
+  221 | 
+  222 |         // Debug the solution using vision model
+  223 |         const debugResult = await this.llmHelper.debugSolutionWithImages(
+  224 |           problemInfo,
+  225 |           currentCode,
+  226 |           extraScreenshotQueue
+  227 |         )
+  228 | 
+  229 |         this.appState.setHasDebugged(true)
+  230 |         mainWindow.webContents.send(
+  231 |           this.appState.PROCESSING_EVENTS.DEBUG_SUCCESS,
+  232 |           debugResult
+  233 |         )
+  234 | 
+  235 |       } catch (error: any) {
+  236 |         // console.error("Debug processing error:", error)
+  237 |         mainWindow.webContents.send(
+  238 |           this.appState.PROCESSING_EVENTS.DEBUG_ERROR,
+  239 |           error.message
+  240 |         )
+  241 |       } finally {
+  242 |         this.currentExtraProcessingAbortController = null
+  243 |       }
+  244 |     }
+  245 |   }
+  246 | 
+  247 |   public cancelOngoingRequests(): void {
+  248 |     if (this.currentProcessingAbortController) {
+  249 |       this.currentProcessingAbortController.abort()
+  250 |       this.currentProcessingAbortController = null
+  251 |     }
+  252 | 
+  253 |     if (this.currentExtraProcessingAbortController) {
+  254 |       this.currentExtraProcessingAbortController.abort()
+  255 |       this.currentExtraProcessingAbortController = null
+  256 |     }
+  257 | 
+  258 |     this.appState.setHasDebugged(false)
+  259 |   }
+  260 | 
+  261 | 
+  262 | 
+  263 |   public getLLMHelper() {
+  264 |     return this.llmHelper;
+  265 |   }
+  266 | }
+

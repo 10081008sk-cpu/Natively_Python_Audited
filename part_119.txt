@@ -1,0 +1,2110 @@
+===== FILE: electron_backup_safe/audio/RestSTT.ts | total lines: 587 =====
+    1 | /**
+    2 |  * RestSTT - REST-based Speech-to-Text for Groq, OpenAI Whisper, ElevenLabs, Azure, and IBM Watson
+    3 |  *
+    4 |  * Implements the same EventEmitter interface as GoogleSTT:
+    5 |  *   Events: 'transcript' ({ text, isFinal, confidence }), 'error' (Error)
+    6 |  *   Methods: start(), stop(), write(chunk: Buffer)
+    7 |  *
+    8 |  * Buffers raw PCM chunks, prepends a WAV header, and uploads via REST every ~3 seconds.
+    9 |  * Supports two upload modes:
+   10 |  *   - Multipart FormData (Groq, OpenAI, ElevenLabs)
+   11 |  *   - Raw binary body (Azure, IBM Watson)
+   12 |  */
+   13 | 
+   14 | import { EventEmitter } from 'events';
+   15 | import axios from 'axios';
+   16 | import FormData from 'form-data';
+   17 | import { RECOGNITION_LANGUAGES } from '../config/languages';
+   18 | 
+   19 | export type RestSttProvider = 'groq' | 'openai' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'custom-stt';
+   20 | 
+   21 | interface RestSttProviderConfig {
+   22 |     endpoint: string;
+   23 |     model: string;
+   24 |     authHeader: Record<string, string>;
+   25 |     uploadType: 'multipart' | 'binary';
+   26 |     extraFormFields?: Record<string, string>;
+   27 |     /** Extract transcript text from the API response */
+   28 |     extractTranscript: (data: any) => string;
+   29 | }
+   30 | 
+   31 | function buildCustomSttConfig(): RestSttProviderConfig {
+   32 |     const { CredentialsManager } = require('../services/CredentialsManager');
+   33 |     const cm = CredentialsManager.getInstance();
+   34 |     const endpoint = cm.getCustomSttEndpoint() || '';
+   35 |     const model = cm.getCustomSttModel() || '';
+   36 |     const apiKey = cm.getCustomSttApiKey() || '';
+   37 |     const payloadType = cm.getCustomSttPayloadType() || 'multipart';
+   38 |     const responsePath = (cm.getCustomSttResponsePath() || '').trim();
+   39 |     const headerKey = cm.getCustomSttApiKeyHeader() || 'Authorization';
+   40 | 
+   41 |     // Construct headers
+   42 |     const authHeader: Record<string, string> = {};
+   43 |     if (apiKey) {
+   44 |         if (headerKey.toLowerCase() === 'authorization') {
+   45 |             authHeader[headerKey] = apiKey.toLowerCase().startsWith('bearer ') ? apiKey : `Bearer ${apiKey}`;
+   46 |         } else {
+   47 |             authHeader[headerKey] = apiKey;
+   48 |         }
+   49 |     }
+   50 | 
+   51 |     // Dot-notation resolver
+   52 |     const dotNotationResolver = (data: any) => {
+   53 |         if (!data) return '';
+   54 |         
+   55 |         let parsed = data;
+   56 |         if (typeof data === 'string') {
+   57 |             try {
+   58 |                 parsed = JSON.parse(data);
+   59 |             } catch {
+   60 |                 return data;
+   61 |             }
+   62 |         }
+   63 |         
+   64 |         if (!responsePath) {
+   65 |             // Default fallbacks if path is empty
+   66 |             return parsed?.text ?? parsed?.transcript ?? (typeof parsed === 'string' ? parsed : JSON.stringify(parsed));
+   67 |         }
+   68 | 
+   69 |         // Robust path resolution (e.g. choices[0].text -> choices.0.text)
+   70 |         const normalizedPath = responsePath.replace(/\[(\w+)\]/g, '.$1').replace(/^\./, '');
+   71 |         const parts = normalizedPath.split('.');
+   72 |         let current = parsed;
+   73 |         for (const part of parts) {
+   74 |             if (current == null) return '';
+   75 |             current = current[part];
+   76 |         }
+   77 |         return typeof current === 'string' ? current : (current != null ? String(current) : '');
+   78 |     };
+   79 | 
+   80 |     return {
+   81 |         endpoint,
+   82 |         model,
+   83 |         authHeader,
+   84 |         uploadType: payloadType,
+   85 |         extractTranscript: dotNotationResolver,
+   86 |     };
+   87 | }
+   88 | 
+   89 | type ProviderConfigFactory = (apiKey: string, region?: string, languageKey?: string) => RestSttProviderConfig;
+   90 | 
+   91 | const PROVIDER_CONFIGS: Record<Exclude<RestSttProvider, 'custom-stt'>, ProviderConfigFactory> = {
+   92 |     groq: (apiKey, region, languageKey) => {
+   93 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.iso639 : undefined;
+   94 |         return {
+   95 |             endpoint: 'https://api.groq.com/openai/v1/audio/transcriptions',
+   96 |             model: 'whisper-large-v3-turbo',
+   97 |             authHeader: { Authorization: `Bearer ${apiKey}` },
+   98 |             uploadType: 'multipart',
+   99 |             extraFormFields: {
+  100 |                 temperature: '0',
+  101 |                 response_format: 'json',
+  102 |                 ...(lang ? { language: lang } : {}),
+  103 |                 ...(languageKey === 'english-in' ? { prompt: 'Transcribe standard Indian English accent, regional expressions, tech terminology, and Indian English pronunciations accurately.' } : {})
+  104 |             },
+  105 |             extractTranscript: (data: any) => {
+  106 |                 if (typeof data === 'string') return data;
+  107 |                 return data?.text ?? '';
+  108 |             },
+  109 |         };
+  110 |     },
+  111 |     openai: (apiKey, region, languageKey) => {
+  112 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.iso639 : undefined;
+  113 |         return {
+  114 |             endpoint: 'https://api.openai.com/v1/audio/transcriptions',
+  115 |             model: 'whisper-1',
+  116 |             authHeader: { Authorization: `Bearer ${apiKey}` },
+  117 |             uploadType: 'multipart',
+  118 |             extraFormFields: {
+  119 |                 ...(lang ? { language: lang } : {}),
+  120 |                 ...(languageKey === 'english-in' ? { prompt: 'Transcribe standard Indian English accent, regional expressions, tech terminology, and Indian English pronunciations accurately.' } : {})
+  121 |             },
+  122 |             extractTranscript: (data: any) => {
+  123 |                 if (typeof data === 'string') return data;
+  124 |                 return data?.text ?? '';
+  125 |             },
+  126 |         };
+  127 |     },
+  128 |     elevenlabs: (apiKey, region, languageKey) => {
+  129 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.iso639 : undefined;
+  130 |         return {
+  131 |             endpoint: 'https://api.elevenlabs.io/v1/speech-to-text',
+  132 |             model: 'scribe_v2',
+  133 |             authHeader: { 'xi-api-key': apiKey },
+  134 |             uploadType: 'multipart',
+  135 |             extraFormFields: {
+  136 |                 ...(lang ? { language_code: lang } : {})
+  137 |             },
+  138 |             extractTranscript: (data: any) => {
+  139 |                 if (typeof data === 'string') return data;
+  140 |                 return data?.text ?? '';
+  141 |             },
+  142 |         };
+  143 |     },
+  144 |     azure: (apiKey, region = 'eastus', languageKey) => {
+  145 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.bcp47 : undefined;
+  146 |         const finalLang = lang || 'en-US';
+  147 |         return {
+  148 |             endpoint: `https://${region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${finalLang}`,
+  149 |             model: '',
+  150 |             authHeader: { 'Ocp-Apim-Subscription-Key': apiKey },
+  151 |             uploadType: 'binary',
+  152 |             extractTranscript: (data: any) => {
+  153 |                 return data?.DisplayText ?? '';
+  154 |             },
+  155 |         };
+  156 |     },
+  157 |     ibmwatson: (apiKey, region = 'us-south', languageKey) => {
+  158 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.bcp47 : undefined;
+  159 |         const finalLang = lang || 'en-US';
+  160 |         return {
+  161 |             endpoint: `https://api.${region}.speech-to-text.watson.cloud.ibm.com/v1/recognize?language=${finalLang}`,
+  162 |             model: '',
+  163 |             authHeader: { Authorization: `Basic ${Buffer.from(`apikey:${apiKey}`).toString('base64')}` },
+  164 |             uploadType: 'binary',
+  165 |             extractTranscript: (data: any) => {
+  166 |                 try {
+  167 |                     return data?.results?.[0]?.alternatives?.[0]?.transcript ?? '';
+  168 |                 } catch {
+  169 |                     return '';
+  170 |                 }
+  171 |             },
+  172 |         };
+  173 |     },
+  174 | };
+  175 | 
+  176 | // Minimum buffer size before sending (avoid sending tiny fragments).
+  177 | // 16kHz * 2 bytes/sample * 1 channel * 2 seconds = 64000 bytes.
+  178 | // Increased from 4000 (0.125s) to prevent Whisper hallucinating on
+  179 | // short audio clips ("thank you", "no", "oh" from background noise).
+  180 | const MIN_BUFFER_BYTES = 64000;
+  181 | 
+  182 | // Safety-net upload interval (ms). Primary flush is triggered by speech_ended events.
+  183 | // This fires as a backstop if someone talks continuously for >10s without any pause,
+  184 | // preventing unbounded buffer growth and Whisper API timeouts.
+  185 | const SAFETY_NET_INTERVAL_MS = 10000;
+  186 | 
+  187 | // Silence threshold - if RMS is below this, skip the upload.
+  188 | // Increased from 50 to 800 to prevent near-silence / background
+  189 | // noise from being sent to Whisper (which hallucinates on noise).
+  190 | const SILENCE_RMS_THRESHOLD = 800;
+  191 | 
+  192 | export class RestSTT extends EventEmitter {
+  193 |     private provider: RestSttProvider;
+  194 |     private apiKey: string;
+  195 |     private region?: string;
+  196 |     private config: RestSttProviderConfig;
+  197 | 
+  198 |     private chunks: Buffer[] = [];
+  199 |     private totalBufferedBytes = 0;
+  200 |     private safetyNetTimer: NodeJS.Timeout | null = null;
+  201 |     private isActive = false;
+  202 |     private isUploading = false;
+  203 |     private flushPending = false;  // Bug #2 fix: queue flush when upload in progress
+  204 |     private lastUploadTime = 0;     // 429 throttle: minimum 400ms between uploads
+  205 | 
+  206 |     // Audio config (must match SystemAudioCapture output)
+  207 |     private sampleRate = 16000;
+  208 |     private numChannels = 1;
+  209 |     private bitsPerSample = 16;
+  210 | 
+  211 |     constructor(provider: RestSttProvider, apiKey: string, modelOverride?: string, region?: string) {
+  212 |         super();
+  213 |         this.provider = provider;
+  214 |         this.apiKey = apiKey;
+  215 |         this.region = region;
+  216 |         
+  217 |         if (provider === 'custom-stt') {
+  218 |             this.config = buildCustomSttConfig();
+  219 |         } else {
+  220 |             this.config = PROVIDER_CONFIGS[provider](apiKey, region);
+  221 |         }
+  222 |         
+  223 |         if (modelOverride) {
+  224 |             this.config.model = modelOverride;
+  225 |         }
+  226 |         console.log(`[RestSTT] Initialized for provider: ${provider}, model: ${this.config.model || '(default)'}`);
+  227 |     }
+  228 | 
+  229 |     /**
+  230 |      * Update API key (e.g., when user saves a new key)
+  231 |      */
+  232 |     public setApiKey(apiKey: string): void {
+  233 |         this.apiKey = apiKey;
+  234 |         if (this.provider === 'custom-stt') {
+  235 |             this.config = buildCustomSttConfig();
+  236 |         } else {
+  237 |             this.config = PROVIDER_CONFIGS[this.provider](apiKey, this.region);
+  238 |         }
+  239 |         console.log(`[RestSTT] API key updated for ${this.provider}`);
+  240 |     }
+  241 | 
+  242 |     /**
+  243 |      * Update sample rate to match the audio source
+  244 |      */
+  245 |     public setSampleRate(rate: number): void {
+  246 |         if (this.sampleRate === rate) return;
+  247 |         console.log(`[RestSTT] Updating sample rate to ${rate}Hz`);
+  248 |         this.sampleRate = rate;
+  249 |     }
+  250 | 
+  251 |     /**
+  252 |      * Update channel count
+  253 |      */
+  254 |     public setAudioChannelCount(count: number): void {
+  255 |         if (this.numChannels === count) return;
+  256 |         console.log(`[RestSTT] Updating channel count to ${count}`);
+  257 |         this.numChannels = count;
+  258 |     }
+  259 | 
+  260 |     /**
+  261 |      * Update recognition language
+  262 |      */
+  263 |     public setRecognitionLanguage(key: string): void {
+  264 |         console.log(`[RestSTT] Updating recognition language to: ${key}`);
+  265 |         if (this.provider === 'custom-stt') {
+  266 |             this.config = buildCustomSttConfig();
+  267 |         } else {
+  268 |             this.config = PROVIDER_CONFIGS[this.provider](this.apiKey, this.region, key);
+  269 |         }
+  270 |     }
+  271 | 
+  272 |     /**
+  273 |      * No-op for RestSTT (no Google credentials needed)
+  274 |      */
+  275 |     public setCredentials(_keyFilePath: string): void {
+  276 |         console.log(`[RestSTT] setCredentials called (no-op for REST provider)`);
+  277 |     }
+  278 | 
+  279 |     /**
+  280 |      * Start the upload timer
+  281 |      */
+  282 |     public start(): void {
+  283 |         if (this.isActive) return;
+  284 | 
+  285 |         console.log(`[RestSTT] Starting (${this.provider})...`);
+  286 |         this.isActive = true;
+  287 |         this.chunks = [];
+  288 |         this.totalBufferedBytes = 0;
+  289 | 
+  290 |         // Safety-net timer: flush even during continuous speech to prevent
+  291 |         // unbounded buffer growth and Whisper API file-size/timeout errors.
+  292 |         // Primary flush is driven by Rust speech_ended events.
+  293 |         this.safetyNetTimer = setInterval(() => {
+  294 |             this.flushAndUpload();
+  295 |         }, SAFETY_NET_INTERVAL_MS);
+  296 |     }
+  297 | 
+  298 |     /**
+  299 |      * Stop the upload timer and flush remaining buffer
+  300 |      */
+  301 |     public stop(): void {
+  302 |         if (!this.isActive) return;
+  303 | 
+  304 |         console.log(`[RestSTT] Stopping (${this.provider})...`);
+  305 |         this.isActive = false;
+  306 | 
+  307 |         if (this.safetyNetTimer) {
+  308 |             clearInterval(this.safetyNetTimer);
+  309 |             this.safetyNetTimer = null;
+  310 |         }
+  311 | 
+  312 |         // Flush remaining audio
+  313 |         this.flushAndUpload();
+  314 |     }
+  315 | 
+  316 |     /**
+  317 |      * Write raw PCM audio data to the internal buffer
+  318 |      */
+  319 |     public write(audioData: Buffer): void {
+  320 |         if (!this.isActive) return;
+  321 |         this.chunks.push(audioData);
+  322 |         this.totalBufferedBytes += audioData.length;
+  323 |     }
+  324 | 
+  325 |     /**
+  326 |      * Called when the native SilenceSuppressor detects speech has ended.
+  327 |      * The internal Rust engine already applies a 150-200ms VAD hangover to avoid
+  328 |      * word-breaks, so we flush immediately without adding redundant TS debouncing.
+  329 |      */
+  330 |     public notifySpeechEnded(): void {
+  331 |         if (!this.isActive) return;
+  332 | 
+  333 |         console.log(`[RestSTT] Speech ended detected by native VAD — flushing buffer immediately`);
+  334 |         this.flushAndUpload();
+  335 |     }
+  336 | 
+  337 |     public finalize(): void {
+  338 |         if (!this.isActive) return;
+  339 |         console.log(`[RestSTT] Finalize — flushing buffer immediately`);
+  340 |         this.flushAndUpload();
+  341 |     }
+  342 | 
+  343 |     /**
+  344 |      * Concatenate buffered chunks, add WAV header, and upload to REST API
+  345 |      */
+  346 |     private async flushAndUpload(): Promise<void> {
+  347 |         // Skip if no data
+  348 |         if (this.chunks.length === 0 || this.totalBufferedBytes < MIN_BUFFER_BYTES) return;
+  349 | 
+  350 |         // Bug #2 fix: if currently uploading, queue a flush for when it completes
+  351 |         if (this.isUploading) {
+  352 |             this.flushPending = true;
+  353 |             return;
+  354 |         }
+  355 | 
+  356 |         // Reset safety-net timer to prevent double-flush
+  357 |         if (this.safetyNetTimer) {
+  358 |             clearInterval(this.safetyNetTimer);
+  359 |             this.safetyNetTimer = setInterval(() => {
+  360 |                 this.flushAndUpload();
+  361 |             }, SAFETY_NET_INTERVAL_MS);
+  362 |         }
+  363 | 
+  364 |         // Grab current buffer and reset
+  365 |         const currentChunks = this.chunks;
+  366 |         this.chunks = [];
+  367 |         const currentBytes = this.totalBufferedBytes;
+  368 |         this.totalBufferedBytes = 0;
+  369 | 
+  370 |         // 429 throttle: enforce minimum 400ms cooldown between uploads
+  371 |         const now = Date.now();
+  372 |         if (now - this.lastUploadTime < 400) {
+  373 |             // Re-queue chunks for next flush
+  374 |             this.chunks.unshift(...currentChunks);
+  375 |             this.totalBufferedBytes += currentBytes;
+  376 |             return;
+  377 |         }
+  378 |         this.lastUploadTime = now;
+  379 | 
+  380 |         // Concatenate all chunks
+  381 |         const rawPcm = Buffer.concat(currentChunks);
+  382 | 
+  383 |         // Check for silence (skip upload if audio is too quiet)
+  384 |         if (this.isSilent(rawPcm)) {
+  385 |             if (Math.random() < 0.1) {
+  386 |                 console.log(`[RestSTT] Skipping silent buffer (${rawPcm.length} bytes)`);
+  387 |             }
+  388 |             return;
+  389 |         }
+  390 | 
+  391 |         // Resample to 16kHz mono before upload. At 48kHz stereo this produces a
+  392 |         // 6x smaller WAV file, reducing upload latency and keeping file sizes well
+  393 |         // under the Groq/OpenAI 25MB limit even for 10-second safety-net flushes.
+  394 |         const TARGET_RATE = 16_000;
+  395 |         const pcm16k = this.sampleRate === TARGET_RATE && this.numChannels === 1
+  396 |             ? rawPcm
+  397 |             : this.resampleTo16kHz(rawPcm);
+  398 | 
+  399 |         // Add WAV header — stamp with actual rate/channel after resampling (always 16kHz mono)
+  400 |         const wavBuffer = this.addWavHeader(pcm16k, TARGET_RATE);
+  401 | 
+  402 |         this.isUploading = true;
+  403 | 
+  404 |         try {
+  405 |             const transcript = await this.uploadAudio(wavBuffer);
+  406 | 
+  407 |             if (transcript && transcript.trim().length > 0) {
+  408 |                 console.log(`[RestSTT] Transcript received`, { length: transcript.trim().length });
+  409 |                 this.emit('transcript', {
+  410 |                     text: transcript.trim(),
+  411 |                     isFinal: true,
+  412 |                     confidence: 1.0,
+  413 |                 });
+  414 |             }
+  415 |         } catch (err) {
+  416 |             console.error(`[RestSTT] Upload error:`, err);
+  417 |             this.emit('error', err instanceof Error ? err : new Error(String(err)));
+  418 |         } finally {
+  419 |             this.isUploading = false;
+  420 | 
+  421 |             // Bug #2 fix: if a flush was requested while we were uploading, process it now
+  422 |             if (this.flushPending) {
+  423 |                 this.flushPending = false;
+  424 |                 this.flushAndUpload();
+  425 |             }
+  426 |         }
+  427 |     }
+  428 | 
+  429 |     /**
+  430 |      * Upload WAV audio to the REST endpoint
+  431 |      */
+  432 |     private async uploadAudio(wavBuffer: Buffer): Promise<string> {
+  433 |         if (this.config.uploadType === 'binary') {
+  434 |             return this.uploadBinary(wavBuffer);
+  435 |         }
+  436 |         return this.uploadMultipart(wavBuffer);
+  437 |     }
+  438 | 
+  439 |     /**
+  440 |      * Upload via multipart FormData (Groq, OpenAI, ElevenLabs)
+  441 |      */
+  442 |     private async uploadMultipart(wavBuffer: Buffer): Promise<string> {
+  443 |         const form = new FormData();
+  444 | 
+  445 |         form.append('file', wavBuffer, {
+  446 |             filename: 'audio.wav',
+  447 |             contentType: 'audio/wav',
+  448 |         });
+  449 | 
+  450 |         // ElevenLabs uses 'model_id' instead of 'model'
+  451 |         if (this.provider === 'elevenlabs') {
+  452 |             form.append('model_id', this.config.model);
+  453 |         } else if (this.config.model) {
+  454 |             form.append('model', this.config.model);
+  455 |         }
+  456 | 
+  457 |         if (this.config.extraFormFields) {
+  458 |             for (const [key, value] of Object.entries(this.config.extraFormFields)) {
+  459 |                 form.append(key, value);
+  460 |             }
+  461 |         }
+  462 | 
+  463 |         const response = await axios.post(this.config.endpoint, form, {
+  464 |             headers: {
+  465 |                 ...this.config.authHeader,
+  466 |                 ...form.getHeaders(),
+  467 |             },
+  468 |             timeout: 30000,
+  469 |         });
+  470 | 
+  471 |         return this.config.extractTranscript(response.data);
+  472 |     }
+  473 | 
+  474 |     /**
+  475 |      * Upload via raw binary body (Azure, IBM Watson)
+  476 |      */
+  477 |     private async uploadBinary(wavBuffer: Buffer): Promise<string> {
+  478 |         const response = await axios.post(this.config.endpoint, wavBuffer, {
+  479 |             headers: {
+  480 |                 ...this.config.authHeader,
+  481 |                 'Content-Type': 'audio/wav',
+  482 |             },
+  483 |             timeout: 30000,
+  484 |         });
+  485 | 
+  486 |         return this.config.extractTranscript(response.data);
+  487 |     }
+  488 | 
+  489 |     /**
+  490 |      * Resample Int16LE PCM from inputRate/numChannels → 16kHz mono.
+  491 |      * Uses integer decimation (same approach as Rust DSP and OpenAIStreamingSTT).
+  492 |      * Returns a new Buffer containing the resampled 16-bit mono PCM.
+  493 |      */
+  494 |     private resampleTo16kHz(raw: Buffer): Buffer {
+  495 |         const TARGET_RATE = 16_000;
+  496 | 
+  497 |         // Build Int16Array from the raw buffer using safe byte-by-byte reads
+  498 |         // to avoid alignment issues with unaligned ArrayBuffer slices.
+  499 |         const numSamples = Math.floor(raw.length / 2);
+  500 |         const inputS16 = new Int16Array(numSamples);
+  501 |         for (let i = 0; i < numSamples; i++) {
+  502 |             inputS16[i] = raw.readInt16LE(i * 2);
+  503 |         }
+  504 | 
+  505 |         // Already at target rate and mono — return as-is
+  506 |         if (this.sampleRate === TARGET_RATE && this.numChannels === 1) {
+  507 |             return Buffer.from(inputS16.buffer);
+  508 |         }
+  509 | 
+  510 |         // Mix down multi-channel to mono
+  511 |         let monoS16: Int16Array;
+  512 |         if (this.numChannels > 1) {
+  513 |             const monoLen = Math.floor(inputS16.length / this.numChannels);
+  514 |             monoS16 = new Int16Array(monoLen);
+  515 |             for (let i = 0; i < monoLen; i++) {
+  516 |                 let sum = 0;
+  517 |                 for (let c = 0; c < this.numChannels; c++) {
+  518 |                     sum += inputS16[i * this.numChannels + c];
+  519 |                 }
+  520 |                 monoS16[i] = Math.round(sum / this.numChannels);
+  521 |             }
+  522 |         } else {
+  523 |             monoS16 = inputS16;
+  524 |         }
+  525 | 
+  526 |         // Decimate to target rate
+  527 |         if (this.sampleRate === TARGET_RATE) {
+  528 |             return Buffer.from(monoS16.buffer);
+  529 |         }
+  530 | 
+  531 |         const factor = this.sampleRate / TARGET_RATE;
+  532 |         const outLen = Math.floor(monoS16.length / factor);
+  533 |         const outS16 = new Int16Array(outLen);
+  534 |         for (let i = 0; i < outLen; i++) {
+  535 |             outS16[i] = monoS16[Math.floor(i * factor)];
+  536 |         }
+  537 |         return Buffer.from(outS16.buffer);
+  538 |     }
+  539 | 
+  540 |     /**
+  541 |      * Check if audio buffer is essentially silence
+  542 |      */
+  543 |     private isSilent(pcmBuffer: Buffer): boolean {
+  544 |         let sum = 0;
+  545 |         const step = 20; // Sample every 20th sample for speed
+  546 |         let count = 0;
+  547 | 
+  548 |         for (let i = 0; i < pcmBuffer.length - 1; i += 2 * step) {
+  549 |             const sample = pcmBuffer.readInt16LE(i);
+  550 |             sum += sample * sample;
+  551 |             count++;
+  552 |         }
+  553 | 
+  554 |         if (count === 0) return true;
+  555 |         const rms = Math.sqrt(sum / count);
+  556 |         return rms < SILENCE_RMS_THRESHOLD;
+  557 |     }
+  558 | 
+  559 |     /**
+  560 |      * Add a WAV RIFF header to raw PCM data.
+  561 |      * channels defaults to 1 (mono) because callers always resample to mono first.
+  562 |      * Critical: Most REST STT APIs require a valid WAV file, NOT raw PCM.
+  563 |      */
+  564 |     private addWavHeader(samples: Buffer, sampleRate: number = 16_000, channels: number = 1): Buffer {
+  565 |         const buffer = Buffer.alloc(44 + samples.length);
+  566 |         // RIFF chunk descriptor
+  567 |         buffer.write('RIFF', 0);
+  568 |         buffer.writeUInt32LE(36 + samples.length, 4);
+  569 |         buffer.write('WAVE', 8);
+  570 |         // fmt sub-chunk
+  571 |         buffer.write('fmt ', 12);
+  572 |         buffer.writeUInt32LE(16, 16); // Subchunk1Size (16 for PCM)
+  573 |         buffer.writeUInt16LE(1, 20);  // AudioFormat (1 = PCM)
+  574 |         buffer.writeUInt16LE(channels, 22);
+  575 |         buffer.writeUInt32LE(sampleRate, 24);
+  576 |         buffer.writeUInt32LE(sampleRate * channels * (this.bitsPerSample / 8), 28); // ByteRate
+  577 |         buffer.writeUInt16LE(channels * (this.bitsPerSample / 8), 32);              // BlockAlign
+  578 |         buffer.writeUInt16LE(this.bitsPerSample, 34);
+  579 |         // data sub-chunk
+  580 |         buffer.write('data', 36);
+  581 |         buffer.writeUInt32LE(samples.length, 40);
+  582 |         // Copy raw PCM data
+  583 |         samples.copy(buffer, 44);
+  584 | 
+  585 |         return buffer;
+  586 |     }
+  587 | }
+
+===== FILE: electron_backup_safe/audio/SonioxStreamingSTT.ts | total lines: 409 =====
+    1 | /**
+    2 |  * SonioxStreamingSTT - WebSocket-based streaming Speech-to-Text using Soniox
+    3 |  *
+    4 |  * Implements the same EventEmitter interface as GoogleSTT / DeepgramStreamingSTT:
+    5 |  *   Events: 'transcript' ({ text, isFinal, confidence }), 'error' (Error)
+    6 |  *   Methods: start(), stop(), write(chunk), setSampleRate(), setAudioChannelCount()
+    7 |  *
+    8 |  * Connects to wss://stt-rt.soniox.com/transcribe-websocket
+    9 |  * Sends raw PCM (linear16, 16-bit LE) over WebSocket.
+   10 |  * Receives token-based transcription results with is_final flags.
+   11 |  *
+   12 |  * Key features:
+   13 |  *   - 60+ language auto-detection
+   14 |  *   - Language hints for multilingual accuracy
+   15 |  *   - Endpoint detection for auto-finalization on speech pauses
+   16 |  *   - Up to 8000-token structured context for domain-specific terms
+   17 |  */
+   18 | 
+   19 | import { EventEmitter } from 'events';
+   20 | import WebSocket from 'ws';
+   21 | import { RECOGNITION_LANGUAGES } from '../config/languages';
+   22 | import { streamingStttWsOptions } from './dnsHelpers';
+   23 | 
+   24 | const SONIOX_WEBSOCKET_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
+   25 | const RECONNECT_BASE_DELAY_MS = 1000;
+   26 | const RECONNECT_MAX_DELAY_MS = 30000;
+   27 | // Cap reconnect attempts so a flapping network can't drive an indefinite WS
+   28 | // open-loop against Soniox (storm risk + per-key rate-limit risk). After the
+   29 | // cap, emit 'error' so the orchestrator can surface a UI prompt; a
+   30 | // user-triggered restart via stop()/start() resets the counter to 0.
+   31 | const RECONNECT_MAX_ATTEMPTS = 10;
+   32 | const KEEPALIVE_INTERVAL_MS = 5000;
+   33 | 
+   34 | export class SonioxStreamingSTT extends EventEmitter {
+   35 |     private apiKey: string;
+   36 |     private ws: WebSocket | null = null;
+   37 |     private isActive = false;
+   38 |     private shouldReconnect = false;
+   39 |     private configSent = false;
+   40 | 
+   41 |     private sampleRate = 16000;
+   42 |     private numChannels = 1;
+   43 | 
+   44 |     private reconnectAttempts = 0;
+   45 |     private reconnectTimer: NodeJS.Timeout | null = null;
+   46 |     private keepAliveTimer: NodeJS.Timeout | null = null;
+   47 | 
+   48 |     private buffer: Buffer[] = [];
+   49 |     private isConnecting = false;
+   50 | 
+   51 |     constructor(apiKey: string) {
+   52 |         super();
+   53 |         this.apiKey = apiKey;
+   54 |     }
+   55 | 
+   56 |     // =========================================================================
+   57 |     // Configuration (match GoogleSTT / DeepgramStreamingSTT interface)
+   58 |     // =========================================================================
+   59 | 
+   60 |     public setSampleRate(rate: number): void {
+   61 |         if (this.sampleRate === rate) return;
+   62 |         this.sampleRate = rate;
+   63 |         console.log(`[SonioxStreaming] Sample rate set to ${rate}`);
+   64 | 
+   65 |         if (this.isActive) {
+   66 |             console.log('[SonioxStreaming] Sample rate changed while active. Restarting...');
+   67 |             // Save in-flight buffer so chunks captured between stop() and the new
+   68 |             // WebSocket connect() are not silently discarded (matches Deepgram pattern)
+   69 |             const savedBuffer = [...this.buffer];
+   70 |             this.stop();
+   71 |             this.start();
+   72 |             if (savedBuffer.length > 0) {
+   73 |                 this.buffer = [...savedBuffer, ...this.buffer];
+   74 |             }
+   75 |         }
+   76 |     }
+   77 | 
+   78 |     public setAudioChannelCount(count: number): void {
+   79 |         this.numChannels = count;
+   80 |         console.log(`[SonioxStreaming] Channel count set to ${count}`);
+   81 |     }
+   82 | 
+   83 |     private languageCode?: string;
+   84 | 
+   85 |     /** Set recognition language hint using ISO-639-1 code */
+   86 |     public setRecognitionLanguage(key: string): void {
+   87 |         const config = RECOGNITION_LANGUAGES[key];
+   88 |         if (config) {
+   89 |             this.languageCode = config.iso639;
+   90 |             console.log(`[SonioxStreaming] Language hint set to ${this.languageCode}`);
+   91 | 
+   92 |             if (this.isActive) {
+   93 |                 console.log('[SonioxStreaming] Language changed while active. Restarting...');
+   94 |                 this.stop();
+   95 |                 this.start();
+   96 |             }
+   97 |         } else if (key === 'auto') {
+   98 |             this.languageCode = undefined;
+   99 |             console.log(`[SonioxStreaming] Language hint set to auto`);
+  100 |         }
+  101 |     }
+  102 | 
+  103 |     /** No-op — no Google credentials needed */
+  104 |     public setCredentials(_path: string): void { }
+  105 | 
+  106 |     /**
+  107 |      * No-op for keywords — Soniox uses structured context instead.
+  108 |      * Context is set via the initial config message.
+  109 |      */
+  110 |     public setKeywords(_keywords: string[]): void { }
+  111 | 
+  112 |     // =========================================================================
+  113 |     // Lifecycle
+  114 |     // =========================================================================
+  115 | 
+  116 |     public start(): void {
+  117 |         if (this.isActive) return;
+  118 |         this.isActive = true;        // Set immediately so write() buffers audio during WS handshake
+  119 |         this.shouldReconnect = true;
+  120 |         this.reconnectAttempts = 0;
+  121 |         this.connect();
+  122 |     }
+  123 | 
+  124 |     public stop(): void {
+  125 |         this.shouldReconnect = false;
+  126 |         this.clearTimers();
+  127 | 
+  128 |         if (this.ws) {
+  129 |             try {
+  130 |                 // Send empty string to signal end-of-audio
+  131 |                 if (this.ws.readyState === WebSocket.OPEN) {
+  132 |                     this.ws.send('');
+  133 |                 }
+  134 |             } catch {
+  135 |                 // Ignore send errors during shutdown
+  136 |             }
+  137 |             this.ws.close();
+  138 |             this.ws = null;
+  139 |         }
+  140 | 
+  141 |         this.isActive = false;
+  142 |         this.isConnecting = false;
+  143 |         this.configSent = false;
+  144 |         this.buffer = [];
+  145 |         console.log('[SonioxStreaming] Stopped');
+  146 |     }
+  147 | 
+  148 |     // =========================================================================
+  149 |     // Audio Data
+  150 |     // =========================================================================
+  151 | 
+  152 |     public write(chunk: Buffer): void {
+  153 |         if (!this.isActive) return;
+  154 | 
+  155 |         if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.configSent) {
+  156 |             this.buffer.push(chunk);
+  157 |             if (this.buffer.length > 500) this.buffer.shift(); // Cap buffer size
+  158 | 
+  159 |             if (!this.isConnecting && this.shouldReconnect && !this.reconnectTimer) {
+  160 |                 console.log('[SonioxStreaming] WS not ready. Lazy connecting on new audio...');
+  161 |                 this.connect();
+  162 |             }
+  163 |             return;
+  164 |         }
+  165 | 
+  166 |         this.ws.send(chunk);
+  167 |     }
+  168 | 
+  169 |     public finalize(): void {
+  170 |         if (!this.isActive || !this.ws || !this.configSent) return;
+  171 | 
+  172 |         if (this.ws.readyState === WebSocket.OPEN) {
+  173 |             try {
+  174 |                 this.ws.send(JSON.stringify({ type: 'finalize' }));
+  175 |                 console.log('[SonioxStreaming] Sent manual finalize message');
+  176 |             } catch (err) {
+  177 |                 console.error('[SonioxStreaming] Failed to send finalize:', err);
+  178 |             }
+  179 |         }
+  180 |     }
+  181 | 
+  182 |     // =========================================================================
+  183 |     // WebSocket Connection
+  184 |     // =========================================================================
+  185 | 
+  186 |     private connect(): void {
+  187 |         if (this.isConnecting) return;
+  188 |         this.isConnecting = true;
+  189 |         
+  190 |         console.log(`[SonioxStreaming] Connecting (rate=${this.sampleRate}, ch=${this.numChannels})...`);
+  191 | 
+  192 |         this.configSent = false;
+  193 |         // streamingStttWsOptions: forces IPv4-only DNS lookup (sidesteps Node's
+  194 |         // macOS dual-stack ENOTFOUND on IPv4-only CNAME chains) and caps the
+  195 |         // TLS+upgrade handshake at 15s. See dnsHelpers.ts.
+  196 |         this.ws = new WebSocket(SONIOX_WEBSOCKET_URL, streamingStttWsOptions() as any);
+  197 | 
+  198 |         this.ws.on('open', () => {
+  199 |             // Guard: stop() may have been called while the WS handshake was in flight.
+  200 |             // shouldReconnect is set to false by stop() before ws is nulled, so it's a
+  201 |             // reliable signal that we should abort here without crashing.
+  202 |             if (!this.shouldReconnect || !this.isActive) {
+  203 |                 this.ws?.close();
+  204 |                 this.ws = null;
+  205 |                 this.isConnecting = false;
+  206 |                 return;
+  207 |             }
+  208 | 
+  209 |             this.reconnectAttempts = 0;
+  210 |             console.log('[SonioxStreaming] Connected, sending config...');
+  211 | 
+  212 |             // Send initial configuration as first message
+  213 |             const config: any = {
+  214 |                 api_key: this.apiKey,
+  215 |                 model: 'stt-rt-v4',
+  216 |                 audio_format: 'pcm_s16le',
+  217 |                 sample_rate: this.sampleRate,
+  218 |                 num_channels: this.numChannels,
+  219 |                 enable_language_identification: true,
+  220 |                 enable_endpoint_detection: true,
+  221 |             };
+  222 | 
+  223 |             if (this.languageCode) {
+  224 |                 config.language_hints = [this.languageCode];
+  225 |             }
+  226 | 
+  227 |             try {
+  228 |                 // Use ?. (not !) — stop() could theoretically null this.ws between the
+  229 |                 // guard above and this send, though the event loop makes it unlikely.
+  230 |                 this.ws?.send(JSON.stringify(config));
+  231 |                 this.configSent = true;
+  232 |                 this.isConnecting = false;
+  233 |                 console.log('[SonioxStreaming] Config sent');
+  234 | 
+  235 |                 // Flush buffer after config is sent
+  236 |                 while (this.buffer.length > 0) {
+  237 |                     const chunk = this.buffer.shift();
+  238 |                     if (chunk && this.ws?.readyState === WebSocket.OPEN) {
+  239 |                         this.ws.send(chunk);
+  240 |                     }
+  241 |                 }
+  242 |             } catch (err) {
+  243 |                 console.error('[SonioxStreaming] Failed to send config:', err);
+  244 |                 this.isConnecting = false;
+  245 |             }
+  246 | 
+  247 |             // Start keep-alive pings
+  248 |             this.startKeepAlive();
+  249 |         });
+  250 | 
+  251 |         this.ws.on('message', (data: WebSocket.Data) => {
+  252 |             try {
+  253 |                 const msg = JSON.parse(data.toString());
+  254 | 
+  255 |                 // Error from server
+  256 |                 if (msg.error_code) {
+  257 |                     console.error(`[SonioxStreaming] Server error: ${msg.error_code} - ${msg.error_message}`);
+  258 |                     this.emit('error', new Error(`Soniox: ${msg.error_code} - ${msg.error_message}`));
+  259 |                     return;
+  260 |                 }
+  261 | 
+  262 |                 // Parse tokens from response
+  263 |                 const tokens = msg.tokens;
+  264 |                 if (!tokens || !Array.isArray(tokens) || tokens.length === 0) return;
+  265 | 
+  266 |                 let currentFinalText = '';
+  267 |                 let nonFinalText = '';
+  268 | 
+  269 |                 for (const token of tokens) {
+  270 |                     if (!token.text) continue;
+  271 | 
+  272 |                     if (token.text === '<fin>') {
+  273 |                         console.log('[SonioxStreaming] Received <fin> manual finalization marker');
+  274 |                         continue;
+  275 |                     }
+  276 | 
+  277 |                     if (token.text === '<end>') {
+  278 |                         console.log('[SonioxStreaming] Received <end> endpoint detection marker');
+  279 |                         continue;
+  280 |                     }
+  281 | 
+  282 |                     if (token.is_final) {
+  283 |                         currentFinalText += token.text;
+  284 |                     } else {
+  285 |                         nonFinalText += token.text;
+  286 |                     }
+  287 |                 }
+  288 | 
+  289 |                 // 1. Emit final tokens immediately
+  290 |                 if (currentFinalText) {
+  291 |                     this.emit('transcript', {
+  292 |                         text: currentFinalText,
+  293 |                         isFinal: true,
+  294 |                         confidence: 1.0,
+  295 |                     });
+  296 |                 }
+  297 | 
+  298 |                 // 2. Emit non-final tokens as interim (live preview)
+  299 |                 if (nonFinalText) {
+  300 |                     this.emit('transcript', {
+  301 |                         text: nonFinalText,
+  302 |                         isFinal: false,
+  303 |                         confidence: 1.0,
+  304 |                     });
+  305 |                 }
+  306 | 
+  307 |                 // Session finished
+  308 |                 if (msg.finished) {
+  309 |                     console.log('[SonioxStreaming] Session finished');
+  310 |                     // We don't stop entirely, just clear WS so it can lazily reconnect on next audio
+  311 |                     if (this.ws) {
+  312 |                         this.ws.close();
+  313 |                         this.ws = null;
+  314 |                         this.configSent = false;
+  315 |                     }
+  316 |                 }
+  317 |             } catch (err) {
+  318 |                 console.error('[SonioxStreaming] Parse error:', err);
+  319 |             }
+  320 |         });
+  321 | 
+  322 |         this.ws.on('error', (err: Error) => {
+  323 |             console.error('[SonioxStreaming] WebSocket error:', err.message);
+  324 |             this.emit('error', err);
+  325 |         });
+  326 | 
+  327 |         this.ws.on('close', (code: number, reason: Buffer) => {
+  328 |             // Null out the ws reference immediately to prevent stale reuse
+  329 |             this.ws = null;
+  330 |             this.isConnecting = false;
+  331 |             this.configSent = false;
+  332 |             this.clearKeepAlive();
+  333 |             console.log(`[SonioxStreaming] Closed (code=${code}, reason=${reason.toString()})`);
+  334 | 
+  335 |             // Auto-reconnect on unexpected close
+  336 |             if (this.shouldReconnect && code !== 1000) {
+  337 |                 this.scheduleReconnect();
+  338 |             } else {
+  339 |                 // If not reconnecting, mark session as truly inactive
+  340 |                 this.isActive = false;
+  341 |             }
+  342 |         });
+  343 |     }
+  344 | 
+  345 |     // =========================================================================
+  346 |     // Reconnection
+  347 |     // =========================================================================
+  348 | 
+  349 |     private scheduleReconnect(): void {
+  350 |         if (!this.shouldReconnect) return;
+  351 | 
+  352 |         if (this.reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) {
+  353 |             console.error(`[SonioxStreaming] Max reconnect attempts (${RECONNECT_MAX_ATTEMPTS}) reached — giving up`);
+  354 |             // Latch off the reconnect path so write()'s lazy-connect (line 159)
+  355 |             // cannot resurrect the storm on the next audio chunk. start() resets
+  356 |             // shouldReconnect=true so a user-triggered restart still works.
+  357 |             this.shouldReconnect = false;
+  358 |             this.emit('error', new Error('SonioxStreamingSTT: max reconnect attempts exceeded'));
+  359 |             return;
+  360 |         }
+  361 | 
+  362 |         const delay = Math.min(
+  363 |             RECONNECT_BASE_DELAY_MS * Math.pow(2, this.reconnectAttempts),
+  364 |             RECONNECT_MAX_DELAY_MS
+  365 |         );
+  366 |         this.reconnectAttempts++;
+  367 | 
+  368 |         console.log(`[SonioxStreaming] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS})...`);
+  369 | 
+  370 |         this.reconnectTimer = setTimeout(() => {
+  371 |             this.reconnectTimer = null;
+  372 |             if (this.shouldReconnect) {
+  373 |                 this.connect();
+  374 |             }
+  375 |         }, delay);
+  376 |     }
+  377 | 
+  378 |     // =========================================================================
+  379 |     // Keep-alive
+  380 |     // =========================================================================
+  381 | 
+  382 |     private startKeepAlive(): void {
+  383 |         this.clearKeepAlive();
+  384 |         this.keepAliveTimer = setInterval(() => {
+  385 |             if (this.ws?.readyState === WebSocket.OPEN) {
+  386 |                 try {
+  387 |                     this.ws.ping();
+  388 |                 } catch {
+  389 |                     // Ignore errors
+  390 |                 }
+  391 |             }
+  392 |         }, KEEPALIVE_INTERVAL_MS);
+  393 |     }
+  394 | 
+  395 |     private clearKeepAlive(): void {
+  396 |         if (this.keepAliveTimer) {
+  397 |             clearInterval(this.keepAliveTimer);
+  398 |             this.keepAliveTimer = null;
+  399 |         }
+  400 |     }
+  401 | 
+  402 |     private clearTimers(): void {
+  403 |         this.clearKeepAlive();
+  404 |         if (this.reconnectTimer) {
+  405 |             clearTimeout(this.reconnectTimer);
+  406 |             this.reconnectTimer = null;
+  407 |         }
+  408 |     }
+  409 | }
+
+===== FILE: electron_backup_safe/audio/SystemAudioCapture.ts | total lines: 244 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import { loadNativeModule } from './nativeModuleLoader';
+    3 | 
+    4 | // RustAudioCapture is the native Rust class (napi-rs) that captures system audio.
+    5 | // May be null if the .node binary isn't available — constructor logs an error in that case.
+    6 | const NativeModule: any = loadNativeModule();
+    7 | const { SystemAudioCapture: RustAudioCapture } = NativeModule || {};
+    8 | 
+    9 | export class SystemAudioCapture extends EventEmitter {
+   10 |     private isRecording: boolean = false;
+   11 |     private deviceId: string | null = null;
+   12 |     private detectedSampleRate: number = 48000;
+   13 |     private monitor: any = null;
+   14 |     private chunkCount: number = 0;
+   15 |     private sampleRatePollTimers: NodeJS.Timeout[] = [];
+   16 | 
+   17 |     // Audio chunk buffering: accumulate small native chunks and emit at ~100ms
+   18 |     // intervals to reduce event-loop pressure.
+   19 |     private _chunkBuffer: Buffer[] = [];
+   20 |     private static readonly BUFFER_INTERVAL_MS = 100;
+   21 |     private static readonly BUFFER_MAX_BYTES = 48000 * 2 * 2; // ~100ms at 48kHz 16-bit stereo
+   22 |     private _flushTimer: ReturnType<typeof setInterval> | null = null;
+   23 | 
+   24 |     constructor(deviceId?: string | null) {
+   25 |         super();
+   26 |         this.deviceId = deviceId || null;
+   27 |         if (!RustAudioCapture) {
+   28 |             console.error('[SystemAudioCapture] Rust class implementation not found.');
+   29 |         } else {
+   30 |             // LAZY INIT: Don't create native monitor here - it causes 1-second audio mute + quality drop
+   31 |             // The monitor will be created in start() when the meeting actually begins
+   32 |             console.log(`[SystemAudioCapture] Initialized (lazy). Device ID: ${this.deviceId || 'default'}`);
+   33 |         }
+   34 |     }
+   35 | 
+   36 |     public getSampleRate(): number {
+   37 |         if (this.monitor) {
+   38 |             // NAPI-RS V3 auto-converts Rust snake_case to camelCase
+   39 |             if (typeof this.monitor.getSampleRate === 'function') {
+   40 |                 const nativeRate = this.monitor.getSampleRate();
+   41 |                 if (nativeRate !== this.detectedSampleRate) {
+   42 |                     console.log(`[SystemAudioCapture] Real native rate: ${nativeRate}`);
+   43 |                     this.detectedSampleRate = nativeRate;
+   44 |                 }
+   45 |                 return nativeRate;
+   46 |             } else if (typeof this.monitor.get_sample_rate === 'function') {
+   47 |                 const nativeRate = this.monitor.get_sample_rate();
+   48 |                 if (nativeRate !== this.detectedSampleRate) {
+   49 |                     console.log(`[SystemAudioCapture] Real native rate: ${nativeRate}`);
+   50 |                     this.detectedSampleRate = nativeRate;
+   51 |                 }
+   52 |                 return nativeRate;
+   53 |             }
+   54 |         }
+   55 |         return this.detectedSampleRate;
+   56 |     }
+   57 | 
+   58 |     // Flush accumulated buffer and emit a single aggregated chunk.
+   59 |     private _flushBuffer(): void {
+   60 |         if (this._chunkBuffer.length === 0) return;
+   61 |         const aggregated = Buffer.concat(this._chunkBuffer);
+   62 |         this._chunkBuffer = [];
+   63 |         this.chunkCount++;
+   64 |         if (this.chunkCount <= 3 || this.chunkCount % 50 === 0) {
+   65 |             console.log(`[SystemAudioCapture] Chunk #${this.chunkCount}: ${aggregated.length} bytes (aggregated)`);
+   66 |         }
+   67 |         // PERF: napi-rs already returns an owned Node Buffer from Rust's
+   68 |         // Buffer::from(bytes). The previous `Buffer.from(chunk)` was a
+   69 |         // redundant ~1.9KB copy per chunk × 50/sec = ~95KB/sec of GC pressure.
+   70 |         // Downstream (googleSTT.write) does not mutate the buffer.
+   71 |         this.emit('data', aggregated);
+   72 |     }
+   73 | 
+   74 |     /**
+   75 |      * Start capturing audio
+   76 |      */
+   77 |     public start(): void {
+   78 |         if (this.isRecording) return;
+   79 | 
+   80 |         if (!RustAudioCapture) {
+   81 |             console.error('[SystemAudioCapture] Cannot start: Rust module missing');
+   82 |             return;
+   83 |         }
+   84 | 
+   85 |         // LAZY INIT: Create monitor here when meeting starts (not in constructor)
+   86 |         // This prevents the 1-second audio mute + quality drop at app launch
+   87 |         if (!this.monitor) {
+   88 |             console.log('[SystemAudioCapture] Creating native monitor (lazy init)...');
+   89 |             try {
+   90 |                 this.monitor = new RustAudioCapture(this.deviceId);
+   91 |             } catch (e) {
+   92 |                 console.error('[SystemAudioCapture] Failed to create native monitor:', e);
+   93 |                 this.emit('error', e);
+   94 |                 return;
+   95 |             }
+   96 |         }
+   97 | 
+   98 |         try {
+   99 |             console.log('[SystemAudioCapture] Starting native capture...');
+  100 |             this.chunkCount = 0;
+  101 |             this._chunkBuffer = [];
+  102 | 
+  103 |             this.isRecording = true; // Set BEFORE start() to prevent re-entrant calls
+  104 | 
+  105 |             // Start periodic flush timer for audio chunk aggregation.
+  106 |             this._flushTimer = setInterval(() => {
+  107 |                 this._flushBuffer();
+  108 |             }, SystemAudioCapture.BUFFER_INTERVAL_MS);
+  109 | 
+  110 |             this.monitor.start((err: Error | null, chunk: Buffer) => {
+  111 |                 // napi v3 ThreadsafeFunction passes (err, arg) format
+  112 |                 if (err) {
+  113 |                     console.error('[SystemAudioCapture] Callback error:', err);
+  114 |                     this.isRecording = false; // Allow recovery via restart
+  115 |                     this.emit('error', err);
+  116 |                     return;
+  117 |                 }
+  118 |                 if (chunk && chunk.length > 0) {
+  119 |                     // POST-STOP GUARD: stop() defers the native monitor.stop() to
+  120 |                     // setImmediate, so during that brief window the Rust DSP thread
+  121 |                     // is still running and may invoke this callback. Drop chunks at
+  122 |                     // the JS boundary so STT.finalize() can see "end of audio" and
+  123 |                     // emit trailing finals deterministically.
+  124 |                     if (!this.isRecording) return;
+  125 | 
+  126 |                     // Buffer the chunk for aggregated emission.
+  127 |                     this._chunkBuffer.push(chunk);
+  128 | 
+  129 |                     // Size-based early flush.
+  130 |                     if (this._chunkBuffer.length > 1) {
+  131 |                         const totalBytes = this._chunkBuffer.reduce((acc, b) => acc + b.length, 0);
+  132 |                         if (totalBytes >= SystemAudioCapture.BUFFER_MAX_BYTES) {
+  133 |                             this._flushBuffer();
+  134 |                         }
+  135 |                     }
+  136 |                 }
+  137 |             }, (err: Error | null, _ended: boolean) => {
+  138 |                 // Speech-ended callback from Rust SilenceSuppressor.
+  139 |                 // _ended is always `true` when fired (Rust only invokes on speech→silence transition).
+  140 |                 if (err) {
+  141 |                     console.error('[SystemAudioCapture] Speech ended callback error:', err);
+  142 |                     return;
+  143 |                 }
+  144 |                 this.emit('speech_ended');
+  145 |             });
+  146 | 
+  147 |             // getSampleRate MUST be called AFTER start() — background init updates
+  148 |             // the atomic once SCK/CoreAudio initialises (~5-7s). Reading before start()
+  149 |             // always returns the constructor default (48000), not the real hardware rate.
+  150 |             // Fetch real sample rate as soon as monitor starts
+  151 |             if (typeof this.monitor.getSampleRate === 'function' || typeof this.monitor.get_sample_rate === 'function') {
+  152 |                 const pollRate = () => {
+  153 |                     const rate = typeof this.monitor?.getSampleRate === 'function' 
+  154 |                         ? this.monitor.getSampleRate() 
+  155 |                         : this.monitor?.get_sample_rate?.();
+  156 |                     if (rate && rate !== this.detectedSampleRate) {
+  157 |                         this.detectedSampleRate = rate;
+  158 |                         console.log(`[SystemAudioCapture] Detected sample rate: ${rate}Hz`);
+  159 |                         this.emit('sample_rate_changed', rate);
+  160 |                     }
+  161 |                 };
+  162 |                 
+  163 |                 // Poll quickly initially, then once after SCK is likely fully initialized.
+  164 |                 // Store timer IDs so stop() can cancel them if called before they fire —
+  165 |                 // prevents a stale poll from reading a null or re-created monitor instance.
+  166 |                 this.sampleRatePollTimers.push(setTimeout(pollRate, 1000));
+  167 |                 this.sampleRatePollTimers.push(setTimeout(pollRate, 8000));
+  168 |             }
+  169 | 
+  170 |             this.emit('start');
+  171 |         } catch (error) {
+  172 |             console.error('[SystemAudioCapture] Failed to start:', error);
+  173 |             this.isRecording = false;
+  174 |             this.monitor = null; // Force recreation on next start() — device may have changed
+  175 |             this.emit('error', error);
+  176 |         }
+  177 |     }
+  178 | 
+  179 |     /**
+  180 |      * Stop capturing.
+  181 |      *
+  182 |      * PERF: The native `monitor.stop()` is a synchronous Rust call that waits for
+  183 |      * the DSP thread to join AND tears down platform audio handles (CoreAudio
+  184 |      * Tap / SCK / WASAPI). On Windows this can block 100–300ms. We flip
+  185 |      * `isRecording = false` synchronously so the rest of the JS world sees the
+  186 |      * stopped state immediately, then run the native stop on the next tick of
+  187 |      * the libuv event loop. The Electron main process returns to the IPC caller
+  188 |      * (renderer's "Stop" button) without waiting on the native teardown.
+  189 |      *
+  190 |      * Safety: once `isRecording = false`, no more `'data'` events will be wired
+  191 |      * (the JS-side guard short-circuits) and the native callback is a no-op
+  192 |      * after the Rust side flips its own atomic. So deferring the native stop is
+  193 |      * race-free with respect to this object's external contract.
+  194 |      */
+  195 |     public stop(): void {
+  196 |         if (!this.isRecording) return;
+  197 | 
+  198 |         // Cancel pending sample-rate polls before nulling the monitor to prevent
+  199 |         // stale timers from reading a null or re-created monitor on the next start().
+  200 |         for (const t of this.sampleRatePollTimers) clearTimeout(t);
+  201 |         this.sampleRatePollTimers = [];
+  202 | 
+  203 |         // Flush any remaining buffered audio before stopping.
+  204 |         if (this._flushTimer) {
+  205 |             clearInterval(this._flushTimer);
+  206 |             this._flushTimer = null;
+  207 |         }
+  208 |         this._flushBuffer();
+  209 |         this._chunkBuffer = [];
+  210 | 
+  211 |         console.log('[SystemAudioCapture] Stopping capture (deferred native teardown)...');
+  212 |         this.isRecording = false;
+  213 |         const monitor = this.monitor;
+  214 |         // Defer the blocking native call. setImmediate runs after the current
+  215 |         // poll iteration completes, which is enough to release the Electron main
+  216 |         // thread back to the IPC caller before the native teardown begins.
+  217 |         setImmediate(() => {
+  218 |             try {
+  219 |                 monitor?.stop();
+  220 |             } catch (e) {
+  221 |                 console.error('[SystemAudioCapture] Error stopping (deferred):', e);
+  222 |             }
+  223 |         });
+  224 |         this.emit('stop');
+  225 |     }
+  226 | 
+  227 |     /**
+  228 |      * Permanently dispose this instance.
+  229 |      * Stops capture, removes all event listeners, and releases the native monitor.
+  230 |      * After destroy(), do not reuse this instance.
+  231 |      */
+  232 |     public destroy(): void {
+  233 |         this.stop();
+  234 |         if (this._flushTimer) {
+  235 |             clearInterval(this._flushTimer);
+  236 |             this._flushTimer = null;
+  237 |         }
+  238 |         this._chunkBuffer = [];
+  239 |         // Clear listeners BEFORE nulling monitor. In-flight Rust callbacks (e.g., data
+  240 |         // or speech_ended delivered via napi scheduler) must not fire after disposal.
+  241 |         this.removeAllListeners();
+  242 |         this.monitor = null;
+  243 |     }
+  244 | }
+
+===== FILE: electron_backup_safe/audio/WebSpeechSTT.ts | total lines: 141 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import { BrowserWindow, ipcMain } from 'electron';
+    3 | import * as path from 'path';
+    4 | 
+    5 | // Maps hidden-window webContents id → WebSpeechSTT instance so the global
+    6 | // IPC handlers can route events to the correct instance (interviewer vs user).
+    7 | const instancesByContentsId = new Map<number, WebSpeechSTT>();
+    8 | 
+    9 | export class WebSpeechSTT extends EventEmitter {
+   10 |   private hiddenWindow: BrowserWindow | null = null;
+   11 |   private _isActive = false;
+   12 |   private label: string;
+   13 |   private languageCode = 'en-US';
+   14 |   private contentsId: number | null = null;
+   15 |   private static ipcReady = false;
+   16 | 
+   17 |   constructor(label?: string) {
+   18 |     super();
+   19 |     this.label = label || 'default';
+   20 |     if (!WebSpeechSTT.ipcReady) {
+   21 |       WebSpeechSTT.ipcReady = true;
+   22 |       WebSpeechSTT.registerGlobalIpcHandlers();
+   23 |     }
+   24 |   }
+   25 | 
+   26 |   private static registerGlobalIpcHandlers(): void {
+   27 |     ipcMain.on('web-speech-transcript', (event, data: { text: string; isFinal: boolean; confidence: number }) => {
+   28 |       const instance = instancesByContentsId.get(event.sender.id);
+   29 |       if (instance) {
+   30 |         instance.emit('transcript', { text: data.text, isFinal: data.isFinal, confidence: data.confidence ?? 0.5 });
+   31 |       }
+   32 |     });
+   33 | 
+   34 |     ipcMain.on('web-speech-error', (event, error: string) => {
+   35 |       const instance = instancesByContentsId.get(event.sender.id);
+   36 |       if (instance) {
+   37 |         instance.emit('error', new Error(error));
+   38 |       }
+   39 |     });
+   40 |   }
+   41 | 
+   42 |   start(): void {
+   43 |     if (this._isActive) return;
+   44 |     this._isActive = true;
+   45 |     this.createHiddenWindow();
+   46 |   }
+   47 | 
+   48 |   stop(): void {
+   49 |     this._isActive = false;
+   50 |     if (this.contentsId !== null) {
+   51 |       instancesByContentsId.delete(this.contentsId);
+   52 |       this.contentsId = null;
+   53 |     }
+   54 |     if (this.hiddenWindow && !this.hiddenWindow.isDestroyed()) {
+   55 |       this.hiddenWindow.webContents.executeJavaScript('window.speechRecognition?.stop()').catch(() => {});
+   56 |       this.hiddenWindow.close();
+   57 |     }
+   58 |     this.hiddenWindow = null;
+   59 |   }
+   60 | 
+   61 |   write(_chunk: Buffer): void {
+   62 |     // Web Speech API handles audio capture internally — no-op.
+   63 |   }
+   64 | 
+   65 |   setRecognitionLanguage(lang: string): void {
+   66 |     if (lang && lang !== 'auto') {
+   67 |       this.languageCode = lang;
+   68 |     }
+   69 |   }
+   70 | 
+   71 |   setSampleRate(_rate: number): void {
+   72 |     // Web Speech API handles resampling internally — no-op.
+   73 |   }
+   74 | 
+   75 |   setCredentials(_path: string): void {
+   76 |     // Web Speech API does not use credentials — no-op.
+   77 |   }
+   78 | 
+   79 |   private createHiddenWindow(): void {
+   80 |     const html = `<!DOCTYPE html>
+   81 | <html>
+   82 | <body>
+   83 | <script>
+   84 | const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+   85 | if (!SpeechRecognition) {
+   86 |   window.speechAPI.sendError('SpeechRecognition API not available in this browser');
+   87 |   return;
+   88 | }
+   89 | const recognition = new SpeechRecognition();
+   90 | recognition.continuous = true;
+   91 | recognition.interimResults = true;
+   92 | recognition.lang = '${this.languageCode}';
+   93 | recognition.onresult = (event) => {
+   94 |   for (let i = event.resultIndex; i < event.results.length; i++) {
+   95 |     const result = event.results[i];
+   96 |     window.speechAPI.sendTranscript({
+   97 |       text: result[0].transcript,
+   98 |       isFinal: result.isFinal,
+   99 |       confidence: result[0].confidence,
+  100 |     });
+  101 |   }
+  102 | };
+  103 | recognition.onerror = (event) => {
+  104 |   window.speechAPI.sendError(event.error);
+  105 | };
+  106 | recognition.onend = () => {
+  107 |   if (window.speechRecognitionRunning) {
+  108 |     recognition.start();
+  109 |   }
+  110 | };
+  111 | recognition.start();
+  112 | window.speechRecognition = recognition;
+  113 | window.speechRecognitionRunning = true;
+  114 | window.speechAPI.sendReady();
+  115 | </script>
+  116 | </body>
+  117 | </html>`;
+  118 | 
+  119 |     this.hiddenWindow = new BrowserWindow({
+  120 |       show: false,
+  121 |       webPreferences: {
+  122 |         nodeIntegration: false,
+  123 |         contextIsolation: true,
+  124 |         preload: path.join(__dirname, '..', 'speechPreload.js'),
+  125 |       },
+  126 |     });
+  127 | 
+  128 |     this.hiddenWindow.loadURL('data:text/html;charset=utf-8,' + encodeURIComponent(html));
+  129 | 
+  130 |     this.contentsId = this.hiddenWindow.webContents.id;
+  131 |     instancesByContentsId.set(this.contentsId, this);
+  132 | 
+  133 |     this.hiddenWindow.on('closed', () => {
+  134 |       if (this.contentsId !== null) {
+  135 |         instancesByContentsId.delete(this.contentsId);
+  136 |         this.contentsId = null;
+  137 |       }
+  138 |       this.hiddenWindow = null;
+  139 |     });
+  140 |   }
+  141 | }
+
+===== FILE: electron_backup_safe/audio/dnsHelpers.ts | total lines: 47 =====
+    1 | import dns from 'dns';
+    2 | 
+    3 | /**
+    4 |  * IPv4-only DNS resolver for STT WebSocket connections.
+    5 |  *
+    6 |  * Why this exists: on macOS, Node's default `getaddrinfo(AF_UNSPEC)` lookup on
+    7 |  * dual-stack hosts can return a hard `ENOTFOUND` for IPv4-only CNAME chains
+    8 |  * (e.g. api.natively.software → *.up.railway.app → 66.33.22.108) when the
+    9 |  * machine has a link-local IPv6 address (fe80::…) but no real v6 path.
+   10 |  * curl/libcurl handles this gracefully by falling back to v4; libuv on Darwin
+   11 |  * sometimes does not. Symptom: `nslookup` and `curl` resolve fine from the
+   12 |  * same machine, but every `new WebSocket('wss://…')` fires
+   13 |  * `error: getaddrinfo ENOTFOUND <host>` — never reaching the server, so
+   14 |  * transcripts never start.
+   15 |  *
+   16 |  * Forcing family=4 mirrors curl's effective behavior: skip IPv6 entirely.
+   17 |  * Streaming STT endpoints (Natively, ElevenLabs, Soniox, OpenAI Realtime) are
+   18 |  * effectively IPv4-only at the edge today, so we lose nothing by pinning the
+   19 |  * resolver here. If a vendor later moves to IPv6-only or v6-preferred, swap
+   20 |  * to family=0 (AF_UNSPEC) with a custom v6→v4 fallback.
+   21 |  */
+   22 | export const ipv4OnlyLookup = (hostname: string, options: any, callback?: any): void => {
+   23 |     if (typeof options === 'function') {
+   24 |         callback = options;
+   25 |         options = {};
+   26 |     }
+   27 |     dns.lookup(hostname, { ...options, family: 4 }, callback);
+   28 | };
+   29 | 
+   30 | /**
+   31 |  * Standard `ws` options for every streaming-STT WebSocket. Adds:
+   32 |  *   - lookup: ipv4OnlyLookup        (avoids the macOS dual-stack ENOTFOUND)
+   33 |  *   - family: 4                     (defense-in-depth — `ws` forwards this to
+   34 |  *                                    https.request → tls.connect)
+   35 |  *   - handshakeTimeout: 15000       (caps how long we wait for the TLS+upgrade
+   36 |  *                                    handshake before giving up; without this
+   37 |  *                                    a stuck handshake hangs on the kernel TCP
+   38 |  *                                    keepalive timer, which can be minutes)
+   39 |  */
+   40 | export function streamingStttWsOptions(extra?: Record<string, unknown>): Record<string, unknown> {
+   41 |     return {
+   42 |         lookup: ipv4OnlyLookup,
+   43 |         family: 4,
+   44 |         handshakeTimeout: 15_000,
+   45 |         ...(extra || {}),
+   46 |     };
+   47 | }
+
+===== FILE: electron_backup_safe/audio/nativeModuleLoader.ts | total lines: 248 =====
+    1 | import path from 'path';
+    2 | 
+    3 | export interface AudioDeviceInfo {
+    4 |   id: string;
+    5 |   name: string;
+    6 | }
+    7 | 
+    8 | export interface NativeModule {
+    9 |   getHardwareId(): string;
+   10 |   verifyGumroadKey(licenseKey: string): Promise<string>;
+   11 |   // Dodo Payments — all three require a binary rebuild (cargo build --release)
+   12 |   // They are optional (?) so the module loads even with a stale binary.
+   13 |   verifyDodoKey?: (licenseKey: string, deviceLabel: string) => Promise<string>;
+   14 |   validateDodoKey?: (licenseKey: string) => Promise<string>;
+   15 |   deactivateDodoKey?: (licenseKey: string, instanceId: string) => Promise<string>;
+   16 |   getInputDevices(): Array<AudioDeviceInfo>;
+   17 |   getOutputDevices(): Array<AudioDeviceInfo>;
+   18 |   // Default-output device id for the system default route. Optional because
+   19 |   // existing shipped binaries don't have it — main.ts checks `typeof` before
+   20 |   // calling. Requires a binary rebuild (cargo build --release).
+   21 |   getDefaultOutputDeviceId?: () => string;
+   22 |   // macOS-only: apply NSPanel-nonactivating + becomesKeyOnlyIfNeeded +
+   23 |   // hidesOnDeactivate=NO + the right collectionBehavior on the overlay
+   24 |   // window so clicks/keystrokes don't activate Natively (foreground app
+   25 |   // keeps key state in dock/menu bar/screen-share). Requires a binary
+   26 |   // rebuild — WindowHelper checks `typeof` and degrades to plain panel
+   27 |   // type if missing. Caller passes BrowserWindow.getNativeWindowHandle().
+   28 |   applyStealthToWindow?: (handle: Buffer, enable: boolean) => void;
+   29 |   // macOS-only: Accessibility permission gate for CGEventTap. Returns
+   30 |   // true if the process is currently trusted; false otherwise. Cheap;
+   31 |   // safe to poll to drive UI state.
+   32 |   isAccessibilityGranted?: () => boolean;
+   33 |   // macOS-only: CGEventTap-backed stealth keyboard interception.
+   34 |   // Engaged by StealthKeyboardManager; the foreground app does NOT
+   35 |   // receive any keystroke while the tap is active. Optional: requires
+   36 |   // binary rebuild AND Accessibility permission at runtime.
+   37 |   StealthKeyboardTap?: new () => {
+   38 |     start(callback: (err: Error | null, ev: CapturedKey) => void): boolean;
+   39 |     stop(): void;
+   40 |     readonly isActive: boolean;
+   41 |   };
+   42 |   SystemAudioCapture: new (deviceId?: string | null) => {
+   43 |     getSampleRate(): number;
+   44 |     start(callback: (...args: any[]) => any, onSpeechEnded?: (...args: any[]) => any): void;
+   45 |     stop(): void;
+   46 |   };
+   47 |   MicrophoneCapture: new (deviceId?: string | null) => {
+   48 |     getSampleRate(): number;
+   49 |     start(callback: (...args: any[]) => any, onSpeechEnded?: (...args: any[]) => any): void;
+   50 |     stop(): void;
+   51 |   };
+   52 | }
+   53 | 
+   54 | /** Mirrors native-module/src/keyboard_tap.rs CapturedKey. */
+   55 | export interface CapturedKey {
+   56 |   keyCode: number;
+   57 |   chars: string;
+   58 |   flags: number;
+   59 |   isKeyDown: boolean;
+   60 | }
+   61 | 
+   62 | // Hard-required: crash the module load if any of these are missing.
+   63 | // These exist in the ORIGINAL binary (pre-Dodo build).
+   64 | const REQUIRED_METHODS = ['getHardwareId', 'verifyGumroadKey', 'getInputDevices', 'getOutputDevices'];
+   65 | const REQUIRED_CONSTRUCTORS = ['SystemAudioCapture', 'MicrophoneCapture'];
+   66 | // Soft-required: warn (do NOT crash) if missing.
+   67 | // All three Dodo functions require a binary rebuild (cargo build --release).
+   68 | // LicenseManager checks these individually with optional chaining (?.) and
+   69 | // degrades gracefully: falls through to Gumroad if verifyDodoKey is missing,
+   70 | // skips revocation check if validateDodoKey is missing,
+   71 | // skips server deactivation if deactivateDodoKey is missing.
+   72 | const SOFT_REQUIRED_METHODS = ['verifyDodoKey', 'validateDodoKey', 'deactivateDodoKey'];
+   73 | 
+   74 | /**
+   75 |  * Validates that a loaded native module conforms to the NativeModule interface.
+   76 |  * Throws immediately if any required method or constructor is missing,
+   77 |  * or if the functional smoke-test fails (which catches asar-stub false-pass).
+   78 |  */
+   79 | function validateNativeModule(mod: any): asserts mod is NativeModule {
+   80 |     // Hard-required: any missing function here aborts the entire module load.
+   81 |     for (const fn of REQUIRED_METHODS) {
+   82 |         if (typeof mod[fn] !== 'function') {
+   83 |             throw new Error(`NativeModule: missing or invalid method "${fn}" (expected function, got ${typeof mod[fn]})`);
+   84 |         }
+   85 |     }
+   86 |     for (const cls of REQUIRED_CONSTRUCTORS) {
+   87 |         if (typeof mod[cls] !== 'function') {
+   88 |             throw new Error(`NativeModule: missing or invalid constructor "${cls}" (expected constructor, got ${typeof mod[cls]})`);
+   89 |         }
+   90 |     }
+   91 | 
+   92 |     // Soft-required: warn, but do NOT crash.
+   93 |     // These are newly-added Dodo functions that require a binary rebuild (cargo build).
+   94 |     // The app remains fully functional for audio and Gumroad; only Dodo validate/deactivate
+   95 |     // will be unavailable until the next build ships the new binary.
+   96 |     for (const fn of SOFT_REQUIRED_METHODS) {
+   97 |         if (typeof mod[fn] !== 'function') {
+   98 |             console.warn(
+   99 |                 `[nativeModuleLoader] WARNING: optional method "${fn}" not found in binary — ` +
+  100 |                 `Dodo license validation/deactivation will be unavailable until binary is rebuilt.`
+  101 |             );
+  102 |         }
+  103 |     }
+  104 | 
+  105 |     // Functional smoke-test: actually call a cheap synchronous native function.
+  106 |     // This catches the Electron asar-stub false-pass: the JS index.js stub
+  107 |     // exports all the right names (passing the checks above) but its internal
+  108 |     // require('./index.*.node') fails silently when run from inside the sealed
+  109 |     // asar. Calling getInputDevices() forces a real native ABI call.
+  110 |     //
+  111 |     // NOTE: The guard MUST be separate from the try/catch that wraps the call.
+  112 |     // Placing the throw INSIDE the try means our own error gets caught by the
+  113 |     // same catch block, producing a double-wrapped message and losing the stack.
+  114 |     let result: unknown;
+  115 |     try {
+  116 |         result = mod.getInputDevices();
+  117 |     } catch (e: unknown) {
+  118 |         const msg = e instanceof Error ? e.message : String(e);
+  119 |         throw new Error(`NativeModule: functional smoke-test threw (${msg}) — likely loaded asar stub instead of real binary`);
+  120 |     }
+  121 |     // Guard is OUTSIDE the try block so our throw propagates cleanly.
+  122 |     if (!Array.isArray(result)) {
+  123 |         throw new Error(
+  124 |             `NativeModule: getInputDevices() returned ${typeof result} instead of Array` +
+  125 |             ` — likely loaded asar stub instead of real binary`
+  126 |         );
+  127 |     }
+  128 | }
+  129 | 
+  130 | /**
+  131 |  * Maps platform+arch to the NAPI-RS compiled binary name.
+  132 |  * These filenames are produced by \`npx napi build\` in native-module/.
+  133 |  * Naming convention: index.<platform>-<arch>-<abi>.node
+  134 |  */
+  135 | function getNativeBinaryName(): string {
+  136 |     const { platform, arch } = process;
+  137 |     const map: Record<string, Record<string, string>> = {
+  138 |         win32:  {
+  139 |             x64:   'index.win32-x64-msvc.node',
+  140 |             ia32:  'index.win32-ia32-msvc.node',
+  141 |             arm64: 'index.win32-arm64-msvc.node',
+  142 |         },
+  143 |         darwin: { x64: 'index.darwin-x64.node', arm64: 'index.darwin-arm64.node' },
+  144 |         linux:  { x64: 'index.linux-x64-gnu.node', arm64: 'index.linux-arm64-gnu.node' },
+  145 |     };
+  146 |     return map[platform]?.[arch] ?? `index.${platform}-${arch}.node`;
+  147 | }
+  148 | 
+  149 | // undefined = not yet attempted, null = attempted but failed, object = loaded
+  150 | let cached: NativeModule | null | undefined = undefined;
+  151 | 
+  152 | /**
+  153 |  * Loads the Rust native module directly from the .node binary file.
+  154 |  *
+  155 |  * We bypass `require('natively-audio')` intentionally. That approach relied on
+  156 |  * npm creating a symlink from node_modules/natively-audio -> native-module/,
+  157 |  * which breaks on Windows (Git Bash produces POSIX-style symlinks that Node
+  158 |  * can't resolve). Loading the .node file directly avoids npm entirely.
+  159 |  *
+  160 |  * IMPORTANT: `app` is imported inside this function (not at module top-level)
+  161 |  * so this module is safe to import from renderer processes, workers, and tests.
+  162 |  *
+  163 |  * Candidate paths are tried in this order:
+  164 |  *   1. Production/electron:dev — app.asar.unpacked/ via process.resourcesPath.
+  165 |  *      This MUST be first: in a packaged app, app.getAppPath() returns the
+  166 |  *      sealed app.asar archive. Requiring a path inside app.asar causes
+  167 |  *      Electron's fs interceptor to serve the JS index.js stub (not the native
+  168 |  *      binary), which exports the right names but cannot dlopen the real ABI.
+  169 |  *   2. Development — app.getAppPath() returns the raw project root.
+  170 |  *   3. Development fallback — one level up if launched from a subdirectory.
+  171 |  *
+  172 |  * The function returns null on failure rather than throwing, so the app
+  173 |  * degrades gracefully (audio device enumeration returns empty arrays).
+  174 |  */
+  175 | export function loadNativeModule(): NativeModule | null {
+  176 |     if (cached !== undefined) return cached;
+  177 | 
+  178 |     // Lazily import app to avoid "Cannot use require of electron module" errors
+  179 |     // when this module is accidentally imported in a renderer or worker context.
+  180 |     let appPath: string;
+  181 |     let isDev = false;
+  182 |     let verboseLogging = false;
+  183 |     try {
+  184 |         // eslint-disable-next-line @typescript-eslint/no-var-requires
+  185 |         const { app } = require('electron') as typeof import('electron');
+  186 |         appPath = app.getAppPath();
+  187 |         // Match the isDev predicate used in WindowHelper.ts: BOTH
+  188 |         // NODE_ENV=development AND !app.isPackaged are required.
+  189 |         isDev = process.env.NODE_ENV === 'development' && !app.isPackaged;
+  190 |     } catch (e) {
+  191 |         console.error('[nativeModuleLoader] app.getAppPath() not available:', e);
+  192 |         cached = null;
+  193 |         return null;
+  194 |     }
+  195 | 
+  196 |     // Honor the verboseLogging setting when available. SettingsManager throws
+  197 |     // if accessed before app.whenReady() — wrap in a try/catch so this loader
+  198 |     // remains safe to invoke during early boot.
+  199 |     try {
+  200 |         // eslint-disable-next-line @typescript-eslint/no-var-requires
+  201 |         const { SettingsManager } = require('../services/SettingsManager');
+  202 |         verboseLogging = !!SettingsManager.getInstance().get('verboseLogging');
+  203 |     } catch {
+  204 |         // Settings unavailable — default to quiet logging.
+  205 |     }
+  206 | 
+  207 |     const binary = getNativeBinaryName();
+  208 | 
+  209 |     const packagedPath = process.resourcesPath
+  210 |         ? path.join(process.resourcesPath, 'app.asar.unpacked', 'native-module', binary)
+  211 |         : null;
+  212 |     const devPath = path.join(appPath, 'native-module', binary);
+  213 |     const devFallbackPath = path.join(appPath, '..', 'native-module', binary);
+  214 | 
+  215 |     // In dev, the packaged path never exists; trying it first produces a
+  216 |     // scary-looking "Cannot find module" + Require stack on every boot.
+  217 |     // Order the dev paths first when running unpacked so the happy path
+  218 |     // logs nothing alarming. In packaged builds the asar.unpacked path
+  219 |     // MUST be tried first — see the comment block above on why.
+  220 |     const candidates: string[] = isDev
+  221 |         ? [devPath, devFallbackPath, ...(packagedPath ? [packagedPath] : [])]
+  222 |         : [...(packagedPath ? [packagedPath] : []), devPath, devFallbackPath];
+  223 | 
+  224 |     for (const filePath of candidates) {
+  225 |         try {
+  226 |             const mod = require(filePath);
+  227 |             validateNativeModule(mod);
+  228 |             cached = mod;
+  229 |             if (verboseLogging) {
+  230 |                 console.log(`[nativeModuleLoader] Loaded ${binary} from: ${filePath}`);
+  231 |             }
+  232 |             return cached;
+  233 |         } catch (err: unknown) {
+  234 |             // First-attempt failures are expected in dev (packaged path missing)
+  235 |             // and harmless — only log a one-liner at debug level. The final
+  236 |             // "failed to load from all paths" error below still fires loudly
+  237 |             // if every candidate fails.
+  238 |             const msg = err instanceof Error ? err.message : String(err);
+  239 |             if (verboseLogging) {
+  240 |                 console.warn(`[nativeModuleLoader] Could not load from ${filePath}: ${msg}`);
+  241 |             }
+  242 |         }
+  243 |     }
+  244 | 
+  245 |     console.error(`[nativeModuleLoader] Failed to load ${binary} from all ${candidates.length} candidate paths.`);
+  246 |     cached = null;
+  247 |     return null;
+  248 | }
+
+===== FILE: electron_backup_safe/audio/noiseSuppressor.ts | total lines: 270 =====
+    1 | import { EventEmitter } from 'events';
+    2 | 
+    3 | const SAMPLE_RATE = 16000;
+    4 | const FRAME_SIZE = 480;
+    5 | const OVERLAP = 240;
+    6 | const RMS_THRESHOLD = 0.006;
+    7 | const NOISE_FLOOR_ALPHA = 0.01;
+    8 | const SPECTRAL_SMOOTHING = 0.8;
+    9 | const ATTACK_MS = 10;
+   10 | const RELEASE_MS = 100;
+   11 | const MAX_GAIN_REDUCTION_DB = 18;
+   12 | 
+   13 | interface NoiseProfile {
+   14 |   noiseMagnitudes: Float64Array;
+   15 |   frameCount: number;
+   16 | }
+   17 | 
+   18 | interface SuppressorOptions {
+   19 |   sampleRate?: number;
+   20 |   rmsThreshold?: number;
+   21 |   aggression?: 'light' | 'moderate' | 'aggressive';
+   22 | }
+   23 | 
+   24 | export class NoiseSuppressor extends EventEmitter {
+   25 |   private sampleRate: number;
+   26 |   private rmsThreshold: number;
+   27 |   private aggression: 'light' | 'moderate' | 'aggressive';
+   28 |   private noiseProfile: NoiseProfile | null = null;
+   29 |   private enabled: boolean = false;
+   30 |   private speechFrames: number = 0;
+   31 |   private silenceFrames: number = 0;
+   32 |   private smoothingBuf: Float64Array | null = null;
+   33 |   private attackCoeff: number;
+   34 |   private releaseCoeff: number;
+   35 | 
+   36 |   constructor(options: SuppressorOptions = {}) {
+   37 |     super();
+   38 |     this.sampleRate = options.sampleRate || SAMPLE_RATE;
+   39 |     this.rmsThreshold = options.rmsThreshold || RMS_THRESHOLD;
+   40 |     this.aggression = options.aggression || 'moderate';
+   41 |     this.attackCoeff = Math.exp(-1 / ((this.sampleRate / FRAME_SIZE) * (ATTACK_MS / 1000)));
+   42 |     this.releaseCoeff = Math.exp(-1 / ((this.sampleRate / FRAME_SIZE) * (RELEASE_MS / 1000)));
+   43 |   }
+   44 | 
+   45 |   setEnabled(enabled: boolean): void {
+   46 |     this.enabled = enabled;
+   47 |     if (!enabled) {
+   48 |       this.noiseProfile = null;
+   49 |       this.smoothingBuf = null;
+   50 |     }
+   51 |   }
+   52 | 
+   53 |   isEnabled(): boolean {
+   54 |     return this.enabled;
+   55 |   }
+   56 | 
+   57 |   setAggression(level: 'light' | 'moderate' | 'aggressive'): void {
+   58 |     this.aggression = level;
+   59 |   }
+   60 | 
+   61 |   private getGainReductionMultiplier(): number {
+   62 |     switch (this.aggression) {
+   63 |       case 'light': return 0.5;
+   64 |       case 'moderate': return 1.0;
+   65 |       case 'aggressive': return 1.8;
+   66 |     }
+   67 |   }
+   68 | 
+   69 |   private computeRMS(samples: Float64Array): number {
+   70 |     let sumSq = 0;
+   71 |     for (let i = 0; i < samples.length; i++) {
+   72 |       sumSq += samples[i] * samples[i];
+   73 |     }
+   74 |     return Math.sqrt(sumSq / samples.length);
+   75 |   }
+   76 | 
+   77 |   private applyHanningWindow(samples: Float64Array): void {
+   78 |     for (let i = 0; i < samples.length; i++) {
+   79 |       samples[i] *= 0.5 * (1 - Math.cos((2 * Math.PI * i) / (samples.length - 1)));
+   80 |     }
+   81 |   }
+   82 | 
+   83 |   private buildNoiseProfile(samples: Float64Array): void {
+   84 |     const magnitudes = new Float64Array(samples.length);
+   85 |     for (let i = 0; i < samples.length; i++) {
+   86 |       magnitudes[i] = Math.abs(samples[i]);
+   87 |     }
+   88 | 
+   89 |     if (!this.noiseProfile) {
+   90 |       this.noiseProfile = { noiseMagnitudes: magnitudes, frameCount: 1 };
+   91 |     } else {
+   92 |       const nm = this.noiseProfile.noiseMagnitudes;
+   93 |       for (let i = 0; i < samples.length; i++) {
+   94 |         nm[i] = nm[i] * (1 - NOISE_FLOOR_ALPHA) + magnitudes[i] * NOISE_FLOOR_ALPHA;
+   95 |       }
+   96 |       this.noiseProfile.frameCount++;
+   97 |     }
+   98 |   }
+   99 | 
+  100 |   private applySpectralGating(samples: Float64Array): Float64Array {
+  101 |     if (!this.noiseProfile || this.noiseProfile.frameCount < 5) {
+  102 |       return samples;
+  103 |     }
+  104 | 
+  105 |     const output = new Float64Array(samples.length);
+  106 |     const noiseMag = this.noiseProfile.noiseMagnitudes;
+  107 |     const reductionMul = this.getGainReductionMultiplier();
+  108 | 
+  109 |     for (let i = 0; i < samples.length; i++) {
+  110 |       const signalMag = Math.abs(samples[i]);
+  111 |       const noiseFloor = noiseMag[i] * 1.5 * reductionMul;
+  112 | 
+  113 |       let gain: number;
+  114 |       if (signalMag <= noiseFloor) {
+  115 |         gain = Math.pow(signalMag / (noiseFloor + 1e-10), 1.5);
+  116 |       } else {
+  117 |         const excess = (signalMag - noiseFloor) / (signalMag + 1e-10);
+  118 |         gain = 0.3 + 0.7 * Math.min(1, excess * 2);
+  119 |       }
+  120 | 
+  121 |       const gainDb = 20 * Math.log10(Math.max(gain, 1e-10));
+  122 |       const clampedGainDb = Math.max(gainDb, -MAX_GAIN_REDUCTION_DB);
+  123 |       const finalGain = Math.pow(10, clampedGainDb / 20);
+  124 | 
+  125 |       if (this.smoothingBuf === null) {
+  126 |         this.smoothingBuf = new Float64Array(samples.length);
+  127 |       }
+  128 | 
+  129 |       const smoothCoeff = finalGain >= (this.smoothingBuf[i] || 0)
+  130 |         ? this.attackCoeff
+  131 |         : this.releaseCoeff;
+  132 | 
+  133 |       const smoothedGain = smoothCoeff * (this.smoothingBuf[i] || 0) + (1 - smoothCoeff) * finalGain;
+  134 |       this.smoothingBuf[i] = smoothedGain;
+  135 | 
+  136 |       output[i] = samples[i] * smoothedGain;
+  137 |     }
+  138 | 
+  139 |     return output;
+  140 |   }
+  141 | 
+  142 |   private applyOverlapAdd(
+  143 |     newFrame: Float64Array,
+  144 |     overlapBuf: Float64Array | null,
+  145 |     outputLen: number
+  146 |   ): { output: Float64Array; nextOverlap: Float64Array } {
+  147 |     const outLen = outputLen;
+  148 |     const output = new Float64Array(outLen);
+  149 |     const nextOverlap = new Float64Array(OVERLAP);
+  150 | 
+  151 |     if (overlapBuf) {
+  152 |       for (let i = 0; i < OVERLAP; i++) {
+  153 |         const fadeOut = 0.5 * (1 + Math.cos((Math.PI * i) / OVERLAP));
+  154 |         const fadeIn = 0.5 * (1 - Math.cos((Math.PI * i) / OVERLAP));
+  155 |         output[i] = overlapBuf[i] * fadeOut + newFrame[i] * fadeIn;
+  156 |       }
+  157 |     } else {
+  158 |       for (let i = 0; i < Math.min(OVERLAP, newFrame.length); i++) {
+  159 |         output[i] = newFrame[i];
+  160 |       }
+  161 |     }
+  162 | 
+  163 |     const remaining = Math.min(newFrame.length - OVERLAP, output.length - OVERLAP);
+  164 |     for (let i = 0; i < remaining; i++) {
+  165 |       output[OVERLAP + i] = newFrame[OVERLAP + i];
+  166 |     }
+  167 | 
+  168 |     for (let i = 0; i < OVERLAP; i++) {
+  169 |       const srcIdx = newFrame.length - OVERLAP + i;
+  170 |       nextOverlap[i] = srcIdx >= 0 ? newFrame[srcIdx] : 0;
+  171 |     }
+  172 | 
+  173 |     return { output, nextOverlap };
+  174 |   }
+  175 | 
+  176 |   processBuffer(inputBuffer: Buffer): Buffer {
+  177 |     if (!this.enabled || inputBuffer.length < 2) {
+  178 |       return inputBuffer;
+  179 |     }
+  180 | 
+  181 |     const sampleCount = Math.floor(inputBuffer.length / 2);
+  182 |     const samples = new Float64Array(sampleCount);
+  183 |     for (let i = 0; i < sampleCount; i++) {
+  184 |       samples[i] = inputBuffer.readInt16LE(i * 2) / 32768;
+  185 |     }
+  186 | 
+  187 |     const rms = this.computeRMS(samples);
+  188 | 
+  189 |     if (rms < this.rmsThreshold) {
+  190 |       this.silenceFrames++;
+  191 |       this.speechFrames = 0;
+  192 |       if (this.silenceFrames > 10 && !this.noiseProfile) {
+  193 |         this.buildNoiseProfile(samples);
+  194 |       }
+  195 |       if (this.noiseProfile && this.noiseProfile.frameCount > 10) {
+  196 |         const attenuated = new Float64Array(samples.length);
+  197 |         for (let i = 0; i < samples.length; i++) {
+  198 |           attenuated[i] = samples[i] * 0.05;
+  199 |         }
+  200 |         const output = new Int16Array(sampleCount);
+  201 |         for (let i = 0; i < sampleCount; i++) {
+  202 |           const val = Math.max(-32768, Math.min(32767, Math.round(attenuated[i] * 32768)));
+  203 |           output[i] = val;
+  204 |         }
+  205 |         return Buffer.from(output.buffer);
+  206 |       }
+  207 |       return inputBuffer;
+  208 |     }
+  209 | 
+  210 |     this.speechFrames++;
+  211 |     this.silenceFrames = 0;
+  212 | 
+  213 |     const frameSize = FRAME_SIZE;
+  214 |     const overlap = OVERLAP;
+  215 |     const numFrames = Math.max(1, Math.ceil((samples.length - overlap) / (frameSize - overlap)));
+  216 |     const outputSamples = new Float64Array(samples.length);
+  217 | 
+  218 |     let overlapBuf: Float64Array | null = null;
+  219 |     let outputOffset = 0;
+  220 | 
+  221 |     for (let f = 0; f < numFrames; f++) {
+  222 |       const frameStart = f * (frameSize - overlap);
+  223 |       const frameEnd = Math.min(frameStart + frameSize, samples.length);
+  224 |       const actualFrameSize = frameEnd - frameStart;
+  225 | 
+  226 |       if (actualFrameSize < 4) break;
+  227 | 
+  228 |       const frame = new Float64Array(actualFrameSize);
+  229 |       for (let i = 0; i < actualFrameSize; i++) {
+  230 |         frame[i] = samples[frameStart + i];
+  231 |       }
+  232 | 
+  233 |       this.applyHanningWindow(frame);
+  234 | 
+  235 |       const processedFrame = this.applySpectralGating(frame);
+  236 | 
+  237 |       const { output: frameOut, nextOverlap } = this.applyOverlapAdd(
+  238 |         processedFrame,
+  239 |         overlapBuf,
+  240 |         actualFrameSize
+  241 |       );
+  242 | 
+  243 |       for (let i = 0; i < frameOut.length && outputOffset + i < outputSamples.length; i++) {
+  244 |         outputSamples[outputOffset + i] = frameOut[i];
+  245 |       }
+  246 |       outputOffset += frameOut.length - overlap;
+  247 |       overlapBuf = nextOverlap;
+  248 |     }
+  249 | 
+  250 |     const output = new Int16Array(sampleCount);
+  251 |     for (let i = 0; i < sampleCount; i++) {
+  252 |       const val = Math.max(-32768, Math.min(32767, Math.round(outputSamples[i] * 32768)));
+  253 |       output[i] = val;
+  254 |     }
+  255 | 
+  256 |     const rmsOut = this.computeRMS(
+  257 |       new Float64Array(samples.length).map((_, i) => output[i] / 32768)
+  258 |     );
+  259 |     this.emit('level', rmsOut);
+  260 | 
+  261 |     return Buffer.from(output.buffer);
+  262 |   }
+  263 | 
+  264 |   reset(): void {
+  265 |     this.noiseProfile = null;
+  266 |     this.smoothingBuf = null;
+  267 |     this.speechFrames = 0;
+  268 |     this.silenceFrames = 0;
+  269 |   }
+  270 | }
+
+===== FILE: electron_backup_safe/audio/whisper/audioResampler.ts | total lines: 36 =====
+    1 | /**
+    2 |  * Converts a Buffer containing Int16LE PCM samples at any input sample rate
+    3 |  * to a Float32Array at 16 kHz using linear interpolation.
+    4 |  * No external dependencies required.
+    5 |  */
+    6 | export function resampleToF32(chunk: Buffer, inputSampleRate: number): Float32Array {
+    7 |   const TARGET_RATE = 16000;
+    8 | 
+    9 |   // Parse Int16LE samples from the buffer
+   10 |   const inputSamples = chunk.byteLength / 2; // 2 bytes per Int16 sample
+   11 |   const input = new Float32Array(inputSamples);
+   12 |   for (let i = 0; i < inputSamples; i++) {
+   13 |     // Normalize Int16 to [-1, 1]
+   14 |     input[i] = chunk.readInt16LE(i * 2) / 32768.0;
+   15 |   }
+   16 | 
+   17 |   if (inputSampleRate === TARGET_RATE) {
+   18 |     return input;
+   19 |   }
+   20 | 
+   21 |   const ratio = inputSampleRate / TARGET_RATE;
+   22 |   const outputLength = Math.round(inputSamples / ratio);
+   23 |   const output = new Float32Array(outputLength);
+   24 | 
+   25 |   for (let i = 0; i < outputLength; i++) {
+   26 |     const srcPos = i * ratio;
+   27 |     const srcIdx = Math.floor(srcPos);
+   28 |     const frac = srcPos - srcIdx;
+   29 | 
+   30 |     const s0 = input[srcIdx] ?? 0;
+   31 |     const s1 = input[srcIdx + 1] ?? s0;
+   32 |     output[i] = s0 + frac * (s1 - s0);
+   33 |   }
+   34 | 
+   35 |   return output;
+   36 | }
+
+===== FILE: electron_backup_safe/audio/whisper/hallucinationFilter.ts | total lines: 38 =====
+    1 | /**
+    2 |  * Filters common Whisper hallucinations.
+    3 |  * Returns an empty string if the text is a known hallucination,
+    4 |  * otherwise returns the trimmed text.
+    5 |  */
+    6 | 
+    7 | const EXACT_BLOCKS = new Set([
+    8 |   '[music]',
+    9 |   '[applause]',
+   10 |   '[inaudible]',
+   11 |   '(music)',
+   12 |   'thank you for watching',
+   13 |   'thanks for watching',
+   14 |   'you',
+   15 |   'bye',
+   16 |   '...',
+   17 |   '.',
+   18 | ]);
+   19 | 
+   20 | // Matches any token that is entirely wrapped in square brackets e.g. [Noise], [BLANK_AUDIO]
+   21 | const BRACKET_TOKEN_RE = /^\[.*\]$/;
+   22 | 
+   23 | export function filterHallucination(text: string): string {
+   24 |   const trimmed = text.trim();
+   25 | 
+   26 |   // Too short
+   27 |   if (trimmed.length < 2) return '';
+   28 | 
+   29 |   const lower = trimmed.toLowerCase();
+   30 | 
+   31 |   // Exact match against known hallucinations
+   32 |   if (EXACT_BLOCKS.has(lower)) return '';
+   33 | 
+   34 |   // Any token that is purely a bracketed tag
+   35 |   if (BRACKET_TOKEN_RE.test(trimmed)) return '';
+   36 | 
+   37 |   return trimmed;
+   38 | }
+
+===== FILE: electron_backup_safe/audio/whisper/hardwareDetect.ts | total lines: 70 =====
+    1 | import os from 'os';
+    2 | 
+    3 | export type HardwareTier = 'excellent' | 'good' | 'limited';
+    4 | 
+    5 | export interface HardwareInfo {
+    6 |     arch: string;
+    7 |     platform: string;
+    8 |     cpuModel: string;
+    9 |     isAppleSilicon: boolean;
+   10 |     totalRamGb: number;
+   11 |     tier: HardwareTier;
+   12 |     recommendation: string;
+   13 |     recommendedModel: string;
+   14 | }
+   15 | 
+   16 | export function detectHardware(): HardwareInfo {
+   17 |     const arch = process.arch;
+   18 |     const platform = process.platform;
+   19 |     const cpus = os.cpus();
+   20 |     const cpuModel = cpus[0]?.model ?? 'Unknown';
+   21 |     const totalRamGb = Math.round(os.totalmem() / (1024 ** 3));
+   22 | 
+   23 |     // Apple Silicon: arm64 on macOS — Metal GPU acceleration, unified memory
+   24 |     const isAppleSilicon = platform === 'darwin' && arch === 'arm64';
+   25 |     // Intel Mac: x64 on macOS — CPU only, no Metal
+   26 |     const isIntelMac = platform === 'darwin' && arch === 'x64';
+   27 | 
+   28 |     let tier: HardwareTier;
+   29 |     let recommendation: string;
+   30 |     let recommendedModel: string;
+   31 | 
+   32 |     // Moonshine is the recommended default everywhere — it's purpose-built for
+   33 |     // streaming (encoder caching + decoder state reuse) and delivers ~100×
+   34 |     // lower latency than Whisper Large v3 with comparable WER. English-only.
+   35 |     // For multilingual, the per-platform fallback uses Whisper Large v3 Turbo
+   36 |     // (multilingual, 6× faster than Large v3) on capable hardware, otherwise
+   37 |     // standard Whisper variants sized to RAM.
+   38 |     if (isAppleSilicon) {
+   39 |         tier = 'excellent';
+   40 |         recommendation = 'Apple Silicon — CoreML activates Metal GPU via ONNX Runtime. Moonshine Base streams in near real-time on the Neural Engine.';
+   41 |         recommendedModel = 'onnx-community/moonshine-base-ONNX';
+   42 |     } else if (isIntelMac) {
+   43 |         tier = 'limited';
+   44 |         recommendation = 'Intel Mac — CPU inference with int8 quantization. Moonshine Tiny streams in real-time on CPU; Cloud STT (Groq/Deepgram) recommended for long multilingual sessions.';
+   45 |         recommendedModel = 'onnx-community/moonshine-tiny-ONNX';
+   46 |     } else if (platform === 'win32' && totalRamGb >= 8) {
+   47 |         tier = 'good';
+   48 |         recommendation = 'Windows — DirectML activates GPU acceleration (NVIDIA, AMD, Intel) via ONNX Runtime. Moonshine Base streams in real-time on most gaming hardware.';
+   49 |         recommendedModel = totalRamGb >= 16 ? 'onnx-community/moonshine-base-ONNX' : 'onnx-community/moonshine-tiny-ONNX';
+   50 |     } else if (platform === 'linux') {
+   51 |         tier = 'good';
+   52 |         recommendation = 'Linux — ONNX Runtime CPU with int8 quantization. Moonshine Base offers near real-time streaming.';
+   53 |         recommendedModel = 'onnx-community/moonshine-base-ONNX';
+   54 |     } else {
+   55 |         tier = 'limited';
+   56 |         recommendation = 'Limited hardware — Moonshine Tiny streams in real-time even on minimal CPUs.';
+   57 |         recommendedModel = 'onnx-community/moonshine-tiny-ONNX';
+   58 |     }
+   59 | 
+   60 |     return {
+   61 |         arch,
+   62 |         platform,
+   63 |         cpuModel,
+   64 |         isAppleSilicon,
+   65 |         totalRamGb,
+   66 |         tier,
+   67 |         recommendation,
+   68 |         recommendedModel,
+   69 |     };
+   70 | }
+

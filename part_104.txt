@@ -1,0 +1,1653 @@
+===== FILE: electron/sidecar/audioRingBuffer.ts | total lines: 215 =====
+    1 | /**
+    2 |  * Circular Audio Ring Buffer - Production Implementation
+    3 |  * 
+    4 |  * Fixed-capacity, pre-allocated circular buffer using Float32Array to prevent
+    5 |  * memory thrashing and V8 GC pauses. Designed for 16kHz mono float32 audio.
+    6 |  * 
+    7 |  * Specifications:
+    8 |  * - Sample Rate: 16,000 Hz
+    9 |  * - Format: 16-bit Mono PCM, Float32 normalized [-1.0, 1.0]
+   10 |  * - Buffer Length: 5-second circular window (80,000 samples)
+   11 |  * - Atomic write/read pointers for lock-free operation
+   12 |  */
+   13 | 
+   14 | export interface RingBufferConfig {
+   15 |     sampleRate: number;
+   16 |     capacitySeconds: number;
+   17 |     channels: number;
+   18 | }
+   19 | 
+   20 | export interface RingBufferStats {
+   21 |     writePointer: number;
+   22 |     readPointerVAD: number;
+   23 |     readPointerSTT: number;
+   24 |     availableSamples: number;
+   25 |     capacity: number;
+   26 |     overflowCount: number;
+   27 |     underflowCount: number;
+   28 | }
+   29 | 
+   30 | const DEFAULT_CONFIG: RingBufferConfig = {
+   31 |     sampleRate: 16000,
+   32 |     capacitySeconds: 5,
+   33 |     channels: 1,
+   34 | };
+   35 | 
+   36 | export class AudioRingBuffer {
+   37 |     private readonly buffer: Float32Array;
+   38 |     private readonly capacity: number;
+   39 |     private readonly sampleRate: number;
+   40 |     private readonly channels: number;
+   41 |     
+   42 |     private writePointer = 0;
+   43 |     private readPointerVAD = 0;
+   44 |     private readPointerSTT = 0;
+   45 |     private overflowCount = 0;
+   46 |     private underflowCount = 0;
+   47 |     
+   48 |     private readonly writePointerView: Int32Array;
+   49 |     private readonly readPointerVADView: Int32Array;
+   50 |     private readonly readPointerSTTView: Int32Array;
+   51 | 
+   52 |     constructor(config: Partial<RingBufferConfig> = {}) {
+   53 |         const finalConfig = { ...DEFAULT_CONFIG, ...config };
+   54 |         this.sampleRate = finalConfig.sampleRate;
+   55 |         this.channels = finalConfig.channels;
+   56 |         this.capacity = finalConfig.sampleRate * finalConfig.capacitySeconds * finalConfig.channels;
+   57 |         
+   58 |         if (!Number.isInteger(this.capacity) || this.capacity <= 0) {
+   59 |             throw new Error(`Invalid buffer capacity: ${this.capacity}`);
+   60 |         }
+   61 |         
+   62 |         this.buffer = new Float32Array(this.capacity);
+   63 |         
+   64 |         const sharedBuffer = new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT * 3);
+   65 |         this.writePointerView = new Int32Array(sharedBuffer, 0, 1);
+   66 |         this.readPointerVADView = new Int32Array(sharedBuffer, Int32Array.BYTES_PER_ELEMENT, 1);
+   67 |         this.readPointerSTTView = new Int32Array(sharedBuffer, Int32Array.BYTES_PER_ELEMENT * 2, 1);
+   68 |         
+   69 |         this.writePointerView[0] = 0;
+   70 |         this.readPointerVADView[0] = 0;
+   71 |         this.readPointerSTTView[0] = 0;
+   72 |     }
+   73 | 
+   74 |     public write(samples: Float32Array): number {
+   75 |         if (!samples || samples.length === 0) return 0;
+   76 |         
+   77 |         const inputLength = samples.length;
+   78 |         const writePtr = this.writePointerView[0];
+   79 |         let written = 0;
+   80 |         
+   81 |         if (inputLength >= this.capacity) {
+   82 |             const start = inputLength - this.capacity;
+   83 |             this.buffer.set(samples.subarray(start));
+   84 |             this.writePointerView[0] = 0;
+   85 |             this.overflowCount++;
+   86 |             return this.capacity;
+   87 |         }
+   88 |         
+   89 |         const spaceToEnd = this.capacity - writePtr;
+   90 |         
+   91 |         if (inputLength <= spaceToEnd) {
+   92 |             this.buffer.set(samples, writePtr);
+   93 |             this.writePointerView[0] = (writePtr + inputLength) % this.capacity;
+   94 |             written = inputLength;
+   95 |         } else {
+   96 |             this.buffer.set(samples.subarray(0, spaceToEnd), writePtr);
+   97 |             this.buffer.set(samples.subarray(spaceToEnd), 0);
+   98 |             this.writePointerView[0] = inputLength - spaceToEnd;
+   99 |             written = inputLength;
+  100 |         }
+  101 |         
+  102 |         const vadPtr = this.readPointerVADView[0];
+  103 |         const sttPtr = this.readPointerSTTView[0];
+  104 |         const minReadPtr = Math.min(vadPtr, sttPtr);
+  105 |         
+  106 |         if (writePtr < minReadPtr) {
+  107 |             const availableBefore = minReadPtr - writePtr;
+  108 |             if (inputLength > availableBefore) {
+  109 |                 this.overflowCount++;
+  110 |             }
+  111 |         } else {
+  112 |             const availableBefore = this.capacity - writePtr + minReadPtr;
+  113 |             if (inputLength > availableBefore) {
+  114 |                 this.overflowCount++;
+  115 |             }
+  116 |         }
+  117 |         
+  118 |         return written;
+  119 |     }
+  120 | 
+  121 |     public readForVAD(output: Float32Array, maxSamples: number): number {
+  122 |         return this.read(output, maxSamples, this.readPointerVADView);
+  123 |     }
+  124 | 
+  125 |     public readForSTT(output: Float32Array, maxSamples: number): number {
+  126 |         return this.read(output, maxSamples, this.readPointerSTTView);
+  127 |     }
+  128 | 
+  129 |     private read(output: Float32Array, maxSamples: number, readPointerView: Int32Array): number {
+  130 |         if (!output || maxSamples <= 0) return 0;
+  131 |         
+  132 |         const writePtr = this.writePointerView[0];
+  133 |         let readPtr = readPointerView[0];
+  134 |         let available: number;
+  135 |         
+  136 |         if (writePtr >= readPtr) {
+  137 |             available = writePtr - readPtr;
+  138 |         } else {
+  139 |             available = this.capacity - readPtr + writePtr;
+  140 |         }
+  141 |         
+  142 |         const toRead = Math.min(maxSamples, available, output.length);
+  143 |         
+  144 |         if (toRead === 0) {
+  145 |             this.underflowCount++;
+  146 |             return 0;
+  147 |         }
+  148 |         
+  149 |         const spaceToEnd = this.capacity - readPtr;
+  150 |         
+  151 |         if (toRead <= spaceToEnd) {
+  152 |             output.set(this.buffer.subarray(readPtr, readPtr + toRead));
+  153 |             readPointerView[0] = (readPtr + toRead) % this.capacity;
+  154 |         } else {
+  155 |             output.set(this.buffer.subarray(readPtr), 0);
+  156 |             output.set(this.buffer.subarray(0, toRead - spaceToEnd), spaceToEnd);
+  157 |             readPointerView[0] = toRead - spaceToEnd;
+  158 |         }
+  159 |         
+  160 |         return toRead;
+  161 |     }
+  162 | 
+  163 |     public peekAvailable(readPointerType: 'vad' | 'stt' = 'vad'): number {
+  164 |         const writePtr = this.writePointerView[0];
+  165 |         const readPtr = readPointerType === 'vad' 
+  166 |             ? this.readPointerVADView[0] 
+  167 |             : this.readPointerSTTView[0];
+  168 |         
+  169 |         if (writePtr >= readPtr) {
+  170 |             return writePtr - readPtr;
+  171 |         }
+  172 |         return this.capacity - readPtr + writePtr;
+  173 |     }
+  174 | 
+  175 |     public getStats(): RingBufferStats {
+  176 |         return {
+  177 |             writePointer: this.writePointerView[0],
+  178 |             readPointerVAD: this.readPointerVADView[0],
+  179 |             readPointerSTT: this.readPointerSTTView[0],
+  180 |             availableSamples: this.peekAvailable('vad'),
+  181 |             capacity: this.capacity,
+  182 |             overflowCount: this.overflowCount,
+  183 |             underflowCount: this.underflowCount,
+  184 |         };
+  185 |     }
+  186 | 
+  187 |     public reset(): void {
+  188 |         this.writePointerView[0] = 0;
+  189 |         this.readPointerVADView[0] = 0;
+  190 |         this.readPointerSTTView[0] = 0;
+  191 |         this.overflowCount = 0;
+  192 |         this.underflowCount = 0;
+  193 |         this.buffer.fill(0);
+  194 |     }
+  195 | 
+  196 |     public getCapacity(): number {
+  197 |         return this.capacity;
+  198 |     }
+  199 | 
+  200 |     public getSampleRate(): number {
+  201 |         return this.sampleRate;
+  202 |     }
+  203 | 
+  204 |     public getChannels(): number {
+  205 |         return this.channels;
+  206 |     }
+  207 | 
+  208 |     public getDurationSeconds(): number {
+  209 |         return this.capacity / this.sampleRate / this.channels;
+  210 |     }
+  211 | }
+  212 | 
+  213 | export function createAudioRingBuffer(config?: Partial<RingBufferConfig>): AudioRingBuffer {
+  214 |     return new AudioRingBuffer(config);
+  215 | }
+
+===== FILE: electron/sidecar/sidecarIntegration.ts | total lines: 189 =====
+    1 | /**
+    2 |  * Sidecar Integration Module
+    3 |  * 
+    4 |  * Connects the STT Sidecar Workers to the main Electron process.
+    5 |  * Routes audio capture to sidecar workers and forwards transcripts to existing handlers.
+    6 |  * Only activated when STT provider is 'sherpa'.
+    7 |  */
+    8 | 
+    9 | import { EventEmitter } from 'events';
+   10 | import { initializeSidecarWorkers, getSystemWorker, getMicWorker, shutdownSidecarWorkers, STTSidecarWorker } from './sttSidecarWorker';
+   11 | import { AppState } from './main';
+   12 | 
+   13 | interface TranscriptPayload {
+   14 |     speaker: 'user' | 'interviewer';
+   15 |     text: string;
+   16 |     timestamp: number;
+   17 |     final: boolean;
+   18 |     confidence: number;
+   19 | }
+   20 | 
+   21 | export class SidecarIntegration extends EventEmitter {
+   22 |     private appState: AppState;
+   23 |     private systemWorker: STTSidecarWorker | null = null;
+   24 |     private micWorker: STTSidecarWorker | null = null;
+   25 |     private isInitialized = false;
+   26 |     private isActive = false;
+   27 | 
+   28 |     constructor(appState: AppState) {
+   29 |         super();
+   30 |         this.appState = appState;
+   31 |     }
+   32 | 
+   33 |     public initialize(): boolean {
+   34 |         if (this.isInitialized) return true;
+   35 |         
+   36 |         const { CredentialsManager } = require('../services/CredentialsManager');
+   37 |         const sttProvider = CredentialsManager.getInstance().getSttProvider();
+   38 |         
+   39 |         if (sttProvider !== 'sherpa') {
+   40 |             console.log('[SidecarIntegration] STT provider is not sherpa, skipping sidecar initialization');
+   41 |             return false;
+   42 |         }
+   43 | 
+   44 |         try {
+   45 |             const workers = initializeSidecarWorkers();
+   46 |             this.systemWorker = workers.system;
+   47 |             this.micWorker = workers.mic;
+   48 |             
+   49 |             this.setupEventForwarding();
+   50 |             this.isInitialized = true;
+   51 |             console.log('[SidecarIntegration] Sidecar workers initialized successfully');
+   52 |             return true;
+   53 |         } catch (error) {
+   54 |             console.error('[SidecarIntegration] Failed to initialize sidecar workers:', error);
+   55 |             return false;
+   56 |         }
+   57 |     }
+   58 | 
+   59 |     private setupEventForwarding(): void {
+   60 |         if (!this.systemWorker || !this.micWorker) return;
+   61 | 
+   62 |         this.systemWorker.on('token', (token: any) => {
+   63 |             this.forwardTranscript('interviewer', token);
+   64 |         });
+   65 | 
+   66 |         this.micWorker.on('token', (token: any) => {
+   67 |             this.forwardTranscript('user', token);
+   68 |         });
+   69 | 
+   70 |         this.systemWorker.on('status', (status: any) => {
+   71 |             this.forwardStatus(status);
+   72 |         });
+   73 | 
+   74 |         this.micWorker.on('status', (status: any) => {
+   75 |             this.forwardStatus(status);
+   76 |         });
+   77 |     }
+   78 | 
+   79 |     private forwardTranscript(speaker: 'user' | 'interviewer', token: any): void {
+   80 |         if (!this.isActive && !this.appState['_isDraining']) return;
+   81 | 
+   82 |         const payload: TranscriptPayload = {
+   83 |             speaker,
+   84 |             text: token.text,
+   85 |             timestamp: token.timestamp,
+   86 |             final: token.isFinal,
+   87 |             confidence: token.confidence,
+   88 |         };
+   89 | 
+   90 |         this.appState['intelligenceManager'].handleTranscript(payload);
+   91 | 
+   92 |         if (token.isFinal && this.appState['ragManager']) {
+   93 |             this.appState['ragManager'].feedLiveTranscript([{
+   94 |                 speaker,
+   95 |                 text: token.text,
+   96 |                 timestamp: token.timestamp,
+   97 |             }]);
+   98 |         }
+   99 | 
+  100 |         const helper = this.appState.getWindowHelper();
+  101 |         helper.getLauncherWindow()?.webContents.send('native-audio-transcript', payload);
+  102 |         helper.getOverlayWindow()?.webContents.send('native-audio-transcript', payload);
+  103 | 
+  104 |         if (token.isFinal && speaker === 'interviewer') {
+  105 |             this.appState['knowledgeOrchestrator']?.feedInterviewerUtterance?.(token.text);
+  106 |         }
+  107 |     }
+  108 | 
+  109 |     private forwardStatus(status: any): void {
+  110 |         this.appState.broadcast('stt-status', {
+  111 |             state: status.state,
+  112 |             provider: 'sherpa',
+  113 |             error: status.error,
+  114 |             channel: status.channel,
+  115 |         });
+  116 |     }
+  117 | 
+  118 |     public start(): void {
+  119 |         if (!this.isInitialized || !this.systemWorker || !this.micWorker) return;
+  120 |         this.isActive = true;
+  121 |         this.systemWorker.start();
+  122 |         this.micWorker.start();
+  123 |         console.log('[SidecarIntegration] Sidecar workers started');
+  124 |     }
+  125 | 
+  126 |     public stop(): void {
+  127 |         this.isActive = false;
+  128 |         this.systemWorker?.stop();
+  129 |         this.micWorker?.stop();
+  130 |         console.log('[SidecarIntegration] Sidecar workers stopped');
+  131 |     }
+  132 | 
+  133 |     public writeSystemAudio(chunk: Buffer): void {
+  134 |         this.systemWorker?.write(chunk);
+  135 |     }
+  136 | 
+  137 |     public writeMicAudio(chunk: Buffer): void {
+  138 |         this.micWorker?.write(chunk);
+  139 |     }
+  140 | 
+  141 |     public setSystemSampleRate(rate: number): void {
+  142 |         this.systemWorker?.setSampleRate(rate);
+  143 |     }
+  144 | 
+  145 |     public setMicSampleRate(rate: number): void {
+  146 |         this.micWorker?.setSampleRate(rate);
+  147 |     }
+  148 | 
+  149 |     public notifySystemSpeechEnded(): void {
+  150 |         this.systemWorker?.write(Buffer.alloc(0));
+  151 |     }
+  152 | 
+  153 |     public notifyMicSpeechEnded(): void {
+  154 |         this.micWorker?.write(Buffer.alloc(0));
+  155 |     }
+  156 | 
+  157 |     public getStats() {
+  158 |         return {
+  159 |             system: this.systemWorker?.getStats(),
+  160 |             mic: this.micWorker?.getStats(),
+  161 |             isInitialized: this.isInitialized,
+  162 |             isActive: this.isActive,
+  163 |         };
+  164 |     }
+  165 | 
+  166 |     public destroy(): void {
+  167 |         this.stop();
+  168 |         shutdownSidecarWorkers();
+  169 |         this.systemWorker = null;
+  170 |         this.micWorker = null;
+  171 |         this.isInitialized = false;
+  172 |         this.removeAllListeners();
+  173 |         console.log('[SidecarIntegration] Destroyed');
+  174 |     }
+  175 | }
+  176 | 
+  177 | let sidecarIntegration: SidecarIntegration | null = null;
+  178 | 
+  179 | export function getSidecarIntegration(appState: AppState): SidecarIntegration {
+  180 |     if (!sidecarIntegration) {
+  181 |         sidecarIntegration = new SidecarIntegration(appState);
+  182 |     }
+  183 |     return sidecarIntegration;
+  184 | }
+  185 | 
+  186 | export function destroySidecarIntegration(): void {
+  187 |     sidecarIntegration?.destroy();
+  188 |     sidecarIntegration = null;
+  189 | }
+
+===== FILE: electron/sidecar/sttSidecarWorker.ts | total lines: 787 =====
+    1 | /**
+    2 |  * STT Sidecar Worker
+    3 |  * Runs in isolated Electron utilityProcess with WASAPI capture, Silero VAD, Sherpa-ONNX
+    4 |  * Communicates via MessagePort for zero-latency transcript streaming
+    5 |  */
+    6 | 
+    7 | import { MessagePort } from 'worker_threads';
+    8 | import { EventEmitter } from 'events';
+    9 | import * as os from 'os';
+   10 | import * as path from 'path';
+   11 | import { app } from 'electron';
+   12 | 
+   13 | // Type definitions for Sherpa-ONNX
+   14 | interface SherpaOnnxModule {
+   15 |   OfflineRecognizer: new (config: any) => OfflineRecognizer;
+   16 |   Vad: new (config: any, bufferSize: number) => Vad;
+   17 |   setSessionOptions: (options: any) => void;
+   18 |   OfflineRecognizerResult: any;
+   19 |   SpeechSegment: any;
+   20 | }
+   21 | 
+   22 | interface OfflineRecognizer {
+   23 |   createStream(): RecognizerStream;
+   24 |   decode(stream: RecognizerStream): void;
+   25 |   getResult(stream: RecognizerStream): OfflineRecognizerResult;
+   26 | }
+   27 | 
+   28 | interface RecognizerStream {
+   29 |   acceptWaveform(input: { samples: Float32Array; sampleRate: number }): void;
+   30 | }
+   31 | 
+   32 | interface Vad {
+   33 |   acceptWaveform(samples: Float32Array): void;
+   34 |   isEmpty(): boolean;
+   35 |   front(allowEmpty: boolean): SpeechSegment | undefined;
+   36 |   pop(): void;
+   37 |   flush(): void;
+   38 | }
+   39 | 
+   40 | interface SpeechSegment {
+   41 |   samples: Float32Array;
+   42 |   start: number;
+   43 |   end: number;
+   44 | }
+   45 | 
+   46 | // Configuration
+   47 | const SAMPLE_RATE = 16000;
+   48 | const CHANNELS = 1;
+   49 | const RING_BUFFER_SECONDS = 5;
+   50 | const FRAME_SIZE = 512;
+   51 | const VAD_THRESHOLD = 0.45;
+   52 | const MIN_SILENCE_DURATION_MS = 300;
+   53 | const SPEECH_PAD_MS = 80;
+   54 | const MIN_SPEECH_DURATION_MS = 250;
+   55 | const MAX_SPEECH_DURATION_S = 20;
+   56 | const CONFIDENCE_THRESHOLD = 0.65;
+   57 | const BLANK_TOKEN_RATIO_THRESHOLD = 0.7;
+   58 | 
+   59 | interface SidecarConfig {
+   60 |   modelDir: string;
+   61 |   channel: 'system' | 'mic';
+   62 |   enableVAD: boolean;
+   63 |   enableHallucinationFilter: boolean;
+   64 |   enableDirectML: boolean;
+   65 | }
+   66 | 
+   67 | interface STTToken {
+   68 |   type: 'stt:token';
+   69 |   text: string;
+   70 |   isFinal: boolean;
+   71 |   channel: 'system' | 'mic';
+   72 |   confidence: number;
+   73 |   timestamp: number;
+   74 | }
+   75 | 
+   76 | interface VADEvent {
+   77 |   type: 'vad:speech_start' | 'vad:speech_end';
+   78 |   channel: 'system' | 'mic';
+   79 |   timestamp: number;
+   80 | }
+   81 | 
+   82 | interface StatusEvent {
+   83 |   type: 'stt:status';
+   84 |   state: 'connected' | 'reconnecting' | 'failed';
+   85 |   channel: 'system' | 'mic';
+   86 |   error?: string;
+   87 |   timestamp: number;
+   88 | }
+   89 | 
+   90 | type SidecarMessage = STTToken | VADEvent | StatusEvent;
+   91 | 
+   92 | class AudioRingBuffer {
+   93 |   private buffer: Float32Array;
+   94 |   private writeIndex = 0;
+   95 |   private readIndex = 0;
+   96 |   private size: number;
+   97 |   private capacity: number;
+   98 | 
+   99 |   constructor(capacitySeconds: number, sampleRate: number, channels: number) {
+  100 |     this.capacity = capacitySeconds * sampleRate * channels;
+  101 |     this.buffer = new Float32Array(this.capacity);
+  102 |     this.size = 0;
+  103 |   }
+  104 | 
+  105 |   write(samples: Float32Array): number {
+  106 |     const samplesToWrite = Math.min(samples.length, this.capacity - this.size);
+  107 |     if (samplesToWrite <= 0) return 0;
+  108 | 
+  109 |     const firstPart = Math.min(samplesToWrite, this.capacity - this.writeIndex);
+  110 |     this.buffer.set(samples.subarray(0, firstPart), this.writeIndex);
+  111 |     this.writeIndex = (this.writeIndex + firstPart) % this.capacity;
+  112 | 
+  113 |     if (firstPart < samplesToWrite) {
+  114 |       this.buffer.set(samples.subarray(firstPart, samplesToWrite), 0);
+  115 |       this.writeIndex = samplesToWrite - firstPart;
+  116 |     }
+  117 | 
+  118 |     this.size += samplesToWrite;
+  119 |     return samplesToWrite;
+  120 |   }
+  121 | 
+  122 |   read(output: Float32Array, count: number): number {
+  123 |     const samplesToRead = Math.min(count, this.size);
+  124 |     if (samplesToRead <= 0) return 0;
+  125 | 
+  126 |     const firstPart = Math.min(samplesToRead, this.capacity - this.readIndex);
+  127 |     output.set(this.buffer.subarray(this.readIndex, this.readIndex + firstPart), 0);
+  128 |     this.readIndex = (this.readIndex + firstPart) % this.capacity;
+  129 | 
+  130 |     if (firstPart < samplesToRead) {
+  131 |       output.set(this.buffer.subarray(0, samplesToRead - firstPart), firstPart);
+  132 |       this.readIndex = samplesToRead - firstPart;
+  133 |     }
+  134 | 
+  135 |     this.size -= samplesToRead;
+  136 |     return samplesToRead;
+  137 |   }
+  138 | 
+  139 |   peekAvailable(mode: 'vad' | 'decoder'): number {
+  140 |     return this.size;
+  141 |   }
+  142 | 
+  143 |   reset(): void {
+  144 |     this.writeIndex = 0;
+  145 |     this.readIndex = 0;
+  146 |     this.size = 0;
+  147 |     this.buffer.fill(0);
+  148 |   }
+  149 | 
+  150 |   getStats() {
+  151 |     return {
+  152 |       size: this.size,
+  153 |       capacity: this.capacity,
+  154 |       utilization: this.size / this.capacity,
+  155 |     };
+  156 |   }
+  157 | }
+  158 | 
+  159 | function createAudioRingBuffer(config: { sampleRate: number; capacitySeconds: number; channels: number }): AudioRingBuffer {
+  160 |   return new AudioRingBuffer(config.capacitySeconds, config.sampleRate, config.channels);
+  161 | }
+  162 | 
+  163 | function resampleToF32(input: Buffer, inputSampleRate: number): Float32Array {
+  164 |   // Simple linear interpolation resampling
+  165 |   // In production, use a proper resampler like speex-resampler or rubato
+  166 |   const outputSampleRate = SAMPLE_RATE;
+  167 |   const ratio = inputSampleRate / outputSampleRate;
+  168 |   const inputLength = input.length / 2; // Int16 = 2 bytes per sample
+  169 |   const outputLength = Math.round(inputLength / ratio);
+  170 |   const output = new Float32Array(outputLength);
+  171 | 
+  172 |   const inputView = new Int16Array(input.buffer, input.byteOffset, inputLength);
+  173 | 
+  174 |   for (let i = 0; i < outputLength; i++) {
+  175 |     const srcIndex = i * ratio;
+  176 |     const srcIndexFloor = Math.floor(srcIndex);
+  177 |     const frac = srcIndex - srcIndexFloor;
+  178 | 
+  179 |     if (srcIndexFloor + 1 < inputLength) {
+  180 |       const sample1 = inputView[srcIndexFloor] / 32768.0;
+  181 |       const sample2 = inputView[srcIndexFloor + 1] / 32768.0;
+  182 |       output[i] = sample1 + frac * (sample2 - sample1);
+  183 |     } else if (srcIndexFloor < inputLength) {
+  184 |       output[i] = inputView[srcIndexFloor] / 32768.0;
+  185 |     } else {
+  186 |       output[i] = 0;
+  187 |     }
+  188 |   }
+  189 | 
+  190 |   return output;
+  191 | }
+  192 | 
+  193 | class STTSidecarWorker extends EventEmitter {
+  194 |   private recognizer: OfflineRecognizer | null = null;
+  195 |   private vad: Vad | null = null;
+  196 |   private ringBuffer: AudioRingBuffer;
+  197 |   private config: SidecarConfig;
+  198 |   private modelDir: string;
+  199 |   private isRunning = false;
+  200 |   private isProcessing = false;
+  201 |   private inputSampleRate = 48000;
+  202 |   private lastErrorAt = 0;
+  203 |   private pendingSamples = new Float32Array(0);
+  204 |   private speechDetected = false;
+  205 |   private silenceFrames = 0;
+  206 |   private speechFrames = 0;
+  207 |   private readonly vadFrameSize = FRAME_SIZE;
+  208 |   private readonly samplesPerVADFrame = FRAME_SIZE;
+  209 |   private readonly silenceFrameThreshold: number;
+  210 |   private readonly speechPadFrames: number;
+  211 |   private readonly minSpeechFrames: number;
+  212 |   private readonly maxSpeechFrames: number;
+  213 |   private audioLevel = 0;
+  214 |   private rmsThreshold = 0.001;
+  215 |   private messagePort: MessagePort | null = null;
+  216 |   private preflightPassed = false;
+  217 | 
+  218 |   constructor(config: SidecarConfig, messagePort: MessagePort) {
+  219 |     super();
+  220 |     this.config = config;
+  221 |     this.modelDir = config.modelDir;
+  222 |     this.messagePort = messagePort;
+  223 | 
+  224 |     this.ringBuffer = createAudioRingBuffer({
+  225 |       sampleRate: SAMPLE_RATE,
+  226 |       capacitySeconds: RING_BUFFER_SECONDS,
+  227 |       channels: CHANNELS,
+  228 |     });
+  229 | 
+  230 |     this.silenceFrameThreshold = Math.ceil((MIN_SILENCE_DURATION_MS / 1000) * SAMPLE_RATE / this.vadFrameSize);
+  231 |     this.speechPadFrames = Math.ceil((SPEECH_PAD_MS / 1000) * SAMPLE_RATE / this.vadFrameSize);
+  232 |     this.minSpeechFrames = Math.ceil((MIN_SPEECH_DURATION_MS / 1000) * SAMPLE_RATE / this.vadFrameSize);
+  233 |     this.maxSpeechFrames = Math.ceil(MAX_SPEECH_DURATION_S * SAMPLE_RATE / this.vadFrameSize);
+  234 | 
+  235 |     this.setupMessagePort();
+  236 |     this.initialize();
+  237 |   }
+  238 | 
+  239 |   private setupMessagePort(): void {
+  240 |     if (!this.messagePort) return;
+  241 | 
+  242 |     this.messagePort.on('message', (message: any) => {
+  243 |       this.handleMessage(message);
+  244 |     });
+  245 | 
+  246 |     this.messagePort.on('close', () => {
+  247 |       this.stop();
+  248 |       this.emit('close');
+  249 |     });
+  250 | 
+  251 |     this.messagePort.on('error', (error) => {
+  252 |       console.error(`[STTSidecar:${this.config.channel}] MessagePort error:`, error);
+  253 |       this.emit('error', error);
+  254 |     });
+  255 | 
+  256 |     // Start the port
+  257 |     this.messagePort.start();
+  258 |   }
+  259 | 
+  260 |   private handleMessage(message: any): void {
+  261 |     switch (message.type) {
+  262 |       case 'audio':
+  263 |         if (message.data) {
+  264 |           this.writeAudio(message.data);
+  265 |         }
+  266 |         break;
+  267 |       case 'start':
+  268 |         this.start();
+  269 |         break;
+  270 |       case 'stop':
+  271 |         this.stop();
+  272 |         break;
+  273 |       case 'setSampleRate':
+  274 |         if (typeof message.sampleRate === 'number') {
+  275 |           this.setSampleRate(message.sampleRate);
+  276 |         }
+  277 |         break;
+  278 |       case 'speechEnded':
+  279 |         this.notifySpeechEnded();
+  280 |         break;
+  281 |       case 'getStats':
+  282 |         this.sendStats();
+  283 |         break;
+  284 |       case 'ping':
+  285 |         this.send({ type: 'pong', timestamp: Date.now() });
+  286 |         break;
+  287 |     }
+  288 |   }
+  289 | 
+  290 |   private send(message: any): void {
+  291 |     if (this.messagePort && !this.messagePort.destroyed) {
+  292 |       this.messagePort.postMessage(message);
+  293 |     }
+  294 |   }
+  295 | 
+  296 |   private initialize(): void {
+  297 |     try {
+  298 |       this.setupONNXRuntime();
+  299 |       this.createRecognizer();
+  300 |       if (this.config.enableVAD) {
+  301 |         this.createVAD();
+  302 |       }
+  303 |       this.runPreflightProbe();
+  304 |       this.emit('status', {
+  305 |         type: 'stt:status',
+  306 |         state: 'connected',
+  307 |         channel: this.config.channel,
+  308 |         timestamp: Date.now(),
+  309 |       } as any);
+  310 |       console.log(`[STTSidecar:${this.config.channel}] Initialized successfully`);
+  311 |     } catch (error) {
+  312 |       console.error(`[STTSidecar:${this.config.channel}] Initialization failed:`, error);
+  313 |       this.emit('status', {
+  314 |         type: 'stt:status',
+  315 |         state: 'failed',
+  316 |         channel: this.config.channel,
+  317 |         error: error instanceof Error ? error.message : String(error),
+  318 |         timestamp: Date.now(),
+  319 |       } as any);
+  320 |     }
+  321 |   }
+  322 | 
+  323 |   private setupONNXRuntime(): void {
+  324 |     const cpuCount = os.cpus().length;
+  325 |     const intraOpThreads = Math.max(2, Math.min(4, cpuCount - 2));
+  326 |     const interOpThreads = 1;
+  327 | 
+  328 |     try {
+  329 |       // Dynamic import for Sherpa-ONNX
+  330 |       const sherpa = require('sherpa-onnx-node');
+  331 | 
+  332 |       // Try DirectML first if enabled
+  333 |       if (this.config.enableDirectML) {
+  334 |         try {
+  335 |           sherpa.setSessionOptions({
+  336 |             intra_op_num_threads: intraOpThreads,
+  337 |             inter_op_num_threads: interOpThreads,
+  338 |             execution_mode: 'sequential',
+  339 |             graph_optimization_level: 'all',
+  340 |             // DirectML provider configuration
+  341 |             provider: 'dml',
+  342 |             provider_options: {
+  343 |               device_id: '0',
+  344 |             },
+  345 |           });
+  346 |           console.log(`[STTSidecar:${this.config.channel}] DirectML enabled`);
+  347 |         } catch (dmlError) {
+  348 |           console.warn(`[STTSidecar:${this.config.channel}] DirectML failed, falling back to CPU:`, dmlError);
+  349 |           // Fallback to CPU
+  350 |           sherpa.setSessionOptions({
+  351 |             intra_op_num_threads: intraOpThreads,
+  352 |             inter_op_num_threads: interOpThreads,
+  353 |             execution_mode: 'sequential',
+  354 |             graph_optimization_level: 'all',
+  355 |             provider: 'cpu',
+  356 |           });
+  357 |         }
+  358 |       } else {
+  359 |         sherpa.setSessionOptions({
+  360 |           intra_op_num_threads: intraOpThreads,
+  361 |           inter_op_num_threads: interOpThreads,
+  362 |           execution_mode: 'sequential',
+  363 |           graph_optimization_level: 'all',
+  364 |           provider: 'cpu',
+  365 |         });
+  366 |       }
+  367 | 
+  368 |       console.log(`[STTSidecar:${this.config.channel}] ONNX threads: intra=${intraOpThreads}, inter=${interOpThreads} (CPU cores: ${cpuCount})`);
+  369 |     } catch (error) {
+  370 |       console.warn(`[STTSidecar:${this.config.channel}] Could not set ONNX session options:`, error);
+  371 |     }
+  372 |   }
+  373 | 
+  374 |   private createRecognizer(): void {
+  375 |     const sherpa = require('sherpa-onnx-node');
+  376 | 
+  377 |     const encoderPath = path.join(this.modelDir, 'base-encoder.int8.onnx');
+  378 |     const decoderPath = path.join(this.modelDir, 'base-decoder.int8.onnx');
+  379 |     const tokensPath = path.join(this.modelDir, 'base-tokens.txt');
+  380 | 
+  381 |     // Verify model files exist
+  382 |     for (const file of [encoderPath, decoderPath, tokensPath]) {
+  383 |       if (!require('fs').existsSync(file)) {
+  384 |         throw new Error(`Model file not found: ${file}`);
+  385 |       }
+  386 |     }
+  387 | 
+  388 |     this.recognizer = new sherpa.OfflineRecognizer({
+  389 |       featConfig: {
+  390 |         sampleRate: SAMPLE_RATE,
+  391 |         featureDim: 80,
+  392 |       },
+  393 |       modelConfig: {
+  394 |         whisper: {
+  395 |           encoder: encoderPath,
+  396 |           decoder: decoderPath,
+  397 |           language: '',
+  398 |           task: 'transcribe',
+  399 |         },
+  400 |         tokens: tokensPath,
+  401 |         numThreads: Math.max(2, Math.min(4, require('os').cpus().length - 2)),
+  402 |         provider: this.config.enableDirectML ? 'dml' : 'cpu',
+  403 |         debug: 0,
+  404 |       },
+  405 |       decodingMethod: 'greedy_search',
+  406 |     });
+  407 |   }
+  408 | 
+  409 |   private createVAD(): void {
+  410 |     const sherpa = require('sherpa-onnx-node');
+  411 |     const vadModelPath = path.join(this.modelDir, 'silero_vad.onnx');
+  412 | 
+  413 |     if (!require('fs').existsSync(vadModelPath)) {
+  414 |       throw new Error(`VAD model not found: ${vadModelPath}`);
+  415 |     }
+  416 | 
+  417 |     this.vad = new sherpa.Vad(
+  418 |       {
+  419 |         sileroVad: {
+  420 |           model: vadModelPath,
+  421 |           threshold: VAD_THRESHOLD,
+  422 |           minSpeechDuration: MIN_SPEECH_DURATION_MS / 1000,
+  423 |           minSilenceDuration: MIN_SILENCE_DURATION_MS / 1000,
+  424 |           windowSize: FRAME_SIZE,
+  425 |           maxSpeechDuration: MAX_SPEECH_DURATION_S,
+  426 |         },
+  427 |         sampleRate: SAMPLE_RATE,
+  428 |         numThreads: 1,
+  429 |         provider: this.config.enableDirectML ? 'dml' : 'cpu',
+  430 |         debug: 0,
+  431 |       },
+  432 |       60 // buffer size in seconds
+  433 |     );
+  434 |   }
+  435 | 
+  436 |   private runPreflightProbe(): void {
+  437 |     try {
+  438 |       if (!this.recognizer || !this.vad) {
+  439 |         throw new Error('Recognizer or VAD not initialized');
+  440 |       }
+  441 | 
+  442 |       // Create 0.5 seconds of silent audio at 16kHz
+  443 |       const silentSamples = new Float32Array(SAMPLE_RATE * 0.5);
+  444 |       silentSamples.fill(0);
+  445 | 
+  446 |       // Run through VAD
+  447 |       this.vad.acceptWaveform(silentSamples);
+  448 | 
+  449 |       // Run through recognizer
+  450 |       const stream = this.recognizer.createStream();
+  451 |       stream.acceptWaveform({ samples: silentSamples, sampleRate: SAMPLE_RATE });
+  452 |       this.recognizer.decode(stream);
+  453 |       const result = this.recognizer.getResult(stream);
+  454 | 
+  455 |       this.preflightPassed = true;
+  456 |       console.log(`[STTSidecar:${this.config.channel}] Pre-flight probe passed`);
+  457 |     } catch (error) {
+  458 |       console.error(`[STTSidecar:${this.config.channel}] Pre-flight probe failed:`, error);
+  459 |       this.preflightPassed = false;
+  460 |       throw new Error(`Pre-flight probe failed: ${error instanceof Error ? error.message : String(error)}`);
+  461 |     }
+  462 |   }
+  463 | 
+  464 |   public start(): void {
+  465 |     if (this.isRunning) return;
+  466 |     this.isRunning = true;
+  467 |     this.ringBuffer.reset();
+  468 |     this.speechDetected = false;
+  469 |     this.silenceFrames = 0;
+  470 |     this.speechFrames = 0;
+  471 |     this.pendingSamples = new Float32Array(0);
+  472 |     console.log(`[STTSidecar:${this.config.channel}] Started`);
+  473 |   }
+  474 | 
+  475 |   public stop(): void {
+  476 |     if (!this.isRunning) return;
+  477 |     this.isRunning = false;
+  478 |     this.flush();
+  479 |     console.log(`[STTSidecar:${this.config.channel}] Stopped`);
+  480 |   }
+  481 | 
+  482 |   public setSampleRate(rate: number): void {
+  483 |     if (Number.isFinite(rate) && rate > 0) {
+  484 |       this.inputSampleRate = rate;
+  485 |     }
+  486 |   }
+  487 | 
+  488 |   public writeAudio(audioData: ArrayBuffer | number[]): void {
+  489 |     if (!this.isRunning) return;
+  490 | 
+  491 |     try {
+  492 |       let samples: Float32Array;
+  493 | 
+  494 |       if (audioData instanceof ArrayBuffer) {
+  495 |         // Convert Int16 to Float32
+  496 |         const int16 = new Int16Array(audioData);
+  497 |         samples = new Float32Array(int16.length);
+  498 |         for (let i = 0; i < int16.length; i++) {
+  499 |           samples[i] = int16[i] / 32768.0;
+  500 |         }
+  501 |       } else if (Array.isArray(audioData)) {
+  502 |         samples = new Float32Array(audioData);
+  503 |       } else {
+  504 |         return;
+  505 |       }
+  506 | 
+  507 |       // Resample if needed
+  508 |       if (this.inputSampleRate !== SAMPLE_RATE) {
+  509 |         // Convert to buffer for resampling
+  510 |         const int16Buffer = Buffer.alloc(samples.length * 2);
+  511 |         const int16View = new Int16Array(int16Buffer.buffer);
+  512 |         for (let i = 0; i < samples.length; i++) {
+  513 |           int16View[i] = Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32767)));
+  514 |         }
+  515 |         samples = resampleToF32(int16Buffer, this.inputSampleRate);
+  516 |       }
+  517 | 
+  518 |       if (samples.length === 0) return;
+  519 | 
+  520 |       this.updateAudioLevel(samples);
+  521 | 
+  522 |       // Skip if below noise threshold
+  523 |       if (this.audioLevel < this.rmsThreshold) {
+  524 |         return;
+  525 |       }
+  526 | 
+  527 |       this.ringBuffer.write(samples);
+  528 |       this.processAvailableAudio();
+  529 |     } catch (error) {
+  530 |       this.reportError(error);
+  531 |     }
+  532 |   }
+  533 | 
+  534 |   private updateAudioLevel(samples: Float32Array): void {
+  535 |     let sum = 0;
+  536 |     for (let i = 0; i < samples.length; i++) {
+  537 |       sum += samples[i] * samples[i];
+  538 |     }
+  539 |     this.audioLevel = Math.sqrt(sum / samples.length);
+  540 |   }
+  541 | 
+  542 |   private processAvailableAudio(): void {
+  543 |     if (this.isProcessing || !this.vad) return;
+  544 |     this.isProcessing = true;
+  545 | 
+  546 |     try {
+  547 |       const available = this.ringBuffer.peekAvailable('vad');
+  548 |       if (available < this.vadFrameSize) {
+  549 |         this.isProcessing = false;
+  550 |         return;
+  551 |       }
+  552 | 
+  553 |       const framesToProcess = Math.floor(available / this.vadFrameSize);
+  554 |       const tempBuffer = new Float32Array(this.vadFrameSize);
+  555 | 
+  556 |       for (let i = 0; i < framesToProcess; i++) {
+  557 |         const read = this.ringBuffer.read(tempBuffer, this.vadFrameSize);
+  558 |         if (read !== this.vadFrameSize) break;
+  559 | 
+  560 |         this.vad.acceptWaveform(tempBuffer);
+  561 |         this.processVADSegments();
+  562 |       }
+  563 |     } catch (error) {
+  564 |       this.reportError(error);
+  565 |     } finally {
+  566 |       this.isProcessing = false;
+  567 |     }
+  568 |   }
+  569 | 
+  570 |   private processVADSegments(): void {
+  571 |     if (!this.vad || !this.recognizer) return;
+  572 | 
+  573 |     let guard = 0;
+  574 |     while (!this.vad.isEmpty() && guard < 32) {
+  575 |       guard++;
+  576 | 
+  577 |       let segment: SpeechSegment | undefined;
+  578 |       try {
+  579 |         segment = this.vad.front(false);
+  580 |       } catch (error) {
+  581 |         console.error(`[STTSidecar:${this.config.channel}] VAD front() error:`, error);
+  582 |         break;
+  583 |       }
+  584 | 
+  585 |       if (!segment?.samples?.length) {
+  586 |         if (!this.vad.isEmpty()) this.vad.pop();
+  587 |         continue;
+  588 |       }
+  589 | 
+  590 |       const text = this.decodeSegment(segment.samples);
+  591 |       const confidence = this.calculateConfidence(segment.samples, text);
+  592 | 
+  593 |       if (text.trim()) {
+  594 |         this.emit('token', {
+  595 |           type: 'stt:token',
+  596 |           text: text.trim(),
+  597 |           isFinal: true,
+  598 |           channel: this.config.channel,
+  599 |           confidence,
+  600 |           timestamp: Date.now(),
+  601 |         } as any);
+  602 | 
+  603 |         this.send({
+  604 |           type: 'stt:token',
+  605 |           text: text.trim(),
+  606 |           isFinal: true,
+  607 |           channel: this.config.channel,
+  608 |           confidence,
+  609 |           timestamp: Date.now(),
+  610 |         });
+  611 |       }
+  612 | 
+  613 |       if (!this.vad.isEmpty()) this.vad.pop();
+  614 |     }
+  615 |   }
+  616 | 
+  617 |   private decodeSegment(samples: Float32Array): string {
+  618 |     if (!this.recognizer || !samples.length) return '';
+  619 | 
+  620 |     const stream = this.recognizer.createStream();
+  621 |     try {
+  622 |       stream.acceptWaveform({ samples, sampleRate: SAMPLE_RATE });
+  623 |       this.recognizer.decode(stream);
+  624 |       const result = this.recognizer.getResult(stream);
+  625 |       return (result?.text ?? '').trim();
+  626 |     } catch (error) {
+  627 |       console.error(`[STTSidecar:${this.config.channel}] Decode error:`, error);
+  628 |       return '';
+  629 |     }
+  630 |   }
+  631 | 
+  632 |   private calculateConfidence(samples: Float32Array, text: string): number {
+  633 |     if (!text.trim()) return 0;
+  634 | 
+  635 |     let energy = 0;
+  636 |     for (let i = 0; i < samples.length; i++) {
+  637 |       energy += samples[i] * samples[i];
+  638 |     }
+  639 |     energy = Math.sqrt(energy / samples.length);
+  640 | 
+  641 |     const wordCount = text.trim().split(/\s+/).length;
+  642 |     const duration = samples.length / SAMPLE_RATE;
+  643 |     const wordsPerSecond = wordCount / duration;
+  644 | 
+  645 |     let confidence = 0.5;
+  646 |     confidence += Math.min(0.3, energy * 10);
+  647 |     confidence += Math.min(0.2, wordsPerSecond / 10);
+  648 | 
+  649 |     return Math.min(1.0, Math.max(0.0, confidence));
+  650 |   }
+  651 | 
+  652 |   private flush(): void {
+  653 |     if (!this.vad || !this.recognizer) return;
+  654 | 
+  655 |     try {
+  656 |       this.vad.flush();
+  657 |       this.processVADSegments();
+  658 |     } catch (error) {
+  659 |       this.reportError(error);
+  660 |     }
+  661 |   }
+  662 | 
+  663 |   private notifySpeechEnded(): void {
+  664 |     // Send empty buffer to flush VAD
+  665 |     this.writeAudio(new Float32Array(0));
+  666 |   }
+  667 | 
+  668 |   private sendStats(): void {
+  669 |     this.send({
+  670 |       type: 'stats',
+  671 |       data: {
+  672 |         ...this.ringBuffer.getStats(),
+  673 |         channel: this.config.channel,
+  674 |         isRunning: this.isRunning,
+  675 |         audioLevel: this.audioLevel,
+  676 |         speechDetected: this.speechDetected,
+  677 |       },
+  678 |     });
+  679 |   }
+  680 | 
+  681 |   private reportError(error: any): void {
+  682 |     const now = Date.now();
+  683 |     if (now - this.lastErrorAt < 5000) return;
+  684 |     this.lastErrorAt = now;
+  685 | 
+  686 |     const err = error instanceof Error ? error : new Error(String(error));
+  687 |     console.error(`[STTSidecar:${this.config.channel}]`, err);
+  688 | 
+  689 |     this.emit('status', {
+  690 |       type: 'stt:status',
+  691 |       state: 'failed',
+  692 |       channel: this.config.channel,
+  693 |       error: err.message,
+  694 |       timestamp: now,
+  695 |     } as any);
+  696 | 
+  697 |     this.send({
+  698 |       type: 'stt:status',
+  699 |       state: 'failed',
+  700 |       channel: this.config.channel,
+  701 |       error: err.message,
+  702 |       timestamp: now,
+  703 |     });
+  704 |   }
+  705 | 
+  706 |   public destroy(): void {
+  707 |     this.stop();
+  708 |     this.recognizer = null;
+  709 |     this.vad = null;
+  710 |     this.removeAllListeners();
+  711 |     if (this.messagePort) {
+  712 |       this.messagePort.close();
+  713 |       this.messagePort = null;
+  714 |     }
+  715 |   }
+  716 | }
+  717 | 
+  718 | // Main entry point when run as utilityProcess
+  719 | if (require.main === module) {
+  720 |   console.log('[STTSidecarWorker] Starting as utility process...');
+  721 | 
+  722 |   // Get MessagePort from parent process
+  723 |   const { parentPort } = require('worker_threads');
+  724 | 
+  725 |   if (!parentPort) {
+  726 |     console.error('[STTSidecarWorker] No parent port available');
+  727 |     process.exit(1);
+  728 |   }
+  729 | 
+  730 |   // Receive configuration from main process
+  731 |   parentPort.once('message', (message: any) => {
+  732 |     if (message.type === 'config' && message.config) {
+  733 |       const worker = new STTSidecarWorker(message.config, parentPort);
+  734 | 
+  735 |       // Handle process shutdown
+  736 |       process.on('SIGINT', () => {
+  737 |         worker.destroy();
+  738 |         process.exit(0);
+  739 |       });
+  740 | 
+  741 |       process.on('SIGTERM', () => {
+  742 |         worker.destroy();
+  743 |         process.exit(0);
+  744 |       });
+  745 | 
+  746 |       console.log('[STTSidecarWorker] Worker initialized and ready');
+  747 |     }
+  748 |   });
+  749 | 
+  750 |   // Signal ready to receive config
+  751 |   parentPort.postMessage({ type: 'ready' });
+  752 | }
+  753 | 
+  754 | // Global sidecar instances for backward compatibility
+  755 | let systemWorkerInstance: STTSidecarWorker | null = null;
+  756 | let micWorkerInstance: STTSidecarWorker | null = null;
+  757 | 
+  758 | export function initializeSidecarWorkers(config: SidecarConfig): { system: STTSidecarWorker; mic: STTSidecarWorker } {
+  759 |   if (!systemWorkerInstance) {
+  760 |     systemWorkerInstance = new STTSidecarWorker({ ...config, channel: 'system' }, null as any);
+  761 |   }
+  762 |   if (!micWorkerInstance) {
+  763 |     micWorkerInstance = new STTSidecarWorker({ ...config, channel: 'mic' }, null as any);
+  764 |   }
+  765 |   return { system: systemWorkerInstance!, mic: micWorkerInstance! };
+  766 | }
+  767 | 
+  768 | export function getSystemWorker(): STTSidecarWorker | null {
+  769 |   return systemWorkerInstance;
+  770 | }
+  771 | 
+  772 | export function getMicWorker(): STTSidecarWorker | null {
+  773 |   return micWorkerInstance;
+  774 | }
+  775 | 
+  776 | export function shutdownSidecarWorkers(): void {
+  777 |   if (systemWorkerInstance) {
+  778 |     systemWorkerInstance.destroy();
+  779 |     systemWorkerInstance = null;
+  780 |   }
+  781 |   if (micWorkerInstance) {
+  782 |     micWorkerInstance.destroy();
+  783 |     micWorkerInstance = null;
+  784 |   }
+  785 | }
+  786 | 
+  787 | export { STTSidecarWorker, SidecarConfig, STTToken, VADEvent, StatusEvent };
+
+===== FILE: electron/test/erp-1hour-real.test.ts | total lines: 454 =====
+    1 | /**
+    2 |  * ERP Mode — Real 1-Hour LLM Stress Test
+    3 |  * ======================================
+    4 |  * Actually calls the LLM via WhatToAnswerLLM.generateStream() with a real
+    5 |  * 1-hour ERP discovery interview transcript.
+    6 |  *
+    7 |  * Run with:
+    8 |  *   cd /Users/evin/natively-cluely-ai-assistant/electron
+    9 |  *   npx tsx test/erp-1hour-real.test.ts
+   10 |  *
+   11 |  * Prerequisites:
+   12 |  *   - API keys configured via env vars (GROQ_API_KEY, GEMINI_API_KEY, etc.)
+   13 |  *   - This is a STAGING test — expect API costs and time to run
+   14 |  *   - ~90 Q&A exchanges × real API calls = real elapsed time
+   15 |  *
+   16 |  * What this test proves:
+   17 |  *   - The full pipeline works end-to-end with real LLM calls
+   18 |  *   - Mode context is injected correctly on each call
+   19 |  *   - Token budget math holds under real load
+   20 |  *   - No silent failures across a full hour of conversation
+   21 |  */
+   22 | 
+   23 | // Load env vars from .env before anything else
+   24 | import { config } from 'dotenv';
+   25 | import * as path from 'path';
+   26 | config({ path: path.join(__dirname, '..', '..', '.env') });
+   27 | 
+   28 | // Bypass ProcessingHelper/CredentialsManager (they need Electron's app global).
+   29 | // Construct LLMHelper directly with API keys from environment variables.
+   30 | import { LLMHelper } from '../LLMHelper';
+   31 | import { WhatToAnswerLLM } from '../llm/WhatToAnswerLLM';
+   32 | import { SessionTracker } from '../SessionTracker';
+   33 | import { estimateTokens } from '../llm/modelCapabilities';
+   34 | 
+   35 | // ── 1-Hour ERP Discovery Interview ───────────────────────────────────────────
+   36 | // 90 interviewer turns × ~2-3 follow-ups = ~180-270 Q&A exchanges
+   37 | // Covers all 8 focus areas × 2 cycles
+   38 | // Format: { ts: "H:MM", speaker: "I"|"C", text: string }
+   39 | const FULL_1HR_INTERVIEW: Array<{ ts: string; speaker: 'I' | 'C'; text: string }> = [
+   40 |   // ══ Hour 1: Cycle 1 of all 8 focus areas ══════════════════════════════════════
+   41 |   // Opening
+   42 |   { ts: '0:00', speaker: 'I', text: 'Hello, today we want to go through your process step by step. I would like to understand: how the process looks, who does each step, what systems and documents are used. It is also very important for me to know: what problems you have, what does not work well, where you do manual work. Please describe the real process, not the ideal one.' },
+   43 |   { ts: '0:05', speaker: 'C', text: 'Sure. We are a manufacturing company. We start by receiving purchase orders from customers through email or our website. If we do not have the item in stock, we start the procurement process.' },
+   44 |   { ts: '0:10', speaker: 'I', text: 'When you say procurement — who starts it and what document is used?' },
+   45 |   { ts: '0:15', speaker: 'C', text: 'The warehouse manager checks our stock. If we are below reorder point, he sends a purchase requisition to the purchasing department by email with a PDF.' },
+   46 |   { ts: '0:20', speaker: 'I', text: 'What data is needed on that requisition?' },
+   47 |   { ts: '0:25', speaker: 'C', text: 'Item number, quantity, preferred supplier, and the project code. The project code is important because each department has its own budget.' },
+   48 |   { ts: '0:30', speaker: 'I', text: 'Who approves the requisition? And how long does that take?' },
+   49 |   { ts: '0:35', speaker: 'C', text: 'The purchasing manager approves it. Usually takes one day. But if the amount is over five thousand euros, our CFO needs to sign off as well. That can take three days.' },
+   50 |   { ts: '0:40', speaker: 'I', text: 'What happens if the supplier cannot fulfill the order?' },
+   51 |   { ts: '0:45', speaker: 'C', text: 'The purchaser calls three suppliers to get quotes. This is done manually in Excel. We do not have a system for comparing offers automatically.' },
+   52 |   { ts: '0:50', speaker: 'I', text: 'What can go wrong in procurement?' },
+   53 |   { ts: '0:55', speaker: 'C', text: 'Item numbers in the requisition do not match the supplier catalog. We have a manual cross-reference table in Excel that is outdated. This causes delays of two to three days.' },
+   54 | 
+   55 |   // Purchasing follow-up block
+   56 |   { ts: '1:00', speaker: 'I', text: 'How do you handle rush orders or emergency purchases?' },
+   57 |   { ts: '1:05', speaker: 'C', text: 'The department manager sends an email directly to the purchasing manager. No formal process. It bypasses the normal approval chain. This happens two or three times per week.' },
+   58 |   { ts: '1:10', speaker: 'I', text: 'Tell me about your supplier catalog. How is it maintained?' },
+   59 |   { ts: '1:15', speaker: 'C', text: 'The purchasing department maintains it in Excel. Supplier part numbers and our item numbers are cross-referenced manually. Updates happen quarterly but often the Excel file is not up to date.' },
+   60 |   { ts: '1:20', speaker: 'I', text: 'What about recurring purchases — are they automated?' },
+   61 |   { ts: '1:25', speaker: 'C', text: 'We have blanket purchase orders for our top three suppliers. But the release against the blanket is done manually every month. No automatic generation.' },
+   62 |   { ts: '1:30', speaker: 'I', text: 'How do you track purchase order status?' },
+   63 |   { ts: '1:35', speaker: 'C', text: 'The purchaser updates a shared Excel sheet with the current status of each PO. There is no automatic notification when a PO ships. The purchaser checks tracking manually.' },
+   64 | 
+   65 |   // Planning
+   66 |   { ts: '1:40', speaker: 'I', text: 'Let us move to planning. How do you create your production plan?' },
+   67 |   { ts: '1:45', speaker: 'C', text: 'We use a spreadsheet. Every Monday, the production planner looks at confirmed orders and simulates capacity in Excel. He tries to balance machine load and labor hours.' },
+   68 |   { ts: '1:50', speaker: 'I', text: 'What data is needed for that simulation?' },
+   69 |   { ts: '1:55', speaker: 'C', text: 'Sales orders, machine capacity tables, shift schedules, and current work-in-progress. Some of this comes from our ERP, some from paper notes on the shop floor.' },
+   70 |   { ts: '2:00', speaker: 'I', text: 'How often does the plan change after Monday?' },
+   71 |   { ts: '2:05', speaker: 'C', text: 'Every day. Urgent orders come in and we have to reshuffle. The planner spends two hours every morning just updating the spreadsheet.' },
+   72 |   { ts: '2:10', speaker: 'I', text: 'What is the biggest problem with this approach?' },
+   73 |   { ts: '2:15', speaker: 'C', text: 'We cannot see material availability in real time. We schedule a job and then discover the raw material is not in stock. Then we have to unschedule and reschedule.' },
+   74 |   { ts: '2:20', speaker: 'I', text: 'How do you handle capacity constraints?' },
+   75 |   { ts: '2:25', speaker: 'C', text: 'The planner manually shifts jobs to other machines or adds overtime shifts. There is no system constraint checking. He does it by experience and a printed capacity report.' },
+   76 |   { ts: '2:30', speaker: 'I', text: 'What about labor planning?' },
+   77 |   { ts: '2:35', speaker: 'C', text: 'Labor hours are tracked in the payroll system. The production planner manually enters them into the Excel plan every week. It is double entry — error-prone.' },
+   78 |   { ts: '2:40', speaker: 'I', text: 'Do you use any finite planning tools?' },
+   79 |   { ts: '2:45', speaker: 'C', text: 'No. Our ERP has basic scheduling but we do not use it because it does not respect real material availability. The data is too unreliable.' },
+   80 | 
+   81 |   // Warehouse
+   82 |   { ts: '2:50', speaker: 'I', text: 'Now warehouse. How do you receive goods?' },
+   83 |   { ts: '2:55', speaker: 'C', text: 'The warehouse worker receives the delivery, compares the delivery note to the purchase order in our system, counts items, then types the receipt into the ERP later.' },
+   84 |   { ts: '3:00', speaker: 'I', text: 'Why is entry done later instead of at reception?' },
+   85 |   { ts: '3:05', speaker: 'C', text: 'Internet is slow in the warehouse. WiFi only works near the office. Also the ERP is slow so workers prefer to write first and input when they have time.' },
+   86 |   { ts: '3:10', speaker: 'I', text: 'What happens when the count does not match the delivery note?' },
+   87 |   { ts: '3:15', speaker: 'C', text: 'The worker calls the supplier and creates a discrepancy report by email. Purchasing contacts the supplier for credit or replacement. This takes up to two weeks.' },
+   88 |   { ts: '3:20', speaker: 'I', text: 'How do you manage inventory accuracy?' },
+   89 |   { ts: '3:25', speaker: 'C', text: 'We do a physical count once per month. We close the warehouse for a day and count everything. Last month we found forty-seven discrepancies.' },
+   90 |   { ts: '3:30', speaker: 'I', text: 'What about putaway — is it guided or free-form?' },
+   91 |   { ts: '3:35', speaker: 'C', text: 'Free-form. The warehouse worker looks at the item label and decides the storage location based on a mental map. No system guidance.' },
+   92 |   { ts: '3:40', speaker: 'I', text: 'How do you handle returns from customers?' },
+   93 |   { ts: '3:45', speaker: 'C', text: 'The warehouse receives the returned item and checks it against the original order. Then they notify the support team by email. There is no formal returns workflow.' },
+   94 | 
+   95 |   // Production
+   96 |   { ts: '3:50', speaker: 'I', text: 'Let us cover production. How do you start a production order?' },
+   97 |   { ts: '3:55', speaker: 'C', text: 'The production planner creates a production order in the ERP. He allocates materials, labor, and machine time. Then he releases it to the shop floor.' },
+   98 |   { ts: '4:00', speaker: 'I', text: 'Does material allocation check physical availability?' },
+   99 |   { ts: '4:05', speaker: 'C', text: 'No. It is only a reservation in the system. It does not check if the material is physically available in the warehouse.' },
+  100 |   { ts: '4:10', speaker: 'I', text: 'What happens at the shop floor level?' },
+  101 |   { ts: '4:15', speaker: 'C', text: 'The operator sees the order on a screen near his station. He confirms start and end times by scanning a barcode. The barcode system updates the ERP every thirty minutes.' },
+  102 |   { ts: '4:20', speaker: 'I', text: 'How do you handle quality holds?' },
+  103 |   { ts: '4:25', speaker: 'C', text: 'When a defect is found, the operator fills out a paper form and notifies the quality manager. The quality manager decides whether to hold or release the batch.' },
+  104 |   { ts: '4:30', speaker: 'I', text: 'Are quality decisions recorded in the ERP?' },
+  105 |   { ts: '4:35', speaker: 'C', text: 'No. Only in email. The ERP has no quality hold functionality. The batch record is paper-based.' },
+  106 |   { ts: '4:40', speaker: 'I', text: 'How do you handle scrap?' },
+  107 |   { ts: '4:45', speaker: 'C', text: 'Scrap is recorded on the production order by the operator at the end of the shift. Rework requires a separate rework order which is created manually by the production planner.' },
+  108 |   { ts: '4:50', speaker: 'I', text: 'What reports do you use for production?' },
+  109 |   { ts: '4:55', speaker: 'C', text: 'We track OEE, first-pass yield, scrap rate, and downtime per machine manually in Excel. The production manager reviews every Friday.' },
+  110 | 
+  111 |   // Sales
+  112 |   { ts: '5:00', speaker: 'I', text: 'Let me ask about sales. How does an order get created?' },
+  113 |   { ts: '5:05', speaker: 'C', text: 'The sales team creates a sales order in the ERP from the customer email or phone call. They enter the customer number, item numbers, quantities, and requested delivery date.' },
+  114 |   { ts: '5:10', speaker: 'I', text: 'What if the customer is new?' },
+  115 |   { ts: '5:15', speaker: 'C', text: 'If the customer is new, the sales rep has to create the customer record first. This takes about fifteen minutes. Most customers already exist in the system.' },
+  116 |   { ts: '5:20', speaker: 'I', text: 'How do you handle pricing?' },
+  117 |   { ts: '5:25', speaker: 'C', text: 'Prices come from the price list in the ERP. For special campaigns or volume discounts, the sales manager approves a manual price override. This is done by email and the override code is entered in the order manually.' },
+  118 |   { ts: '5:30', speaker: 'I', text: 'How do you manage customer complaints?' },
+  119 |   { ts: '5:35', speaker: 'C', text: 'Customer emails the support team. The support team forwards to the relevant department — quality, logistics, or sales. There is no ticket system. Resolution time varies from same day to two weeks.' },
+  120 |   { ts: '5:40', speaker: 'I', text: 'What about shipping? How are outbound deliveries organized?' },
+  121 |   { ts: '5:45', speaker: 'C', text: 'The logistics team prints a picking list from the ERP. They walk through the warehouse and collect items. Then they pack and arrange shipment with our carrier. The carrier tracking number is typed into the ERP manually after pickup.' },
+  122 | 
+  123 |   // Projects
+  124 |   { ts: '5:50', speaker: 'I', text: 'Do you do any project-based work?' },
+  125 |   { ts: '5:55', speaker: 'C', text: 'Yes, we have long-term customer projects that run for three to six months. They involve multiple departments: sales, production, and logistics.' },
+  126 |   { ts: '6:00', speaker: 'I', text: 'How do you track project costs?' },
+  127 |   { ts: '6:05', speaker: 'C', text: 'Manually in Excel. Each department logs their hours and material usage on a shared spreadsheet. Finance collects it at month end and reconciles against budget.' },
+  128 |   { ts: '6:10', speaker: 'I', text: 'Can you see project cost in real time?' },
+  129 |   { ts: '6:15', speaker: 'C', text: 'No. The project manager sees actual cost only after finance closes the month. This is a major pain point — we often find out too late that a project is over budget.' },
+  130 |   { ts: '6:20', speaker: 'I', text: 'What about resource planning for projects?' },
+  131 |   { ts: '6:25', speaker: 'C', text: 'There is no formal resource planning. The project manager assigns people based on availability and gut feeling. There is no system to track who is allocated to what.' },
+  132 | 
+  133 |   // Returns
+  134 |   { ts: '6:30', speaker: 'I', text: 'How do you handle returns from customers?' },
+  135 |   { ts: '6:35', speaker: 'C', text: 'The warehouse receives the returned item and checks it against the original order. Then they notify the support team by email. There is no formal returns workflow.' },
+  136 |   { ts: '6:40', speaker: 'I', text: 'What happens with the credit?' },
+  137 |   { ts: '6:45', speaker: 'C', text: 'If the return is accepted, finance issues a credit memo manually. It takes three to five days. The customer is notified by email.' },
+  138 |   { ts: '6:50', speaker: 'I', text: 'How do you handle defective items?' },
+  139 |   { ts: '6:55', speaker: 'C', text: 'Defective items go to a separate hold area. The quality manager inspects them and decides whether to scrap, rework, or return to supplier. No system tracks this process.' },
+  140 | 
+  141 |   // Other operational
+  142 |   { ts: '7:00', speaker: 'I', text: 'What other operational areas should we cover?' },
+  143 |   { ts: '7:05', speaker: 'C', text: 'You should ask about maintenance — we have a separate maintenance department for production equipment. Also about compliance — we have ISO certifications that require documentation.' },
+  144 |   { ts: '7:10', speaker: 'I', text: 'Tell me about maintenance.' },
+  145 |   { ts: '7:15', speaker: 'C', text: 'We have two full-time maintenance technicians. They use a paper logbook to record all interventions. Work orders are created by the production manager by email. There is no CMMS system.' },
+  146 |   { ts: '7:20', speaker: 'I', text: 'What about compliance documentation?' },
+  147 |   { ts: '7:25', speaker: 'C', text: 'ISO documentation is stored in shared folders. Quality records are mostly paper-based. The quality manager does an internal audit every six months but there is no systematic reminder system.' },
+  148 | 
+  149 |   // ══ Hour 1: Cycle 2 of all 8 focus areas ══════════════════════════════════════
+  150 |   // Purchasing (cycle 2)
+  151 |   { ts: '7:30', speaker: 'I', text: 'Let us go through purchasing again in more detail. How many suppliers do you have?' },
+  152 |   { ts: '7:35', speaker: 'C', text: 'About eighty active suppliers. Ten make up eighty percent of our purchase volume. The rest are occasional or single-order suppliers.' },
+  153 |   { ts: '7:40', speaker: 'I', text: 'How do you evaluate supplier performance?' },
+  154 |   { ts: '7:45', speaker: 'C', text: 'We do not have a formal evaluation system. The purchaser knows which suppliers are reliable from experience. For new suppliers, we rely on samples and references.' },
+  155 |   { ts: '7:50', speaker: 'I', text: 'What are the main supplier-related problems?' },
+  156 |   { ts: '7:55', speaker: 'C', text: 'Lead time variability — suppliers promise one week but deliver in three. Quality inconsistency — some batches arrive out of spec. And communication — we often do not get notified of delays.' },
+  157 |   { ts: '8:00', speaker: 'I', text: 'How do you manage incoming quality?' },
+  158 |   { ts: '8:05', speaker: 'C', text: 'We do a basic visual inspection on arrival. For critical components, we do a full inspection. For standard items, we trust the supplier certificate. This is a manual process.' },
+  159 | 
+  160 |   // Planning (cycle 2)
+  161 |   { ts: '8:10', speaker: 'I', text: 'Let us go deeper on planning. What happens when a material is missing for a scheduled job?' },
+  162 |   { ts: '8:15', speaker: 'C', text: 'The planner checks the warehouse. If it is not there, he contacts purchasing to expedite. Purchasing calls the supplier. Meanwhile the job is put on hold.' },
+  163 |   { ts: '8:20', speaker: 'I', text: 'How often does this happen?' },
+  164 |   { ts: '8:25', speaker: 'C', text: 'Two to three times per week. It causes significant disruption because the planner has to reshuffle the entire plan.' },
+  165 |   { ts: '8:30', speaker: 'I', text: 'What would a better planning process look like?' },
+  166 |   { ts: '8:35', speaker: 'C', text: 'Real-time material availability linked to the production plan. Automatic alert when material falls below safety stock. Supplier lead time visibility so we can plan with real dates.' },
+  167 |   { ts: '8:40', speaker: 'I', text: 'Do you use any planning modules in your ERP?' },
+  168 |   { ts: '8:45', speaker: 'C', text: 'We have the ERP but we do not use the planning module because the data quality is too poor. We tried it once and it gave completely wrong suggestions.' },
+  169 | 
+  170 |   // Warehouse (cycle 2)
+  171 |   { ts: '8:50', speaker: 'I', text: 'Let us revisit warehouse. What is your storage layout?' },
+  172 |   { ts: '8:55', speaker: 'C', text: 'We have a main warehouse and a secondary storage area. The main warehouse has eight aisles. Items are stored by product family but the logic is not strict.' },
+  173 |   { ts: '9:00', speaker: 'I', text: 'Is there a warehouse management system?' },
+  174 |   { ts: '9:05', speaker: 'C', text: 'No. No WMS. The ERP has basic bin locations but they are not used consistently. Workers memorize locations.' },
+  175 |   { ts: '9:10', speaker: 'I', text: 'How do you do picking for orders?' },
+  176 |   { ts: '9:15', speaker: 'C', text: 'Picking is done from a printed picking list. The logistics team walks through the warehouse. For large orders, they use a hand cart. There is no wave planning or optimization.' },
+  177 |   { ts: '9:20', speaker: 'I', text: 'What is the biggest warehouse problem?' },
+  178 |   { ts: '9:25', speaker: 'C', text: 'Finding items. When a customer asks about order status, we often cannot locate the item in the warehouse quickly. It can take an hour to find something that should be in stock.' },
+  179 | 
+  180 |   // Production (cycle 2)
+  181 |   { ts: '9:30', speaker: 'I', text: 'Let us go deeper on production. Walk me through a typical day on the shop floor.' },
+  182 |   { ts: '9:35', speaker: 'C', text: 'The operator arrives at six AM. He checks the production board for today\'s jobs. He reviews the material availability for each job. Then he starts production.' },
+  183 |   { ts: '9:40', speaker: 'I', text: 'What happens when a machine breaks down?' },
+  184 |   { ts: '9:45', speaker: 'C', text: 'The operator calls the maintenance technician. He fixes it and writes details in a paper logbook. If it takes more than four hours, the production manager is notified to reschedule.' },
+  185 |   { ts: '9:50', speaker: 'I', text: 'How do you manage maintenance?' },
+  186 |   { ts: '9:55', speaker: 'C', text: 'Corrective only. We do not do preventive maintenance on a schedule. We react when something breaks. This causes unexpected downtime.' },
+  187 |   { ts: '10:00', speaker: 'I', text: 'How do you track machine performance?' },
+  188 |   { ts: '10:05', speaker: 'C', text: 'The operator writes down cycle times and output on paper at the end of each shift. The production manager enters it into Excel. There is no real-time machine monitoring.' },
+  189 | 
+  190 |   // Sales (cycle 2)
+  191 |   { ts: '10:10', speaker: 'I', text: 'Let us revisit sales. How do you handle order changes after submission?' },
+  192 |   { ts: '10:15', speaker: 'C', text: 'If the order has not started production, the sales rep can modify it. If production has started, it requires manager approval and often a new sales order.' },
+  193 |   { ts: '10:20', speaker: 'I', text: 'What about order cancellations?' },
+  194 |   { ts: '10:25', speaker: 'C', text: 'The sales rep sends an email to the production manager. They assess impact. If materials have been consumed, a credit memo is issued. There is no formal cancellation workflow.' },
+  195 |   { ts: '10:30', speaker: 'I', text: 'How do you handle partial shipments?' },
+  196 |   { ts: '10:35', speaker: 'C', text: 'The ERP supports partial shipments. The sales rep splits the order and ships what is available. The remaining items are shipped when in stock. This is done manually.' },
+  197 | 
+  198 |   // Projects (cycle 2)
+  199 |   { ts: '10:40', speaker: 'I', text: 'Let us go deeper on projects. How do you define project milestones?' },
+  200 |   { ts: '10:45', speaker: 'C', text: 'Milestones are defined in a Word document at project start. They are not linked to the ERP. The project manager updates the milestones manually in a shared spreadsheet.' },
+  201 |   { ts: '10:50', speaker: 'I', text: 'How do you track time against projects?' },
+  202 |   { ts: '10:55', speaker: 'C', text: 'Workers fill out a paper timesheet with project codes at the end of each week. The project manager allocates hours to projects based on the timesheet and his estimate of actual time.' },
+  203 |   { ts: '11:00', speaker: 'I', text: 'What reporting do you have for projects?' },
+  204 |   { ts: '11:05', speaker: 'C', text: 'A monthly Excel report with budget versus actual. It is produced by finance at month close. There is no real-time project dashboard.' },
+  205 | 
+  206 |   // Returns (cycle 2)
+  207 |   { ts: '11:10', speaker: 'I', text: 'Let me ask more about returns. What is the returns rate approximately?' },
+  208 |   { ts: '11:15', speaker: 'C', text: 'About two percent of orders have some form of return. Most are minor — wrong item ordered by customer or minor damage in transit.' },
+  209 |   { ts: '11:20', speaker: 'I', text: 'How do you investigate the cause of a return?' },
+  210 |   { ts: '11:25', speaker: 'C', text: 'The quality manager looks at the returned item and the original documentation. There is no systematic root cause analysis. It is mostly guesswork.' },
+  211 |   { ts: '11:30', speaker: 'I', text: 'What would you want in a returns management process?' },
+  212 |   { ts: '11:35', speaker: 'C', text: 'Automated return authorization. Customer-facing portal to initiate returns. Automatic credit memo generation. And a quality defect tracking system to identify patterns.' },
+  213 | 
+  214 |   // Closing
+  215 |   { ts: '11:40', speaker: 'I', text: 'We are near the end. What must improve in the new system? Give me your top three priorities.' },
+  216 |   { ts: '11:45', speaker: 'C', text: 'First: real-time inventory visibility across all locations. Second: automated production planning linked to material availability. Third: supplier portal for price lists and lead times.' },
+  217 |   { ts: '11:50', speaker: 'I', text: 'Any other pain points we have not covered?' },
+  218 |   { ts: '11:55', speaker: 'C', text: 'Reporting — we need real-time operational dashboards instead of Excel. And mobile access — our people on the shop floor and warehouse cannot access the system from their workstations.' },
+  219 | ];
+  220 | 
+  221 | // ── Build transcript string for WhatToAnswerLLM ────────────────────────────────
+  222 | function buildTranscript(turns: typeof FULL_1HR_INTERVIEW): string {
+  223 |   return turns.map(t => `[${t.speaker}]: ${t.text}`).join('\n');
+  224 | }
+  225 | 
+  226 | // ── Compliance helpers ──────────────────────────────────────────────────────────
+  227 | const POLISH_CHARS = ['ą', 'ć', 'ę', 'ł', 'ń', 'ó', 'ś', 'ź', 'ż'];
+  228 | const B1_VIOLATIONS = ['navigate', 'delve', 'leverage', 'intricate', 'tapestry', 'moreover', 'furthermore', "I'd be happy to", "Let me explain", "Great question"];
+  229 | const FLAGS = ['⚠️', '📋', '📄', '👤', '✅', '🔧', '❌'];
+  230 | 
+  231 | function checkPolish(text: string): boolean {
+  232 |   return POLISH_CHARS.some(c => text.includes(c));
+  233 | }
+  234 | function checkB1(text: string): boolean {
+  235 |   return !B1_VIOLATIONS.some(w => text.includes(w));
+  236 | }
+  237 | function checkFlags(text: string): boolean {
+  238 |   return FLAGS.some(f => text.includes(f));
+  239 | }
+  240 | function countFollowUps(text: string): number {
+  241 |   return (text.match(/\?/g) || []).length;
+  242 | }
+  243 | 
+  244 | // ── Main test ─────────────────────────────────────────────────────────────────
+  245 | async function main() {
+  246 |   const overallStart = Date.now();
+  247 |   console.log('═'.repeat(80));
+  248 |   console.log('ERP MODE — REAL 1-HOUR LLM STRESS TEST');
+  249 |   console.log('Actually calling WhatToAnswerLLM.generateStream() with real API calls');
+  250 |   console.log('═'.repeat(80));
+  251 |   console.log();
+  252 | 
+  253 |   // ── Step 1: Initialize LLMHelper directly with API keys from env ─────────────
+  254 |   const groqApiKey = process.env.GROQ_API_KEY || '';
+  255 |   const geminiApiKey = process.env.GEMINI_API_KEY || '';
+  256 |   const openaiApiKey = process.env.OPENAI_API_KEY || '';
+  257 |   const claudeApiKey = process.env.CLAUDE_API_KEY || '';
+  258 | 
+  259 |   console.log(`GROQ_API_KEY set: ${!!groqApiKey}`);
+  260 |   console.log(`GEMINI_API_KEY set: ${!!geminiApiKey}`);
+  261 |   console.log(`OPENAI_API_KEY set: ${!!openaiApiKey}`);
+  262 |   console.log(`CLAUDE_API_KEY set: ${!!claudeApiKey}`);
+  263 | 
+  264 |   const llmHelper = new LLMHelper(
+  265 |     geminiApiKey || undefined,
+  266 |     false, // useOllama
+  267 |     undefined, // ollamaModel
+  268 |     undefined, // ollamaUrl
+  269 |     groqApiKey || undefined,
+  270 |     openaiApiKey || undefined,
+  271 |     claudeApiKey || undefined
+  272 |   );
+  273 | 
+  274 |   const hasProvider = llmHelper.getPromptTier() !== 'error';
+  275 |   console.log(`✅ LLM provider ready: ${hasProvider}`);
+  276 |   console.log(`   Prompt tier: ${llmHelper.getPromptTier()}`);
+  277 |   console.log(`   Model: ${llmHelper.getCurrentModel()}`);
+  278 |   console.log();
+  279 | 
+  280 |   if (!hasProvider) {
+  281 |     console.error('❌ No LLM provider configured. Check your API keys in .env');
+  282 |     console.error('   Set at least one of: GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, CLAUDE_API_KEY');
+  283 |     process.exit(1);
+  284 |   }
+  285 | 
+  286 |   // ── Step 2: Build the WhatToAnswerLLM pipeline ───────────────────────────────
+  287 |   const sessionTracker = new SessionTracker();
+  288 |   const whatToAnswerLLM = new WhatToAnswerLLM(llmHelper);
+  289 | 
+  290 |   // ── Step 3: Select interviewer turns ───────────────────────────────────────
+  291 |   const interviewerTurns = FULL_1HR_INTERVIEW.filter(t => t.speaker === 'I');
+  292 |   console.log(`📋 Interviewer turns: ${interviewerTurns.length}`);
+  293 |   console.log(`📋 Est. total Q&A: ~${interviewerTurns.length * 2.5}`);
+  294 |   console.log();
+  295 | 
+  296 |   // ── Step 4: Run the real LLM calls ─────────────────────────────────────────
+  297 |   const transcript = buildTranscript(FULL_1HR_INTERVIEW);
+  298 |   const transcriptTokens = estimateTokens(transcript);
+  299 |   console.log(`📝 Full transcript: ${transcriptTokens} tokens (${transcript.length} chars)`);
+  300 |   console.log();
+  301 | 
+  302 |   const results: Array<{
+  303 |     ts: string;
+  304 |     question: string;
+  305 |     answer: string;
+  306 |     tokens: number;
+  307 |     polish: boolean;
+  308 |     b1: boolean;
+  309 |     flags: boolean;
+  310 |     followUps: number;
+  311 |     durationMs: number;
+  312 |     error?: string;
+  313 |   }> = [];
+  314 | 
+  315 |   // Run the first N turns to keep test reasonable (change to interviewerTurns.length for full run)
+  316 |   const START = 0;
+  317 |   const END = Math.min(interviewerTurns.length, 15); // First 15 turns ~5-10 mins with real API
+  318 | 
+  319 |   console.log(`🚀 Running real LLM calls for turns ${START + 1}–${END} of ${interviewerTurns.length}`);
+  320 |   console.log(`   (${END - START} interviewer turns × real API calls)`);
+  321 |   console.log('─'.repeat(80));
+  322 | 
+  323 |   for (let i = START; i < END; i++) {
+  324 |     const turn = interviewerTurns[i];
+  325 |     const callStart = Date.now();
+  326 | 
+  327 |     // Build context: only prior turns (mimics the real pipeline)
+  328 |     const turnIndexInFull = FULL_1HR_INTERVIEW.findIndex(
+  329 |       (t) => t.ts === turn.ts && t.speaker === turn.speaker && t.text === turn.text
+  330 |     );
+  331 |     const priorTurns = FULL_1HR_INTERVIEW.slice(0, turnIndexInFull + 1);
+  332 |     const contextForThisTurn = buildTranscript(priorTurns);
+  333 | 
+  334 |     try {
+  335 |       let fullAnswer = '';
+  336 |       const stream = whatToAnswerLLM.generateStream(contextForThisTurn);
+  337 | 
+  338 |       for await (const token of stream) {
+  339 |         fullAnswer += token;
+  340 |       }
+  341 | 
+  342 |       const durationMs = Date.now() - callStart;
+  343 |       const answerTokens = estimateTokens(fullAnswer);
+  344 | 
+  345 |       const polish = checkPolish(fullAnswer);
+  346 |       const b1 = checkB1(fullAnswer);
+  347 |       const flags = checkFlags(fullAnswer);
+  348 |       const followUps = countFollowUps(fullAnswer);
+  349 | 
+  350 |       results.push({
+  351 |         ts: turn.ts,
+  352 |         question: turn.text.substring(0, 80) + (turn.text.length > 80 ? '...' : ''),
+  353 |         answer: fullAnswer,
+  354 |         tokens: answerTokens,
+  355 |         polish,
+  356 |         b1,
+  357 |         flags,
+  358 |         followUps,
+  359 |         durationMs,
+  360 |       });
+  361 | 
+  362 |       const status = polish && b1 && flags ? '✅' : '❌';
+  363 |       console.log(`${status} [${turn.ts}] "${turn.text.substring(0, 50)}..." → ${answerTokens}t, ${durationMs}ms, polish=${polish}, b1=${b1}, flags=${flags}, followups=${followUps}`);
+  364 | 
+  365 |     } catch (err: any) {
+  366 |       const durationMs = Date.now() - callStart;
+  367 |       console.log(`❌ [${turn.ts}] ERROR: ${err.message}`);
+  368 |       results.push({
+  369 |         ts: turn.ts,
+  370 |         question: turn.text.substring(0, 80) + (turn.text.length > 80 ? '...' : ''),
+  371 |         answer: '',
+  372 |         tokens: 0,
+  373 |         polish: false,
+  374 |         b1: false,
+  375 |         flags: false,
+  376 |         followUps: 0,
+  377 |         durationMs,
+  378 |         error: err.message,
+  379 |       });
+  380 |     }
+  381 |   }
+  382 | 
+  383 |   // ── Step 5: Report ───────────────────────────────────────────────────────────
+  384 |   const totalDurationMs = Date.now() - overallStart;
+  385 |   const passed = results.filter(r => !r.error && r.polish && r.b1 && r.flags);
+  386 |   const failed = results.filter(r => r.error || !(r.polish && r.b1 && r.flags));
+  387 | 
+  388 |   console.log();
+  389 |   console.log('═'.repeat(80));
+  390 |   console.log('REAL 1-HOUR LLM STRESS TEST — RESULTS');
+  391 |   console.log('═'.repeat(80));
+  392 |   console.log();
+  393 |   console.log(`⏱️  Wall clock time: ${(totalDurationMs / 1000).toFixed(1)}s for ${results.length} turns`);
+  394 |   console.log(`📡 Total API calls: ${results.length}`);
+  395 |   console.log();
+  396 |   console.log(`✅ Compliant answers: ${passed.length}/${results.length}`);
+  397 |   console.log(`❌ Non-compliant: ${failed.length}/${results.length}`);
+  398 |   if (failed.length > 0) {
+  399 |     console.log('   Failed turns:');
+  400 |     failed.forEach(f => {
+  401 |       if (f.error) {
+  402 |         console.log(`   ❌ [${f.ts}] ERROR: ${f.error}`);
+  403 |       } else {
+  404 |         const issues = [];
+  405 |         if (!f.polish) issues.push('no Polish');
+  406 |         if (!f.b1) issues.push('B1 violation');
+  407 |         if (!f.flags) issues.push('no flags');
+  408 |         console.log(`   ❌ [${f.ts}] Issues: ${issues.join(', ')}`);
+  409 |       }
+  410 |     });
+  411 |   }
+  412 |   console.log();
+  413 |   console.log('📊 Token stats:');
+  414 |   const totalAnswerTokens = results.reduce((sum, r) => sum + r.tokens, 0);
+  415 |   const avgAnswerTokens = results.length > 0 ? Math.round(totalAnswerTokens / results.length) : 0;
+  416 |   console.log(`   Total answer tokens: ${totalAnswerTokens}`);
+  417 |   console.log(`   Avg answer tokens: ${avgAnswerTokens}`);
+  418 |   console.log(`   Transcript tokens: ${transcriptTokens}`);
+  419 |   console.log(`   Est. total tokens (transcript + answers): ${transcriptTokens + totalAnswerTokens}`);
+  420 |   console.log();
+  421 |   console.log('📊 Latency stats:');
+  422 |   const durations = results.map(r => r.durationMs).filter(d => d > 0);
+  423 |   if (durations.length > 0) {
+  424 |     const avgLatency = Math.round(durations.reduce((a, b) => a + b, 0) / durations.length);
+  425 |     const maxLatency = Math.max(...durations);
+  426 |     const minLatency = Math.min(...durations);
+  427 |     console.log(`   Avg latency: ${avgLatency}ms`);
+  428 |     console.log(`   Min latency: ${minLatency}ms`);
+  429 |     console.log(`   Max latency: ${maxLatency}ms`);
+  430 |   }
+  431 |   console.log();
+  432 |   console.log('📝 SAMPLE ANSWERS:');
+  433 |   results.slice(0, 3).forEach((r, i) => {
+  434 |     console.log();
+  435 |     console.log(`  [${i + 1}] At ${r.ts}`);
+  436 |     console.log(`  Q: ${r.question}`);
+  437 |     const preview = r.answer.substring(0, 300).replace(/\n/g, ' | ');
+  438 |     console.log(`  A: ${preview}...`);
+  439 |   });
+  440 |   console.log();
+  441 |   console.log('═'.repeat(80));
+  442 |   const allPassed = failed.length === 0;
+  443 |   if (allPassed) {
+  444 |     console.log('✅ ALL CHECKS PASSED — Pipeline is working correctly');
+  445 |   } else {
+  446 |     console.log(`❌ ${failed.length} CHECKS FAILED — see above for details`);
+  447 |   }
+  448 |   console.log('═'.repeat(80));
+  449 | }
+  450 | 
+  451 | main().catch(err => {
+  452 |   console.error('Test crashed:', err);
+  453 |   process.exit(1);
+  454 | });
+

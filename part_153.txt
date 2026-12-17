@@ -1,0 +1,1783 @@
+===== FILE: native-module/src/stealth_window.rs | total lines: 231 =====
+    1 | //! Stealth-window attributes for the overlay BrowserWindow on macOS.
+    2 | //!
+    3 | //! Electron's `type: 'panel'` sets `NSWindowStyleMaskNonactivatingPanel`,
+    4 | //! which is necessary but not sufficient for true Spotlight/Alfred-grade
+    5 | //! stealth. The style mask lives in two places (AppKit's NSWindow + the
+    6 | //! WindowServer's per-window tag bitmap) and Electron's path frequently
+    7 | //! desyncs the two, so we also call the private `_setPreventsActivation:`
+    8 | //! SPI to write the WindowServer tag directly.
+    9 | //!
+   10 | //! This module applies the additional NSWindow properties Electron does not
+   11 | //! expose:
+   12 | //!
+   13 | //!   • `becomesKeyOnlyIfNeeded = YES` — clicks on the panel only make it the
+   14 | //!     key window if the click lands on a control that needs key (e.g. a text
+   15 | //!     input). Clicks on buttons / surfaces do NOT promote the panel to key,
+   16 | //!     which means the user's foreground app keeps key state and frontmost
+   17 | //!     status everywhere observable (dock, menu bar, screen-share, focus
+   18 | //!     followers). This is THE attribute that fixes "clicking any button on
+   19 | //!     Natively dims my Zoom window."
+   20 | //!
+   21 | //!   • `hidesOnDeactivate = NO` — without this, macOS auto-hides the panel
+   22 | //!     when another app activates. Combined with becomesKeyOnlyIfNeeded,
+   23 | //!     this keeps the overlay continuously visible while the user types in
+   24 | //!     other apps.
+   25 | //!
+   26 | //!   • `collectionBehavior` — joins all spaces, full-screen aux, ignores
+   27 | //!     window cycling. The auxiliary flag is what lets the overlay render
+   28 | //!     above other apps' fullscreen windows without us having to fullscreen.
+   29 | //!
+   30 | //! All work happens on the main thread (Electron is calling us from main).
+   31 | //! No threadsafe-function plumbing needed; this is a one-shot setter.
+   32 | 
+   33 | #![cfg(target_os = "macos")]
+   34 | 
+   35 | use napi::bindgen_prelude::*;
+   36 | use objc2::msg_send;
+   37 | use objc2::runtime::{AnyObject, Bool, Sel};
+   38 | use objc2::sel;
+   39 | 
+   40 | /// Apply stealth attributes to the BrowserWindow whose native handle is
+   41 | /// passed in.
+   42 | ///
+   43 | /// `handle` is the buffer returned by `BrowserWindow.getNativeWindowHandle()`.
+   44 | /// On macOS that buffer contains a single pointer to the BrowserWindow's
+   45 | /// content `NSView`. We dereference to the parent `NSWindow` and apply the
+   46 | /// stealth attributes on it.
+   47 | ///
+   48 | /// Returns `Ok(())` on success, `Err(...)` if the handle is malformed or the
+   49 | /// view has no associated window (e.g. window destroyed mid-call).
+   50 | #[napi]
+   51 | pub fn apply_stealth_to_window(handle: Buffer) -> Result<()> {
+   52 |     let bytes = handle.as_ref();
+   53 | 
+   54 |     // The handle buffer must be exactly one pointer wide. macOS arm64 + x64
+   55 |     // are both 64-bit; we don't support 32-bit macOS.
+   56 |     if bytes.len() != std::mem::size_of::<usize>() {
+   57 |         return Err(Error::new(
+   58 |             Status::InvalidArg,
+   59 |             format!(
+   60 |                 "expected NSView handle of {} bytes, got {}",
+   61 |                 std::mem::size_of::<usize>(),
+   62 |                 bytes.len()
+   63 |             ),
+   64 |         ));
+   65 |     }
+   66 | 
+   67 |     let view_ptr = usize::from_ne_bytes(
+   68 |         bytes
+   69 |             .try_into()
+   70 |             .map_err(|_| Error::new(Status::InvalidArg, "handle slice → array conversion failed"))?,
+   71 |     ) as *mut AnyObject;
+   72 | 
+   73 |     if view_ptr.is_null() {
+   74 |         return Err(Error::new(Status::InvalidArg, "NSView pointer is null"));
+   75 |     }
+   76 | 
+   77 |     // SAFETY:
+   78 |     //   - Electron guarantees the view pointer outlives this call (the
+   79 |     //     BrowserWindow we were called from owns it).
+   80 |     //   - All msg_send! calls below dispatch to standard AppKit selectors;
+   81 |     //     they cannot panic on a valid NSView/NSWindow.
+   82 |     //   - We drop the raw window pointer immediately after the setters; we
+   83 |     //     never store or share it across threads.
+   84 |     unsafe {
+   85 |         let window: *mut AnyObject = msg_send![view_ptr, window];
+   86 |         if window.is_null() {
+   87 |             return Err(Error::new(
+   88 |                 Status::GenericFailure,
+   89 |                 "NSView has no associated NSWindow (window destroyed?)",
+   90 |             ));
+   91 |         }
+   92 | 
+   93 |         // respondsToSelector: returns Objective-C BOOL (signed char on macOS
+   94 |         // arm64). Receiving it as Rust `bool` is UB-adjacent — the high bytes
+   95 |         // of the return register may carry uninitialized data and Rust's
+   96 |         // `bool` requires the value to be exactly 0 or 1. objc2::runtime::Bool
+   97 |         // is the strongly-typed marshaller; .as_bool() converts the C BOOL
+   98 |         // to a real Rust bool safely.
+   99 |         //
+  100 |         // Setter calls below pass `true`/`false` Rust bools — objc2 0.5
+  101 |         // converts these to C BOOL automatically via its Encode trait
+  102 |         // (Boolean Encode impl). No risk on the call side.
+  103 |         let sel_set_becomes_key: Sel = sel!(setBecomesKeyOnlyIfNeeded:);
+  104 |         let responds_raw: Bool = msg_send![window, respondsToSelector: sel_set_becomes_key];
+  105 |         let responds_to_becomes_key: bool = responds_raw.as_bool();
+  106 |         if responds_to_becomes_key {
+  107 |             let _: () = msg_send![window, setBecomesKeyOnlyIfNeeded: true];
+  108 |         }
+  109 | 
+  110 |         let sel_set_hides: Sel = sel!(setHidesOnDeactivate:);
+  111 |         let responds_raw_hides: Bool = msg_send![window, respondsToSelector: sel_set_hides];
+  112 |         let responds_to_hides: bool = responds_raw_hides.as_bool();
+  113 |         if responds_to_hides {
+  114 |             let _: () = msg_send![window, setHidesOnDeactivate: false];
+  115 |         }
+  116 | 
+  117 |         // NSWindowCollectionBehavior bitmask values from
+  118 |         // <AppKit/NSWindow.h>. Inlined as raw u64 to avoid pulling the full
+  119 |         // enum binding for three constants.
+  120 |         //
+  121 |         // ROUND 2 FIX: removed NSWindowCollectionBehaviorStationary (1<<4).
+  122 |         // Per Apple docs, Stationary means "the window is visible during
+  123 |         // Mission Control but does not move when spaces are switched" —
+  124 |         // semantically conflicts with CanJoinAllSpaces (which means "this
+  125 |         // window appears on every space"). On macOS Sonoma 14.4+ the
+  126 |         // combination has been observed to cause the panel to vanish from
+  127 |         // secondary spaces. CanJoinAllSpaces alone gives the correct
+  128 |         // overlay-on-every-space behavior.
+  129 |         const CAN_JOIN_ALL_SPACES: u64 = 1 << 0;
+  130 |         const FULL_SCREEN_AUXILIARY: u64 = 1 << 8;
+  131 |         const IGNORES_CYCLE: u64 = 1 << 6;
+  132 |         let behavior: u64 =
+  133 |             CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY | IGNORES_CYCLE;
+  134 |         let _: () = msg_send![window, setCollectionBehavior: behavior];
+  135 | 
+  136 |         // Belt-and-braces: ensure the nonactivating panel style mask is set
+  137 |         // even if Electron's `type: 'panel'` didn't apply it (defensive — we
+  138 |         // saw cases where the mask was dropped during window-style updates).
+  139 |         // NSWindowStyleMaskNonactivatingPanel = 1 << 7
+  140 |         let current_mask: u64 = msg_send![window, styleMask];
+  141 |         const NONACTIVATING_PANEL: u64 = 1 << 7;
+  142 |         if current_mask & NONACTIVATING_PANEL == 0 {
+  143 |             let _: () = msg_send![window, setStyleMask: current_mask | NONACTIVATING_PANEL];
+  144 |             // -setStyleMask: after window init is documented to reset several
+  145 |             // NSWindow properties (notably for NSPanel: the panel-specific
+  146 |             // becomesKeyOnlyIfNeeded flag is one of them per CocoaDev notes).
+  147 |             // Re-apply the setters that AppKit may have wiped. Cheap (one
+  148 |             // ObjC dispatch) and prevents silent regression of the entire
+  149 |             // stealth model when the style mask path is taken.
+  150 |             if responds_to_becomes_key {
+  151 |                 let _: () = msg_send![window, setBecomesKeyOnlyIfNeeded: true];
+  152 |             }
+  153 |             if responds_to_hides {
+  154 |                 let _: () = msg_send![window, setHidesOnDeactivate: false];
+  155 |             }
+  156 |             // collectionBehavior also gets reset on style-mask change.
+  157 |             let _: () = msg_send![window, setCollectionBehavior: behavior];
+  158 |         }
+  159 | 
+  160 |         // ─── Public API: -[NSWindow setSharingType:] ───
+  161 |         //
+  162 |         // NSWindowSharingNone (= 0) excludes the window from
+  163 |         // `CGWindowListCreateImage` and other legacy CoreGraphics
+  164 |         // capture paths. This is the original Spotlight/1Password trick.
+  165 |         //
+  166 |         // On macOS 15+ Sequoia, ScreenCaptureKit (which Zoom 5.16+, Teams,
+  167 |         // Loom all use now) IGNORES this flag — Apple deliberately
+  168 |         // changed SCK to capture from the compositor framebuffer regardless
+  169 |         // of per-window sharing type. So setSharingType is no longer
+  170 |         // sufficient on its own. But it IS still effective on:
+  171 |         //   • macOS ≤ 14 (Sonoma and earlier)
+  172 |         //   • Older Zoom builds (pre-5.16) on any macOS
+  173 |         //   • Loom older builds, screencap CLI, OBS Display Capture without SCK
+  174 |         //   • Most native screenshot APIs (Cmd+Shift+4 → window capture)
+  175 |         // So we set it as defense-in-depth — costs nothing, helps in many
+  176 |         // real-world scenarios. Electron's `setContentProtection(true)`
+  177 |         // also sets this internally, but only when called from JS — going
+  178 |         // direct from native ensures it sticks even if the JS-side toggle
+  179 |         // is bypassed by some code path.
+  180 |         let sel_set_sharing: Sel = sel!(setSharingType:);
+  181 |         let responds_raw_sharing: Bool = msg_send![window, respondsToSelector: sel_set_sharing];
+  182 |         let responds_to_sharing: bool = responds_raw_sharing.as_bool();
+  183 |         if responds_to_sharing {
+  184 |             const NS_WINDOW_SHARING_NONE: u64 = 0;
+  185 |             let _: () = msg_send![window, setSharingType: NS_WINDOW_SHARING_NONE];
+  186 |         }
+  187 | 
+  188 |         // ─── Private SPI: -[NSWindow _setPreventsActivation:] ───
+  189 |         //
+  190 |         // The public `NSWindowStyleMaskNonactivatingPanel` style mask is
+  191 |         // stored in two places: AppKit's NSWindow object AND the WindowServer's
+  192 |         // per-window tag bitmap (specifically `kCGSPreventsActivationTagBit`,
+  193 |         // value `1 << 16`). When you set the style mask via the public API
+  194 |         // AFTER window initialization (which we do above as belt-and-braces,
+  195 |         // and which Electron's `type:'panel'` may also do internally during
+  196 |         // window-style updates), AppKit fails to resync the WindowServer tag.
+  197 |         // Result: the window LOOKS nonactivating to AppKit but the
+  198 |         // WindowServer still treats clicks as app-activating, so the user's
+  199 |         // foreground app loses frontmost status anyway.
+  200 |         //
+  201 |         // The fix is the private `_setPreventsActivation:` selector. It calls
+  202 |         // `CGSSetWindowTags` on the WindowServer side, flipping
+  203 |         // `kCGSPreventsActivationTagBit` directly. This is the same SPI
+  204 |         // Spotlight/Alfred/Raycast use; documented at
+  205 |         // https://philz.blog/nspanel-nonactivating-style-mask-flag/ and
+  206 |         // referenced in the long-standing CocoaDev NSPanel notes.
+  207 |         //
+  208 |         // We `respondsToSelector:` first so a future macOS that removes/renames
+  209 |         // the SPI degrades gracefully — the public-API path still gives ~90%
+  210 |         // of the stealth behavior. This is best-effort closure of the
+  211 |         // remaining 10% gap (the tag desync window where window-level activation
+  212 |         // can still leak through to the foreground app).
+  213 |         let sel_set_prevents: Sel = sel!(_setPreventsActivation:);
+  214 |         let responds_raw_prevents: Bool = msg_send![window, respondsToSelector: sel_set_prevents];
+  215 |         let responds_to_prevents: bool = responds_raw_prevents.as_bool();
+  216 |         if responds_to_prevents {
+  217 |             let _: () = msg_send![window, _setPreventsActivation: true];
+  218 |         } else {
+  219 |             // Log to stderr (no eprintln noise unless verboseLogging is on,
+  220 |             // but this is rare enough — once per overlay creation — that the
+  221 |             // line is acceptable). Caller (WindowHelper) ignores stderr.
+  222 |             eprintln!(
+  223 |                 "[stealth_window] _setPreventsActivation: SPI unavailable on this \
+  224 |                  macOS — public-API stealth still active, but window-level \
+  225 |                  activation may leak in edge cases (e.g. style-mask updates)."
+  226 |             );
+  227 |         }
+  228 |     }
+  229 | 
+  230 |     Ok(())
+  231 | }
+
+===== FILE: native-module/src/vad.rs | total lines: 140 =====
+    1 | // Voice Activity Detection - UI ONLY
+    2 | //
+    3 | // IMPORTANT: This VAD is for UI state display only.
+    4 | // It does NOT gate or delay audio sent to Google STT.
+    5 | // 
+    6 | // The silence_suppression module handles audio gating.
+    7 | // This module is for:
+    8 | // - Showing "speaking" indicator in UI
+    9 | // - Detecting utterance boundaries
+   10 | // - Optional stream management (not used currently)
+   11 | 
+   12 | use std::time::{SystemTime, UNIX_EPOCH};
+   13 | 
+   14 | use crate::audio_config::{VAD_START_RMS, VAD_END_RMS, VAD_HANGOVER_MS};
+   15 | 
+   16 | #[derive(Debug, Clone, Copy, PartialEq)]
+   17 | pub enum VadState {
+   18 |     Idle,
+   19 |     Speech,
+   20 |     Hangover,
+   21 | }
+   22 | 
+   23 | /// Voice Activity Detector for UI indication
+   24 | /// Does NOT gate audio - only reports state
+   25 | pub struct VadIndicator {
+   26 |     state: VadState,
+   27 |     start_threshold: f32,
+   28 |     end_threshold: f32,
+   29 |     hangover_duration_ms: u128,
+   30 |     hangover_start_time: u128,
+   31 |     pub last_rms: f32,
+   32 | }
+   33 | 
+   34 | impl VadIndicator {
+   35 |     pub fn new() -> Self {
+   36 |         Self {
+   37 |             state: VadState::Idle,
+   38 |             start_threshold: VAD_START_RMS,
+   39 |             end_threshold: VAD_END_RMS,
+   40 |             hangover_duration_ms: VAD_HANGOVER_MS,
+   41 |             hangover_start_time: 0,
+   42 |             last_rms: 0.0,
+   43 |         }
+   44 |     }
+   45 | 
+   46 |     /// Update VAD state based on audio chunk
+   47 |     /// Returns current state for UI display
+   48 |     /// DOES NOT affect audio flow to STT
+   49 |     pub fn update(&mut self, chunk: &[i16]) -> VadState {
+   50 |         let rms = self.calculate_rms(chunk);
+   51 |         self.last_rms = rms;
+   52 |         let now = self.current_time_ms();
+   53 | 
+   54 |         match self.state {
+   55 |             VadState::Idle => {
+   56 |                 if rms > self.start_threshold {
+   57 |                     self.state = VadState::Speech;
+   58 |                     println!("[VAD-UI] Speech detected (RMS: {})", rms as i32);
+   59 |                 }
+   60 |             }
+   61 |             VadState::Speech => {
+   62 |                 if rms < self.end_threshold {
+   63 |                     self.state = VadState::Hangover;
+   64 |                     self.hangover_start_time = now;
+   65 |                 }
+   66 |             }
+   67 |             VadState::Hangover => {
+   68 |                 if rms > self.start_threshold {
+   69 |                     self.state = VadState::Speech;
+   70 |                 } else {
+   71 |                     let time_in_hangover = now - self.hangover_start_time;
+   72 |                     if time_in_hangover > self.hangover_duration_ms {
+   73 |                         self.state = VadState::Idle;
+   74 |                         println!("[VAD-UI] Speech ended");
+   75 |                     }
+   76 |                 }
+   77 |             }
+   78 |         }
+   79 | 
+   80 |         self.state
+   81 |     }
+   82 | 
+   83 |     /// Check if currently in speech state (for UI)
+   84 |     pub fn is_speech(&self) -> bool {
+   85 |         matches!(self.state, VadState::Speech | VadState::Hangover)
+   86 |     }
+   87 | 
+   88 |     pub fn reset(&mut self) {
+   89 |         self.state = VadState::Idle;
+   90 |     }
+   91 | 
+   92 |     fn calculate_rms(&self, data: &[i16]) -> f32 {
+   93 |         if data.is_empty() {
+   94 |             return 0.0;
+   95 |         }
+   96 | 
+   97 |         let step = 10;
+   98 |         let mut sum: f32 = 0.0;
+   99 |         let mut count = 0;
+  100 |         
+  101 |         let mut i = 0;
+  102 |         while i < data.len() {
+  103 |             let sample = data[i] as f32;
+  104 |             sum += sample * sample;
+  105 |             count += 1;
+  106 |             i += step;
+  107 |         }
+  108 | 
+  109 |         if count == 0 {
+  110 |             return 0.0;
+  111 |         }
+  112 | 
+  113 |         (sum / count as f32).sqrt()
+  114 |     }
+  115 | 
+  116 |     fn current_time_ms(&self) -> u128 {
+  117 |         SystemTime::now()
+  118 |             .duration_since(UNIX_EPOCH)
+  119 |             .unwrap_or_default()
+  120 |             .as_millis()
+  121 |     }
+  122 | }
+  123 | 
+  124 | // Keep legacy VadGate for compatibility during migration
+  125 | // This is the OLD interface that was used for gating
+  126 | // NEW code should use SilenceSuppressor instead
+  127 | pub type VadGate = VadIndicator;
+  128 | 
+  129 | impl VadGate {
+  130 |     /// Legacy compatibility: process returns empty during silence
+  131 |     /// WARNING: This is the OLD pattern that causes latency issues
+  132 |     /// New code should use SilenceSuppressor directly
+  133 |     pub fn process(&mut self, chunk: Vec<i16>) -> Vec<Vec<i16>> {
+  134 |         let state = self.update(&chunk);
+  135 |         match state {
+  136 |             VadState::Speech | VadState::Hangover => vec![chunk],
+  137 |             VadState::Idle => Vec::new(),
+  138 |         }
+  139 |     }
+  140 | }
+
+===== FILE: native-module/src/speaker/core_audio.rs | total lines: 263 =====
+    1 | use anyhow::Result;
+    2 | use ca::aggregate_device_keys as agg_keys;
+    3 | use cidre::{arc, av, cat, cf, core_audio as ca, ns, os};
+    4 | use ringbuf::{
+    5 |     traits::{Producer, Split},
+    6 |     HeapCons, HeapProd, HeapRb,
+    7 | };
+    8 | use std::sync::atomic::{AtomicU32, Ordering};
+    9 | use std::sync::Arc;
+   10 | 
+   11 | struct Ctx {
+   12 |     format: arc::R<av::AudioFormat>,
+   13 |     producer: HeapProd<f32>,
+   14 |     channels: u32,
+   15 |     current_sample_rate: Arc<AtomicU32>,
+   16 | }
+   17 | 
+   18 | pub struct SpeakerInput {
+   19 |     tap: ca::TapGuard,
+   20 |     device: Option<ca::hardware::StartedDevice<ca::AggregateDevice>>,
+   21 |     _ctx: Box<Ctx>,
+   22 |     consumer: Option<HeapCons<f32>>,
+   23 |     current_sample_rate: Arc<AtomicU32>,
+   24 | }
+   25 | 
+   26 | impl SpeakerInput {
+   27 |     pub fn new(device_id: Option<String>) -> Result<Self> {
+   28 |         // 1. Find the target output device
+   29 |         let output_device = match device_id {
+   30 |             Some(ref uid) if !uid.is_empty() && uid != "default" => {
+   31 |                 let devices = ca::System::devices()?;
+   32 |                 devices
+   33 |                     .into_iter()
+   34 |                     .find(|d| d.uid().map(|u| u.to_string() == *uid).unwrap_or(false))
+   35 |                     .unwrap_or(ca::System::default_output_device()?)
+   36 |             }
+   37 |             _ => ca::System::default_output_device()?,
+   38 |         };
+   39 | 
+   40 |         let output_uid = output_device.uid()?;
+   41 |         println!("[CoreAudioTap] Target device UID: {}", output_uid);
+   42 |         let output_uid_ns = ns::String::with_str(&output_uid.to_string());
+   43 | 
+   44 |         // 2. Create a device-scoped tap with explicit mute behavior.
+   45 |         // Binding the tap to the output UID avoids the aggregate device starting
+   46 |         // successfully while the tap itself only receives zero-filled buffers.
+   47 |         // Apple's default is Unmuted but some macOS versions have shipped with
+   48 |         // inconsistent defaults — set it explicitly to match AudioCap reference.
+   49 |         let mut tap_desc = ca::TapDesc::alloc().init_excluding_processes_and_device(
+   50 |             &ns::Array::new(),
+   51 |             &output_uid_ns,
+   52 |             0,
+   53 |         );
+   54 |         tap_desc.set_mono(true);
+   55 |         tap_desc.set_mixdown(true);
+   56 |         tap_desc.set_mute_behavior(ca::TapMuteBehavior::Unmuted);
+   57 |         let tap = tap_desc.create_process_tap()?;
+   58 |         println!("[CoreAudioTap] Tap created: {:?}", tap.uid());
+   59 | 
+   60 |         let sub_tap = cf::DictionaryOf::with_keys_values(
+   61 |             &[ca::sub_device_keys::uid()],
+   62 |             &[tap.uid().unwrap().as_type_ref()],
+   63 |         );
+   64 | 
+   65 |         // 3. Create aggregate device descriptor.
+   66 |         // CoreAudio only accepts `main_sub_device` when the same UID is also present in
+   67 |         // `sub_device_list`; otherwise HAL silently leaves the main sub-device empty
+   68 |         // and the tap can start without producing input buffers.
+   69 |         let agg_name = cf::String::from_str("NativelySystemAudioTap");
+   70 |         let agg_uid = cf::Uuid::new().to_cf_string();
+   71 | 
+   72 |         let sub_device = cf::DictionaryOf::with_keys_values(
+   73 |             &[ca::sub_device_keys::uid()],
+   74 |             &[output_uid.as_type_ref()],
+   75 |         );
+   76 |         let sub_device_arr = cf::ArrayOf::from_slice(&[sub_device.as_ref()]);
+   77 |         let sub_tap_arr = cf::ArrayOf::from_slice(&[sub_tap.as_ref()]);
+   78 | 
+   79 |         let agg_desc = cf::DictionaryOf::with_keys_values(
+   80 |             &[
+   81 |                 agg_keys::is_private(),
+   82 |                 agg_keys::is_stacked(),
+   83 |                 agg_keys::tap_auto_start(),
+   84 |                 agg_keys::name(),
+   85 |                 agg_keys::main_sub_device(),
+   86 |                 agg_keys::uid(),
+   87 |                 agg_keys::sub_device_list(),
+   88 |                 agg_keys::tap_list(),
+   89 |             ],
+   90 |             &[
+   91 |                 cf::Boolean::value_true().as_type_ref(),
+   92 |                 cf::Boolean::value_false().as_type_ref(),
+   93 |                 cf::Boolean::value_true().as_type_ref(),
+   94 |                 agg_name.as_type_ref(),
+   95 |                 output_uid.as_type_ref(),
+   96 |                 agg_uid.as_type_ref(),
+   97 |                 sub_device_arr.as_type_ref(),
+   98 |                 sub_tap_arr.as_type_ref(),
+   99 |             ],
+  100 |         );
+  101 | 
+  102 |         let asbd = tap
+  103 |             .asbd()
+  104 |             .map_err(|_| anyhow::anyhow!("Failed to get ASBD from tap"))?;
+  105 |         let format = av::AudioFormat::with_asbd(&asbd).unwrap();
+  106 |         let channels = asbd.channels_per_frame;
+  107 |         println!(
+  108 |             "[CoreAudioTap] Format: {}Hz, {}ch",
+  109 |             asbd.sample_rate, channels
+  110 |         );
+  111 | 
+  112 |         let buffer_size = 1024 * 128;
+  113 |         let rb = HeapRb::<f32>::new(buffer_size);
+  114 |         let (producer, consumer) = rb.split();
+  115 | 
+  116 |         let current_sample_rate = Arc::new(AtomicU32::new(asbd.sample_rate as u32));
+  117 | 
+  118 |         let mut ctx = Box::new(Ctx {
+  119 |             format,
+  120 |             producer,
+  121 |             channels,
+  122 |             current_sample_rate: current_sample_rate.clone(),
+  123 |         });
+  124 | 
+  125 |         let agg_device = ca::AggregateDevice::with_desc(&agg_desc)?;
+  126 | 
+  127 |         let proc_id = agg_device.create_io_proc_id(proc, Some(&mut *ctx))?;
+  128 |         let started_device = ca::device_start(agg_device, Some(proc_id))?;
+  129 |         println!("[CoreAudioTap] Aggregate device started successfully");
+  130 | 
+  131 |         // We now return the fully started device inside Ok.
+  132 |         // If anything above fails, it yields an Err(), triggering SCK fallback smoothly!
+  133 |         Ok(Self {
+  134 |             tap,
+  135 |             device: Some(started_device),
+  136 |             _ctx: ctx,
+  137 |             consumer: Some(consumer),
+  138 |             current_sample_rate,
+  139 |         })
+  140 |     }
+  141 | 
+  142 |     pub fn stream(self) -> Result<SpeakerStream> {
+  143 |         Ok(SpeakerStream {
+  144 |             consumer: self.consumer,
+  145 |             _device: self.device,
+  146 |             _ctx: self._ctx,
+  147 |             _tap: self.tap,
+  148 |             current_sample_rate: self.current_sample_rate,
+  149 |         })
+  150 |     }
+  151 | }
+  152 | 
+  153 | extern "C" fn proc(
+  154 |     _device: ca::Device,
+  155 |     _now: &cat::AudioTimeStamp,
+  156 |     input_data: &cat::AudioBufList<1>,
+  157 |     _input_time: &cat::AudioTimeStamp,
+  158 |     _output_data: &mut cat::AudioBufList<1>,
+  159 |     _output_time: &cat::AudioTimeStamp,
+  160 |     ctx: Option<&mut Ctx>,
+  161 | ) -> os::Status {
+  162 |     let ctx = ctx.unwrap();
+  163 | 
+  164 |     // BUGFIX: Do NOT overwrite with the overall aggregate device actual_sample_rate().
+  165 |     // The macOS Global Process Tap forces the actual input_data buffer to operate strictly
+  166 |     // at the ASBD format rate (usually 48000Hz). Telling JS the clock is running at 16k/24kHz
+  167 |     // (AirPods HFP) causes STT to process 48kHz arrays at 24kHz speed (deep demom voice).
+  168 |     // The ASBD format is the ONLY source of truth for the buffer layout!
+  169 |     ctx.current_sample_rate
+  170 |         .store(ctx.format.absd().sample_rate as u32, Ordering::Release);
+  171 | 
+  172 |     let _channels = ctx.channels;
+  173 | 
+  174 |     if let Some(view) = av::AudioPcmBuf::with_buf_list_no_copy(&ctx.format, input_data, None) {
+  175 |         if let Some(data) = view.data_f32_at(0) {
+  176 |             let buffer_channels = input_data.buffers[0].number_channels;
+  177 |             let actual_ch = buffer_channels.max(1);
+  178 |             push_audio(ctx, data, actual_ch);
+  179 |         }
+  180 |     } else if ctx.format.common_format() == av::audio::CommonFormat::PcmF32 {
+  181 |         let first_buffer = &input_data.buffers[0];
+  182 |         let byte_count = first_buffer.data_bytes_size as usize;
+  183 |         let float_count = byte_count / std::mem::size_of::<f32>();
+  184 | 
+  185 |         if float_count > 0 && !first_buffer.data.is_null() {
+  186 |             let data =
+  187 |                 unsafe { std::slice::from_raw_parts(first_buffer.data as *const f32, float_count) };
+  188 | 
+  189 |             let buffer_channels = first_buffer.number_channels;
+  190 |             let actual_ch = buffer_channels.max(1);
+  191 | 
+  192 |             push_audio(ctx, data, actual_ch);
+  193 |         }
+  194 |     }
+  195 | 
+  196 |     os::Status::NO_ERR
+  197 | }
+  198 | 
+  199 | #[inline(always)]
+  200 | fn push_audio(ctx: &mut Ctx, data: &[f32], channels: u32) {
+  201 |     if channels <= 1 {
+  202 |         let _pushed = ctx.producer.push_slice(data);
+  203 |     } else {
+  204 |         let ch = channels as usize;
+  205 |         let frame_count = data.len() / ch;
+  206 |         for i in 0..frame_count {
+  207 |             let base = i * ch;
+  208 |             let mut sum: f32 = 0.0;
+  209 |             for c in 0..ch {
+  210 |                 sum += data[base + c];
+  211 |             }
+  212 |             let mono = sum / channels as f32;
+  213 |             let _ = ctx.producer.try_push(mono);
+  214 |         }
+  215 |     }
+  216 | }
+  217 | 
+  218 | pub struct SpeakerStream {
+  219 |     consumer: Option<HeapCons<f32>>,
+  220 |     _device: Option<ca::hardware::StartedDevice<ca::AggregateDevice>>,
+  221 |     _ctx: Box<Ctx>,
+  222 |     _tap: ca::TapGuard,
+  223 |     current_sample_rate: Arc<AtomicU32>,
+  224 | }
+  225 | 
+  226 | impl SpeakerStream {
+  227 |     pub fn sample_rate(&self) -> u32 {
+  228 |         self.current_sample_rate.load(Ordering::Acquire)
+  229 |     }
+  230 | 
+  231 |     pub fn take_consumer(&mut self) -> Option<HeapCons<f32>> {
+  232 |         self.consumer.take()
+  233 |     }
+  234 | 
+  235 |     /// Pause the aggregate device without destroying it.
+  236 |     /// Allows fast restart without the 1-second audio mute.
+  237 |     /// NOTE: This is a one-way operation for CoreAudio — resume() is not supported.
+  238 |     pub fn pause(&mut self) {
+  239 |         self._device = None;
+  240 |         println!("[CoreAudioTap] Device paused (aggregate device preserved in HAL)");
+  241 |     }
+  242 | 
+  243 |     /// Resume is not supported for CoreAudio aggregate devices — they must be fully recreated.
+  244 |     /// Callers should detect this and recreate the SpeakerInput/SpeakerStream.
+  245 |     pub fn resume(&mut self) -> Result<()> {
+  246 |         if self._device.is_none() {
+  247 |             println!(
+  248 |                 "[CoreAudioTap] Resume not supported — aggregate device needs full recreation"
+  249 |             );
+  250 |             return Err(anyhow::anyhow!(
+  251 |                 "CoreAudio aggregate device resume not supported — recreate required"
+  252 |             ));
+  253 |         }
+  254 |         Ok(())
+  255 |     }
+  256 | }
+  257 | 
+  258 | impl Drop for SpeakerStream {
+  259 |     fn drop(&mut self) {
+  260 |         // `_device` is stopped when dropped — either by explicit `pause()` (which sets it to None)
+  261 |         // or when `SpeakerStream` itself is destroyed. No explicit teardown needed.
+  262 |     }
+  263 | }
+
+===== FILE: native-module/src/speaker/macos.rs | total lines: 109 =====
+    1 | use super::core_audio;
+    2 | use super::sck;
+    3 | use anyhow::Result;
+    4 | use ringbuf::HeapCons;
+    5 | 
+    6 | pub use super::sck::list_output_devices;
+    7 | 
+    8 | pub struct SpeakerInput {
+    9 |     backend: BackendInput,
+   10 | }
+   11 | 
+   12 | enum BackendInput {
+   13 |     CoreAudio(core_audio::SpeakerInput),
+   14 |     Sck(sck::SpeakerInput),
+   15 | }
+   16 | 
+   17 | impl SpeakerInput {
+   18 |     pub fn new(device_id: Option<String>) -> Result<Self> {
+   19 |         let force_sck = device_id.as_deref() == Some("sck");
+   20 | 
+   21 |         if !force_sck {
+   22 |             // Try CoreAudio Tap first (Default)
+   23 |             println!("[SpeakerInput] Initializing CoreAudio Tap backend...");
+   24 |             match core_audio::SpeakerInput::new(device_id.clone()) {
+   25 |                 Ok(input) => {
+   26 |                     println!("[SpeakerInput] CoreAudio Tap backend initialized.");
+   27 |                     return Ok(Self {
+   28 |                         backend: BackendInput::CoreAudio(input),
+   29 |                     });
+   30 |                 }
+   31 |                 Err(e) => {
+   32 |                     println!("[SpeakerInput] CoreAudio Tap initialization failed: {}. Falling back to ScreenCaptureKit.", e);
+   33 |                 }
+   34 |             }
+   35 |         } else {
+   36 |             println!("[SpeakerInput] SCK backend explicitly requested.");
+   37 |         }
+   38 | 
+   39 |         // Fallback to ScreenCaptureKit
+   40 |         let input = sck::SpeakerInput::new(device_id)?;
+   41 |         Ok(Self {
+   42 |             backend: BackendInput::Sck(input),
+   43 |         })
+   44 |     }
+   45 | 
+   46 |     pub fn stream(self) -> Result<SpeakerStream> {
+   47 |         match self.backend {
+   48 |             BackendInput::CoreAudio(input) => {
+   49 |                 let stream = input.stream()?;
+   50 |                 Ok(SpeakerStream {
+   51 |                     backend: BackendStream::CoreAudio(stream),
+   52 |                 })
+   53 |             }
+   54 |             BackendInput::Sck(input) => {
+   55 |                 let stream = input.stream()?;
+   56 |                 Ok(SpeakerStream {
+   57 |                     backend: BackendStream::Sck(stream),
+   58 |                 })
+   59 |             }
+   60 |         }
+   61 |     }
+   62 | }
+   63 | 
+   64 | pub struct SpeakerStream {
+   65 |     backend: BackendStream,
+   66 | }
+   67 | 
+   68 | enum BackendStream {
+   69 |     CoreAudio(core_audio::SpeakerStream),
+   70 |     Sck(sck::SpeakerStream),
+   71 | }
+   72 | 
+   73 | impl SpeakerStream {
+   74 |     pub fn sample_rate(&self) -> u32 {
+   75 |         match &self.backend {
+   76 |             BackendStream::CoreAudio(s) => s.sample_rate(),
+   77 |             BackendStream::Sck(s) => s.sample_rate(),
+   78 |         }
+   79 |     }
+   80 | 
+   81 |     pub fn take_consumer(&mut self) -> Option<HeapCons<f32>> {
+   82 |         match &mut self.backend {
+   83 |             BackendStream::CoreAudio(s) => s.take_consumer(),
+   84 |             BackendStream::Sck(s) => s.take_consumer(),
+   85 |         }
+   86 |     }
+   87 | 
+   88 |     /// Pause the underlying audio stream without destroying it.
+   89 |     pub fn pause(&mut self) {
+   90 |         match &mut self.backend {
+   91 |             BackendStream::CoreAudio(s) => s.pause(),
+   92 |             BackendStream::Sck(_s) => {
+   93 |                 println!("[SpeakerStream] SCK pause: no-op (managed by capture thread)");
+   94 |             }
+   95 |         }
+   96 |     }
+   97 | 
+   98 |     /// Resume the underlying audio stream.
+   99 |     /// Returns Err for CoreAudio (needs full recreation); SCK is a no-op.
+  100 |     pub fn resume(&mut self) -> Result<()> {
+  101 |         match &mut self.backend {
+  102 |             BackendStream::CoreAudio(s) => s.resume(),
+  103 |             BackendStream::Sck(_s) => {
+  104 |                 println!("[SpeakerStream] SCK resume: no-op (stream remains active)");
+  105 |                 Ok(())
+  106 |             }
+  107 |         }
+  108 |     }
+  109 | }
+
+===== FILE: native-module/src/speaker/mod.rs | total lines: 101 =====
+    1 | // removed unused anyhow::Result
+    2 | 
+    3 | #[cfg(target_os = "macos")]
+    4 | mod core_audio;
+    5 | #[cfg(target_os = "macos")]
+    6 | pub mod macos;
+    7 | #[cfg(target_os = "macos")]
+    8 | mod sck;
+    9 | #[cfg(target_os = "macos")]
+   10 | pub use macos::list_output_devices;
+   11 | #[cfg(target_os = "macos")]
+   12 | pub use macos::SpeakerInput;
+   13 | #[cfg(target_os = "macos")]
+   14 | pub use macos::SpeakerStream;
+   15 | #[cfg(target_os = "macos")]
+   16 | pub use sck::default_output_device_uid;
+   17 | 
+   18 | #[cfg(target_os = "windows")]
+   19 | pub mod windows;
+   20 | #[cfg(target_os = "windows")]
+   21 | pub use windows::list_output_devices;
+   22 | #[cfg(target_os = "windows")]
+   23 | pub use windows::SpeakerInput;
+   24 | #[cfg(target_os = "windows")]
+   25 | pub use windows::SpeakerStream;
+   26 | #[cfg(target_os = "windows")]
+   27 | pub use windows::default_output_device_uid;
+   28 | 
+   29 | #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+   30 | pub mod fallback {
+   31 |     // Stub implementation for Linux (and any other unsupported platform).
+   32 |     // The system-audio capture pipeline is macOS/Windows only — `new()` always
+   33 |     // returns an error, so `stream()` / `pause()` etc. are never reached at
+   34 |     // runtime. These stubs exist only so the rest of the crate (lib.rs) still
+   35 |     // type-checks on Linux instead of failing with E0599 on `.stream()` calls.
+   36 |     // See issue #219.
+   37 |     use anyhow::Result;
+   38 |     use ringbuf::HeapCons;
+   39 |     pub struct SpeakerInput;
+   40 |     pub struct SpeakerStream;
+   41 |     impl SpeakerInput {
+   42 |         pub fn new(_device_id: Option<String>) -> Result<Self> {
+   43 |             Err(anyhow::anyhow!("Unsupported platform: system audio capture is implemented for macOS and Windows only"))
+   44 |         }
+   45 |         pub fn stream(self) -> SpeakerStream {
+   46 |             unreachable!("SpeakerInput::new() always errors on this platform; stream() should never be called")
+   47 |         }
+   48 |         pub fn sample_rate(&self) -> u32 {
+   49 |             unreachable!("SpeakerInput::new() always errors on this platform")
+   50 |         }
+   51 |         pub fn pause(&mut self) -> Result<()> {
+   52 |             unreachable!("SpeakerInput::new() always errors on this platform")
+   53 |         }
+   54 |         pub fn resume(&mut self) -> Result<()> {
+   55 |             unreachable!("SpeakerInput::new() always errors on this platform")
+   56 |         }
+   57 |         pub fn stream(self) -> Result<SpeakerStream> {
+   58 |             Err(anyhow::anyhow!("Unsupported platform"))
+   59 |         }
+   60 |     }
+   61 |     impl SpeakerStream {
+   62 |         pub fn sample_rate(&self) -> u32 { 48000 }
+   63 |         pub fn take_consumer(&mut self) -> Option<HeapCons<f32>> { None }
+   64 |         pub fn pause(&mut self) {}
+   65 |         pub fn resume(&mut self) -> Result<()> { Ok(()) }
+   66 |     }
+   67 | 
+   68 |     pub struct SpeakerStream;
+   69 |     impl SpeakerStream {
+   70 |         pub fn sample_rate(&self) -> u32 {
+   71 |             unreachable!("SpeakerStream is never constructed on this platform")
+   72 |         }
+   73 |         pub fn take_consumer(&mut self) -> Option<HeapCons<f32>> {
+   74 |             unreachable!("SpeakerStream is never constructed on this platform")
+   75 |         }
+   76 |         pub fn pause(&mut self) {
+   77 |             unreachable!("SpeakerStream is never constructed on this platform")
+   78 |         }
+   79 |         pub fn resume(&mut self) -> Result<()> {
+   80 |             unreachable!("SpeakerStream is never constructed on this platform")
+   81 |         }
+   82 |     }
+   83 | 
+   84 |     pub fn list_output_devices() -> Result<Vec<(String, String)>> {
+   85 |         Ok(Vec::new())
+   86 |     }
+   87 | 
+   88 |     pub fn default_output_device_uid() -> String {
+   89 |         String::new()
+   90 |     }
+   91 | }
+   92 | #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+   93 | pub use fallback::SpeakerStream;
+   94 | #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+   95 | pub use fallback::list_output_devices;
+   96 | #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+   97 | pub use fallback::SpeakerInput;
+   98 | #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+   99 | pub use fallback::SpeakerStream;
+  100 | #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+  101 | pub use fallback::default_output_device_uid;
+
+===== FILE: native-module/src/speaker/sck.rs | total lines: 333 =====
+    1 | // ScreenCaptureKit-based system audio capture
+    2 | // Uses cidre 0.11.10 API with correct class registration and inner state
+    3 | 
+    4 | use anyhow::Result;
+    5 | use cidre::sc::StreamOutput;
+    6 | use cidre::{arc, cm, define_obj_type, dispatch, ns, objc, sc};
+    7 | use ringbuf::{
+    8 |     traits::{Producer, Split},
+    9 |     HeapCons, HeapProd, HeapRb,
+   10 | };
+   11 | 
+   12 | // keep for compatibility
+   13 | use cidre::core_audio as ca;
+   14 | 
+   15 | pub fn list_output_devices() -> Result<Vec<(String, String)>> {
+   16 |     let all_devices = ca::System::devices()?;
+   17 |     let mut list = Vec::new();
+   18 |     for device in all_devices {
+   19 |         if let Ok(cfg) = device.output_stream_cfg() {
+   20 |             if cfg.number_buffers() > 0 {
+   21 |                 let uid = device.uid().map(|u| u.to_string()).unwrap_or_default();
+   22 |                 let name = device.name().map(|n| n.to_string()).unwrap_or_default();
+   23 |                 if !uid.is_empty() {
+   24 |                     list.push((uid, name));
+   25 |                 }
+   26 |             }
+   27 |         }
+   28 |     }
+   29 |     Ok(list)
+   30 | }
+   31 | 
+   32 | /// Returns the UID of the current macOS default output device, or empty string
+   33 | /// if none can be resolved. Used by main.ts to detect mid-meeting output route
+   34 | /// changes (user plugs in headphones, switches to AirPods) — when the default
+   35 | /// changes, the JS side recreates SystemAudioCapture so the CoreAudio Tap
+   36 | /// follows the new route instead of capturing silence on the old device.
+   37 | pub fn default_output_device_uid() -> String {
+   38 |     match ca::System::default_output_device() {
+   39 |         Ok(dev) => dev.uid().map(|u| u.to_string()).unwrap_or_default(),
+   40 |         Err(_) => String::new(),
+   41 |     }
+   42 | }
+   43 | 
+   44 | pub struct AudioHandlerInner {
+   45 |     producer: HeapProd<f32>,
+   46 | }
+   47 | 
+   48 | define_obj_type!(
+   49 |     AudioHandler + sc::stream::OutputImpl,
+   50 |     AudioHandlerInner,
+   51 |     AUDIO_HANDLER_CLS
+   52 | );
+   53 | 
+   54 | impl sc::stream::Output for AudioHandler {}
+   55 | 
+   56 | #[objc::add_methods]
+   57 | impl sc::stream::OutputImpl for AudioHandler {
+   58 |     extern "C" fn impl_stream_did_output_sample_buf(
+   59 |         &mut self,
+   60 |         _cmd: Option<&objc::Sel>,
+   61 |         _stream: &sc::Stream,
+   62 |         sample_buf: &mut cm::SampleBuf,
+   63 |         kind: sc::stream::OutputType,
+   64 |     ) {
+   65 |         if kind != sc::stream::OutputType::Audio {
+   66 |             return;
+   67 |         }
+   68 | 
+   69 |         // Access inner state safely
+   70 |         let inner = self.inner_mut();
+   71 | 
+   72 |         match sample_buf.audio_buf_list_in::<1>(cm::sample_buffer::Flags(0), None, None) {
+   73 |             Ok(buf_list) => {
+   74 |                 let buffer_count = buf_list.list().number_buffers as usize;
+   75 |                 for i in 0..buffer_count {
+   76 |                     let buffer = &buf_list.list().buffers[i];
+   77 |                     let data_ptr = buffer.data as *const f32;
+   78 |                     let byte_count = buffer.data_bytes_size as usize;
+   79 | 
+   80 |                     // Validate sample format (must be f32 aligned)
+   81 |                     if byte_count == 0 || byte_count % 4 != 0 {
+   82 |                         continue;
+   83 |                     }
+   84 | 
+   85 |                     let float_count = byte_count / 4;
+   86 | 
+   87 |                     if float_count > 0 && !data_ptr.is_null() {
+   88 |                         unsafe {
+   89 |                             let slice = std::slice::from_raw_parts(data_ptr, float_count);
+   90 |                             // Push audio to ring buffer
+   91 |                             let _pushed = inner.producer.push_slice(slice);
+   92 |                         }
+   93 |                     }
+   94 |                 }
+   95 |             }
+   96 |             Err(e) => {
+   97 |                 println!("[SystemAudio-SCK] Failed to get audio buffer: {:?}", e);
+   98 |             }
+   99 |         }
+  100 |     }
+  101 | }
+  102 | 
+  103 | pub struct SpeakerInput {
+  104 |     cfg: arc::R<sc::StreamCfg>,
+  105 |     filter: arc::R<sc::ContentFilter>,
+  106 | }
+  107 | 
+  108 | impl SpeakerInput {
+  109 |     pub fn new(device_id: Option<String>) -> Result<Self> {
+  110 |         println!("[SpeakerInput] Initializing ScreenCaptureKit audio capture...");
+  111 | 
+  112 |         // ScreenCaptureKit captures ALL system audio, not per-device. If the
+  113 |         // user picked a non-default output device they should be told that
+  114 |         // this fallback path silently ignores it.
+  115 |         if let Some(ref id) = device_id {
+  116 |             if !id.is_empty() && id != "default" && id != "sck" {
+  117 |                 eprintln!(
+  118 |                     "[SpeakerInput] WARNING: ScreenCaptureKit fallback ignores device_id '{}' — will capture global system audio.",
+  119 |                     id
+  120 |                 );
+  121 |             }
+  122 |         }
+  123 | 
+  124 |         // Get available content (triggers permission check) and wait for the
+  125 |         // callback on a Condvar instead of polling. Pre-fix this loop slept
+  126 |         // 100ms × 100 iterations; on a cold TCC dialog the user-perceived
+  127 |         // hang was up to 10s with no UI feedback. Condvar wakes the instant
+  128 |         // the callback fires.
+  129 |         use std::sync::{Arc, Condvar, Mutex};
+  130 | 
+  131 |         type WaitSlot = Mutex<Option<Result<arc::R<sc::ShareableContent>>>>;
+  132 |         let pair: Arc<(WaitSlot, Condvar)> = Arc::new((Mutex::new(None), Condvar::new()));
+  133 |         let pair_clone = pair.clone();
+  134 | 
+  135 |         sc::ShareableContent::current_with_ch(move |content_opt, error_opt| {
+  136 |             let result: Result<arc::R<sc::ShareableContent>> = if let Some(e) = error_opt {
+  137 |                 println!(
+  138 |                     "[SpeakerInput] ERROR: ScreenCaptureKit access denied: {:?}",
+  139 |                     e
+  140 |                 );
+  141 |                 Err(anyhow::anyhow!("ScreenCaptureKit access denied: {:?}", e))
+  142 |             } else if let Some(c) = content_opt {
+  143 |                 Ok(c.retained())
+  144 |             } else {
+  145 |                 Err(anyhow::anyhow!("SCK callback fired with neither content nor error"))
+  146 |             };
+  147 |             let (lock, cvar) = &*pair_clone;
+  148 |             if let Ok(mut slot) = lock.lock() {
+  149 |                 *slot = Some(result);
+  150 |                 cvar.notify_all();
+  151 |             }
+  152 |         });
+  153 | 
+  154 |         let (lock, cvar) = &*pair;
+  155 |         let mut slot = lock.lock().map_err(|_| anyhow::anyhow!("SCK content lock poisoned"))?;
+  156 |         let timeout = std::time::Duration::from_secs(10);
+  157 |         while slot.is_none() {
+  158 |             let (s, wait_res) = cvar
+  159 |                 .wait_timeout(slot, timeout)
+  160 |                 .map_err(|_| anyhow::anyhow!("SCK wait poisoned"))?;
+  161 |             slot = s;
+  162 |             if wait_res.timed_out() {
+  163 |                 println!("[SpeakerInput] Please grant Screen Recording permission in System Settings > Privacy & Security");
+  164 |                 return Err(anyhow::anyhow!(
+  165 |                     "ScreenCaptureKit content callback never fired (10s) — likely Screen Recording permission denied"
+  166 |                 ));
+  167 |             }
+  168 |         }
+  169 |         let content = slot.take().unwrap()?;
+  170 | 
+  171 |         let displays = content.displays();
+  172 |         if displays.is_empty() {
+  173 |             return Err(anyhow::anyhow!("No displays found"));
+  174 |         }
+  175 | 
+  176 |         let display = &displays[0];
+  177 |         println!(
+  178 |             "[SpeakerInput] Using display: {}x{}",
+  179 |             display.width(),
+  180 |             display.height()
+  181 |         );
+  182 | 
+  183 |         // Create filter for desktop audio capture (entire display, no excluded windows)
+  184 |         let empty_windows = ns::Array::<sc::Window>::new();
+  185 |         let filter = sc::ContentFilter::with_display_excluding_windows(display, &empty_windows);
+  186 | 
+  187 |         // Configure for audio capture
+  188 |         let mut cfg = sc::StreamCfg::new();
+  189 |         cfg.set_captures_audio(true);
+  190 |         cfg.set_sample_rate(48000);
+  191 |         cfg.set_channel_count(1); // Mono - SCK doesn't affect system audio output quality
+  192 |         cfg.set_excludes_current_process_audio(true);
+  193 |         cfg.set_queue_depth(8);
+  194 | 
+  195 |         // Minimize video overhead
+  196 |         cfg.set_width(2);
+  197 |         cfg.set_height(2);
+  198 |         cfg.set_minimum_frame_interval(cm::Time::new(1, 1)); // 1 FPS
+  199 | 
+  200 |         println!("[SpeakerInput] Config: 48kHz mono, queue_depth=8");
+  201 | 
+  202 |         Ok(Self { cfg, filter })
+  203 |     }
+  204 | 
+  205 |     #[allow(dead_code)]
+  206 |     pub fn sample_rate(&self) -> f64 {
+  207 |         self.cfg.sample_rate() as f64
+  208 |     }
+  209 | 
+  210 |     pub fn stream(self) -> Result<SpeakerStream> {
+  211 |         let buffer_size = 1024 * 128;
+  212 |         let rb = HeapRb::<f32>::new(buffer_size);
+  213 |         let (producer, consumer) = rb.split();
+  214 | 
+  215 |         let stream = sc::Stream::new(&self.filter, &self.cfg);
+  216 | 
+  217 |         // Initialize handler
+  218 |         let inner = AudioHandlerInner { producer };
+  219 |         let handler = AudioHandler::with(inner);
+  220 | 
+  221 |         let queue = dispatch::Queue::serial_with_ar_pool();
+  222 | 
+  223 |         if let Err(e) = stream.add_stream_output(
+  224 |             handler.as_ref(),
+  225 |             sc::stream::OutputType::Audio,
+  226 |             Some(&queue),
+  227 |         ) {
+  228 |             return Err(anyhow::anyhow!(
+  229 |                 "ScreenCaptureKit add_stream_output failed: {:?}",
+  230 |                 e
+  231 |             ));
+  232 |         }
+  233 | 
+  234 |         println!("[SpeakerInput] Starting ScreenCaptureKit stream...");
+  235 | 
+  236 |         use std::sync::{Condvar, Mutex};
+  237 | 
+  238 |         // Wait on a Condvar instead of polling so we wake the instant the
+  239 |         // start callback fires (was: 100 × 10ms polls + a stale "2s" log).
+  240 |         let pair = std::sync::Arc::new((Mutex::new(None::<Result<()>>), Condvar::new()));
+  241 |         let pair_clone = pair.clone();
+  242 | 
+  243 |         stream.start_with_ch(move |err| {
+  244 |             let result = if let Some(e) = err {
+  245 |                 println!("[SpeakerInput] ERROR: Stream start FAILED: {:?}", e);
+  246 |                 println!("[SpeakerInput] Check Screen Recording permission in System Settings!");
+  247 |                 Err(anyhow::anyhow!("SCK start failed: {:?}", e))
+  248 |             } else {
+  249 |                 println!("[SpeakerInput] ✅ Stream started successfully!");
+  250 |                 Ok(())
+  251 |             };
+  252 |             let (lock, cvar) = &*pair_clone;
+  253 |             if let Ok(mut slot) = lock.lock() {
+  254 |                 *slot = Some(result);
+  255 |                 cvar.notify_all();
+  256 |             }
+  257 |         });
+  258 | 
+  259 |         let (lock, cvar) = &*pair;
+  260 |         let mut slot = lock.lock().map_err(|_| anyhow::anyhow!("SCK lock poisoned"))?;
+  261 |         let timeout = std::time::Duration::from_secs(3);
+  262 |         while slot.is_none() {
+  263 |             let (s, wait_res) = cvar
+  264 |                 .wait_timeout(slot, timeout)
+  265 |                 .map_err(|_| anyhow::anyhow!("SCK wait poisoned"))?;
+  266 |             slot = s;
+  267 |             if wait_res.timed_out() {
+  268 |                 return Err(anyhow::anyhow!(
+  269 |                     "SCK start callback never fired (3s) — likely Screen Recording permission denied or revoked"
+  270 |                 ));
+  271 |             }
+  272 |         }
+  273 |         slot.take().unwrap()?;
+  274 | 
+  275 |         Ok(SpeakerStream {
+  276 |             consumer: Some(consumer),
+  277 |             stream,
+  278 |             _handler: handler,
+  279 |             _filter: self.filter,
+  280 |             _cfg: self.cfg,
+  281 |         })
+  282 |     }
+  283 | }
+  284 | 
+  285 | pub struct SpeakerStream {
+  286 |     consumer: Option<HeapCons<f32>>,
+  287 |     stream: arc::R<sc::Stream>,
+  288 |     _handler: arc::R<AudioHandler>,
+  289 |     _filter: arc::R<sc::ContentFilter>,
+  290 |     _cfg: arc::R<sc::StreamCfg>,
+  291 | }
+  292 | 
+  293 | impl SpeakerStream {
+  294 |     pub fn sample_rate(&self) -> u32 {
+  295 |         48000
+  296 |     }
+  297 | 
+  298 |     pub fn take_consumer(&mut self) -> Option<HeapCons<f32>> {
+  299 |         self.consumer.take()
+  300 |     }
+  301 | }
+  302 | 
+  303 | impl Drop for SpeakerStream {
+  304 |     fn drop(&mut self) {
+  305 |         use std::sync::{Arc, Condvar, Mutex};
+  306 | 
+  307 |         println!("[SpeakerStream] Stopping ScreenCaptureKit stream...");
+  308 | 
+  309 |         let stop_pair = Arc::new((Mutex::new(false), Condvar::new()));
+  310 |         let pair_clone = stop_pair.clone();
+  311 | 
+  312 |         self.stream.stop_with_ch(move |_| {
+  313 |             println!("[SpeakerStream] Stream stopped");
+  314 |             let (lock, cvar) = &*pair_clone;
+  315 |             let mut stopped = lock.lock().unwrap();
+  316 |             *stopped = true;
+  317 |             cvar.notify_one();
+  318 |         });
+  319 | 
+  320 |         // Wait for stop completion (max 2 seconds)
+  321 |         let (lock, cvar) = &*stop_pair;
+  322 |         let mut stopped = lock.lock().unwrap();
+  323 |         if !*stopped {
+  324 |             let result = cvar
+  325 |                 .wait_timeout(stopped, std::time::Duration::from_secs(2))
+  326 |                 .unwrap();
+  327 |             stopped = result.0;
+  328 |             if !*stopped {
+  329 |                 println!("[SpeakerStream] WARNING: Stop callback not received after 2s");
+  330 |             }
+  331 |         }
+  332 |     }
+  333 | }
+
+===== FILE: native-module/src/speaker/windows.rs | total lines: 300 =====
+    1 | // Ported logic
+    2 | use crate::audio_config::RING_BUFFER_SAMPLES;
+    3 | use anyhow::Result;
+    4 | use ringbuf::{
+    5 |     traits::{Producer, Split},
+    6 |     HeapCons, HeapProd, HeapRb,
+    7 | };
+    8 | use std::collections::VecDeque;
+    9 | use std::sync::{mpsc, Arc, Condvar, Mutex};
+   10 | use std::thread;
+   11 | use std::time::Duration;
+   12 | use tracing::error;
+   13 | use wasapi::{get_default_device, DeviceCollection, Direction, SampleType, ShareMode, WaveFormat};
+   14 | 
+   15 | struct WakerState {
+   16 |     shutdown: bool,
+   17 | }
+   18 | 
+   19 | pub struct SpeakerInput {
+   20 |     device_id: Option<String>,
+   21 | }
+   22 | 
+   23 | pub struct SpeakerStream {
+   24 |     consumer: Option<HeapCons<f32>>,
+   25 |     waker_state: Arc<Mutex<WakerState>>,
+   26 |     capture_thread: Option<thread::JoinHandle<()>>,
+   27 |     actual_sample_rate: u32,
+   28 |     data_ready: Arc<(Mutex<bool>, Condvar)>,
+   29 | }
+   30 | 
+   31 | impl SpeakerStream {
+   32 |     pub fn sample_rate(&self) -> u32 {
+   33 |         self.actual_sample_rate
+   34 |     }
+   35 | 
+   36 |     pub fn take_consumer(&mut self) -> Option<HeapCons<f32>> {
+   37 |         self.consumer.take()
+   38 |     }
+   39 | 
+   40 |     pub fn data_ready_signal(&self) -> Arc<(Mutex<bool>, Condvar)> {
+   41 |         self.data_ready.clone()
+   42 |     }
+   43 | }
+   44 | 
+   45 | // LIMITATION: We currently only capture from the eMultimedia/eConsole default
+   46 | // render device (or a user-specified id). Many VoIP apps (Zoom, Teams, Discord,
+   47 | // Meet) route audio to the eCommunications default — which the user can configure
+   48 | // independently in Sound Settings. Loopback on the multimedia-default captures
+   49 | // nothing while the meeting plays through the comms-default device. Adding
+   50 | // eCommunications support requires raw windows-rs IMMDeviceEnumerator since
+   51 | // wasapi 0.13 has no Role API. Tracked for follow-up.
+   52 | fn find_device_by_id(direction: &Direction, device_id: &str) -> Option<wasapi::Device> {
+   53 |     let collection = DeviceCollection::new(direction).ok()?;
+   54 |     let count = collection.get_nbr_devices().ok()?;
+   55 | 
+   56 |     for i in 0..count {
+   57 |         if let Ok(device) = collection.get_device_at_index(i) {
+   58 |             if let Ok(id) = device.get_id() {
+   59 |                 if id == device_id {
+   60 |                     return Some(device);
+   61 |                 }
+   62 |             }
+   63 |         }
+   64 |     }
+   65 |     None
+   66 | }
+   67 | 
+   68 | pub fn list_output_devices() -> Result<Vec<(String, String)>> {
+   69 |     let collection =
+   70 |         DeviceCollection::new(&Direction::Render).map_err(|e| anyhow::anyhow!("{}", e))?;
+   71 |     let count = collection
+   72 |         .get_nbr_devices()
+   73 |         .map_err(|e| anyhow::anyhow!("{}", e))?;
+   74 |     let mut list = Vec::new();
+   75 | 
+   76 |     for i in 0..count {
+   77 |         if let Ok(device) = collection.get_device_at_index(i) {
+   78 |             let id = device.get_id().unwrap_or_default();
+   79 |             let name = device.get_friendlyname().unwrap_or_default();
+   80 |             if !id.is_empty() {
+   81 |                 list.push((id, name));
+   82 |             }
+   83 |         }
+   84 |     }
+   85 |     Ok(list)
+   86 | }
+   87 | 
+   88 | /// Returns the WASAPI device id of the current default render device on the
+   89 | /// eMultimedia/eConsole role, or empty string on failure. JS polls this so the
+   90 | /// SystemAudioCapture follows the user's output route when they switch
+   91 | /// devices mid-meeting. Note: this still doesn't track the eCommunications
+   92 | /// role separately (a known limitation tracked in find_device_by_id).
+   93 | pub fn default_output_device_uid() -> String {
+   94 |     match get_default_device(&Direction::Render) {
+   95 |         Ok(dev) => dev.get_id().unwrap_or_default(),
+   96 |         Err(_) => String::new(),
+   97 |     }
+   98 | }
+   99 | 
+  100 | impl SpeakerInput {
+  101 |     pub fn new(device_id: Option<String>) -> Result<Self> {
+  102 |         let device_id = device_id.filter(|id| !id.is_empty() && id != "default");
+  103 |         Ok(Self { device_id })
+  104 |     }
+  105 | 
+  106 |     /// Spawn the WASAPI capture thread and wait for it to report its real
+  107 |     /// sample rate. Returns Err if init fails or times out, so callers can
+  108 |     /// surface the failure to JS instead of silently degrading to a fake
+  109 |     /// stream that produces zero samples.
+  110 |     pub fn stream(self) -> Result<SpeakerStream> {
+  111 |         let rb = HeapRb::<f32>::new(RING_BUFFER_SAMPLES);
+  112 |         let (producer, consumer) = rb.split();
+  113 | 
+  114 |         let waker_state = Arc::new(Mutex::new(WakerState { shutdown: false }));
+  115 |         let data_ready = Arc::new((Mutex::new(false), Condvar::new()));
+  116 |         let (init_tx, init_rx) = mpsc::channel();
+  117 | 
+  118 |         let waker_clone = waker_state.clone();
+  119 |         let data_ready_clone = data_ready.clone();
+  120 |         let device_id = self.device_id;
+  121 | 
+  122 |         let capture_thread = thread::spawn(move || {
+  123 |             if let Err(e) = Self::capture_audio_loop(
+  124 |                 producer,
+  125 |                 waker_clone,
+  126 |                 data_ready_clone,
+  127 |                 init_tx,
+  128 |                 device_id,
+  129 |             ) {
+  130 |                 error!("Audio capture loop failed: {}", e);
+  131 |             }
+  132 |         });
+  133 | 
+  134 |         let actual_sample_rate = match init_rx.recv_timeout(Duration::from_secs(5)) {
+  135 |             Ok(Ok(rate)) => rate,
+  136 |             Ok(Err(e)) => {
+  137 |                 // Init failed. Tear down the thread we just spawned (it'll exit
+  138 |                 // on its own since capture_audio_loop already returned), then
+  139 |                 // bubble the error up to lib.rs which calls tsfn.call(Err(...)).
+  140 |                 if let Ok(mut state) = waker_state.lock() {
+  141 |                     state.shutdown = true;
+  142 |                 }
+  143 |                 let _ = capture_thread.join();
+  144 |                 return Err(anyhow::anyhow!("WASAPI init failed: {}", e));
+  145 |             }
+  146 |             Err(_) => {
+  147 |                 if let Ok(mut state) = waker_state.lock() {
+  148 |                     state.shutdown = true;
+  149 |                 }
+  150 |                 let _ = capture_thread.join();
+  151 |                 return Err(anyhow::anyhow!(
+  152 |                     "WASAPI init timed out after 5s (no default render device, or device busy in exclusive mode)"
+  153 |                 ));
+  154 |             }
+  155 |         };
+  156 | 
+  157 |         Ok(SpeakerStream {
+  158 |             consumer: Some(consumer),
+  159 |             waker_state,
+  160 |             capture_thread: Some(capture_thread),
+  161 |             actual_sample_rate,
+  162 |             data_ready,
+  163 |         })
+  164 |     }
+  165 | 
+  166 |     fn capture_audio_loop(
+  167 |         mut producer: HeapProd<f32>,
+  168 |         waker_state: Arc<Mutex<WakerState>>,
+  169 |         data_ready: Arc<(Mutex<bool>, Condvar)>,
+  170 |         init_tx: mpsc::Sender<Result<u32>>,
+  171 |         device_id: Option<String>,
+  172 |     ) -> Result<()> {
+  173 |         let init_result = (|| -> Result<_> {
+  174 |             // Resolve target render device. If the saved device_id is stale
+  175 |             // (unplugged, renamed, fresh install with leftover settings) we
+  176 |             // must NOT panic — fall through to the default. If even that
+  177 |             // errors, propagate via ? so init_tx surfaces the failure to JS
+  178 |             // instead of letting the thread die silently and leaving callers
+  179 |             // with a fake 44100Hz stream that never produces samples.
+  180 |             let device = match device_id.as_deref() {
+  181 |                 Some(id) if !id.is_empty() => match find_device_by_id(&Direction::Render, id) {
+  182 |                     Some(d) => d,
+  183 |                     None => get_default_device(&Direction::Render)
+  184 |                         .map_err(|e| anyhow::anyhow!("device '{}' not found and default lookup failed: {}", id, e))?,
+  185 |                 },
+  186 |                 _ => get_default_device(&Direction::Render)
+  187 |                     .map_err(|e| anyhow::anyhow!("default render device unavailable: {}", e))?,
+  188 |             };
+  189 | 
+  190 |             let mut audio_client = device
+  191 |                 .get_iaudioclient()
+  192 |                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+  193 |             let device_format = audio_client
+  194 |                 .get_mixformat()
+  195 |                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+  196 |             let actual_rate = device_format.get_samplespersec();
+  197 |             let desired_format =
+  198 |                 WaveFormat::new(32, 32, &SampleType::Float, actual_rate as usize, 1, None);
+  199 | 
+  200 |             let (_def_time, min_time) = audio_client
+  201 |                 .get_periods()
+  202 |                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+  203 |             // For WASAPI loopback: device=Render, but initialize with Direction::Capture
+  204 |             // This triggers AUDCLNT_STREAMFLAGS_LOOPBACK flag in wasapi
+  205 |             audio_client
+  206 |                 .initialize_client(
+  207 |                     &desired_format,
+  208 |                     min_time,
+  209 |                     &Direction::Capture,
+  210 |                     &ShareMode::Shared,
+  211 |                     true,
+  212 |                 )
+  213 |                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+  214 |             let h_event = audio_client
+  215 |                 .set_get_eventhandle()
+  216 |                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+  217 |             let render_client = audio_client
+  218 |                 .get_audiocaptureclient()
+  219 |                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+  220 |             audio_client
+  221 |                 .start_stream()
+  222 |                 .map_err(|e| anyhow::anyhow!("{}", e))?;
+  223 | 
+  224 |             Ok((h_event, render_client, actual_rate, audio_client))
+  225 |         })();
+  226 | 
+  227 |         match init_result {
+  228 |             Ok((h_event, render_client, sample_rate, audio_client)) => {
+  229 |                 let _ = init_tx.send(Ok(sample_rate));
+  230 |                 loop {
+  231 |                     {
+  232 |                         let state = waker_state.lock().unwrap();
+  233 |                         if state.shutdown {
+  234 |                             let _ = audio_client.stop_stream();
+  235 |                             break;
+  236 |                         }
+  237 |                     }
+  238 | 
+  239 |                     // Timeout is normal when no audio is playing — WASAPI loopback
+  240 |                     // doesn't fire events during silence. Just continue waiting.
+  241 |                     if h_event.wait_for_event(3000).is_err() {
+  242 |                         continue;
+  243 |                     }
+  244 | 
+  245 |                     let mut temp_queue = VecDeque::new();
+  246 |                     // bytes_per_frame for 32-bit float mono = 4 bytes
+  247 |                     let bytes_per_frame: usize = 4; // 32-bit float, 1 channel
+  248 |                     if let Err(e) =
+  249 |                         render_client.read_from_device_to_deque(bytes_per_frame, &mut temp_queue)
+  250 |                     {
+  251 |                         error!("Failed to read audio data: {}", e);
+  252 |                         continue;
+  253 |                     }
+  254 | 
+  255 |                     if temp_queue.is_empty() {
+  256 |                         continue;
+  257 |                     }
+  258 | 
+  259 |                     let mut samples = Vec::with_capacity(temp_queue.len() / 4);
+  260 |                     while temp_queue.len() >= 4 {
+  261 |                         let bytes = [
+  262 |                             temp_queue.pop_front().unwrap(),
+  263 |                             temp_queue.pop_front().unwrap(),
+  264 |                             temp_queue.pop_front().unwrap(),
+  265 |                             temp_queue.pop_front().unwrap(),
+  266 |                         ];
+  267 |                         let sample = f32::from_le_bytes(bytes);
+  268 |                         samples.push(sample);
+  269 |                     }
+  270 | 
+  271 |                     if !samples.is_empty() {
+  272 |                         let _ = producer.push_slice(&samples);
+  273 | 
+  274 |                         // Signal data ready
+  275 |                         let (lock, cvar) = &*data_ready;
+  276 |                         let mut ready = lock.lock().unwrap();
+  277 |                         *ready = true;
+  278 |                         cvar.notify_all();
+  279 |                     }
+  280 |                 }
+  281 |             }
+  282 |             Err(e) => {
+  283 |                 let _ = init_tx.send(Err(e));
+  284 |             }
+  285 |         }
+  286 |         Ok(())
+  287 |     }
+  288 | }
+  289 | 
+  290 | // Implement Drop to stop the thread
+  291 | impl Drop for SpeakerStream {
+  292 |     fn drop(&mut self) {
+  293 |         if let Ok(mut state) = self.waker_state.lock() {
+  294 |             state.shutdown = true;
+  295 |         }
+  296 |         if let Some(handle) = self.capture_thread.take() {
+  297 |             let _ = handle.join();
+  298 |         }
+  299 |     }
+  300 | }
+
+===== FILE: release/builder-debug.yml | total lines: 62 =====
+    1 | x64:
+    2 |   firstOrDefaultFilePatterns:
+    3 |     - '!**/node_modules/**'
+    4 |     - '!assets{,/**/*}'
+    5 |     - '!release{,/**/*}'
+    6 |     - dist
+    7 |     - dist-electron
+    8 |     - native-module
+    9 |     - package.json
+   10 |     - node_modules
+   11 |     - '!**/native-module/target'
+   12 |     - '!**/native-module/src'
+   13 |     - '!**/native-module/.cargo'
+   14 |     - '!**/*.{iml,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,suo,xproj,cc,d.ts,mk,a,o,obj,forge-meta,pdb}'
+   15 |     - '!**/._*'
+   16 |     - '!**/electron-builder.{yaml,yml,json,json5,toml,ts}'
+   17 |     - '!**/{.git,.hg,.svn,CVS,RCS,SCCS,__pycache__,.DS_Store,thumbs.db,.gitignore,.gitkeep,.gitattributes,.npmignore,.idea,.vs,.flowconfig,.jshintrc,.eslintrc,.circleci,.yarn-integrity,.yarn-metadata.json,yarn-error.log,yarn.lock,package-lock.json,npm-debug.log,pnpm-lock.yaml,bun.lock,bun.lockb,appveyor.yml,.travis.yml,circle.yml,.nyc_output,.husky,.github,electron-builder.env}'
+   18 |     - '!.yarn{,/**/*}'
+   19 |     - '!.editorconfig'
+   20 |     - '!.yarnrc.yml'
+   21 |   nodeModuleFilePatterns:
+   22 |     - '**/*'
+   23 |     - dist
+   24 |     - dist-electron
+   25 |     - native-module
+   26 |     - package.json
+   27 |     - node_modules
+   28 |     - '!**/native-module/target'
+   29 |     - '!**/native-module/src'
+   30 |     - '!**/native-module/.cargo'
+   31 | ia32:
+   32 |   firstOrDefaultFilePatterns:
+   33 |     - '!**/node_modules/**'
+   34 |     - '!assets{,/**/*}'
+   35 |     - '!release{,/**/*}'
+   36 |     - dist
+   37 |     - dist-electron
+   38 |     - native-module
+   39 |     - package.json
+   40 |     - node_modules
+   41 |     - '!**/native-module/target'
+   42 |     - '!**/native-module/src'
+   43 |     - '!**/native-module/.cargo'
+   44 |     - '!**/*.{iml,hprof,orig,pyc,pyo,rbc,swp,csproj,sln,suo,xproj,cc,d.ts,mk,a,o,obj,forge-meta,pdb}'
+   45 |     - '!**/._*'
+   46 |     - '!**/electron-builder.{yaml,yml,json,json5,toml,ts}'
+   47 |     - '!**/{.git,.hg,.svn,CVS,RCS,SCCS,__pycache__,.DS_Store,thumbs.db,.gitignore,.gitkeep,.gitattributes,.npmignore,.idea,.vs,.flowconfig,.jshintrc,.eslintrc,.circleci,.yarn-integrity,.yarn-metadata.json,yarn-error.log,yarn.lock,package-lock.json,npm-debug.log,pnpm-lock.yaml,bun.lock,bun.lockb,appveyor.yml,.travis.yml,circle.yml,.nyc_output,.husky,.github,electron-builder.env}'
+   48 |     - '!.yarn{,/**/*}'
+   49 |     - '!.editorconfig'
+   50 |     - '!.yarnrc.yml'
+   51 |   nodeModuleFilePatterns:
+   52 |     - '**/*'
+   53 |     - dist
+   54 |     - dist-electron
+   55 |     - native-module
+   56 |     - package.json
+   57 |     - node_modules
+   58 |     - '!**/native-module/target'
+   59 |     - '!**/native-module/src'
+   60 |     - '!**/native-module/.cargo'
+   61 | nsis:
+   62 |   script: "!include \"E:\\Project\\natively-cluely-ai-assistant-main\\natively-cluely-ai-assistant-main\\node_modules\\app-builder-lib\\templates\\nsis\\include\\StdUtils.nsh\"\n!addincludedir \"E:\\Project\\natively-cluely-ai-assistant-main\\natively-cluely-ai-assistant-main\\node_modules\\app-builder-lib\\templates\\nsis\\include\"\n!macro _isUpdated _a _b _t _f\n  ${StdUtils.TestParameter} $R9 \"updated\"\n  StrCmp \"$R9\" \"true\" `${_t}` `${_f}`\n!macroend\n!define isUpdated `\"\" isUpdated \"\"`\n\n!macro _isForceRun _a _b _t _f\n  ${StdUtils.TestParameter} $R9 \"force-run\"\n  StrCmp \"$R9\" \"true\" `${_t}` `${_f}`\n!macroend\n!define isForceRun `\"\" isForceRun \"\"`\n\n!macro _isKeepShortcuts _a _b _t _f\n  ${StdUtils.TestParameter} $R9 \"keep-shortcuts\"\n  StrCmp \"$R9\" \"true\" `${_t}` `${_f}`\n!macroend\n!define isKeepShortcuts `\"\" isKeepShortcuts \"\"`\n\n!macro _isNoDesktopShortcut _a _b _t _f\n  ${StdUtils.TestParameter} $R9 \"no-desktop-shortcut\"\n  StrCmp \"$R9\" \"true\" `${_t}` `${_f}`\n!macroend\n!define isNoDesktopShortcut `\"\" isNoDesktopShortcut \"\"`\n\n!macro _isDeleteAppData _a _b _t _f\n  ${StdUtils.TestParameter} $R9 \"delete-app-data\"\n  StrCmp \"$R9\" \"true\" `${_t}` `${_f}`\n!macroend\n!define isDeleteAppData `\"\" isDeleteAppData \"\"`\n\n!macro _isForAllUsers _a _b _t _f\n  ${StdUtils.TestParameter} $R9 \"allusers\"\n  StrCmp \"$R9\" \"true\" `${_t}` `${_f}`\n!macroend\n!define isForAllUsers `\"\" isForAllUsers \"\"`\n\n!macro _isForCurrentUser _a _b _t _f\n  ${StdUtils.TestParameter} $R9 \"currentuser\"\n  StrCmp \"$R9\" \"true\" `${_t}` `${_f}`\n!macroend\n!define isForCurrentUser `\"\" isForCurrentUser \"\"`\n\n!macro addLangs\n  !insertmacro MUI_LANGUAGE \"English\"\n  !insertmacro MUI_LANGUAGE \"German\"\n  !insertmacro MUI_LANGUAGE \"French\"\n  !insertmacro MUI_LANGUAGE \"SpanishInternational\"\n  !insertmacro MUI_LANGUAGE \"SimpChinese\"\n  !insertmacro MUI_LANGUAGE \"TradChinese\"\n  !insertmacro MUI_LANGUAGE \"Japanese\"\n  !insertmacro MUI_LANGUAGE \"Korean\"\n  !insertmacro MUI_LANGUAGE \"Italian\"\n  !insertmacro MUI_LANGUAGE \"Dutch\"\n  !insertmacro MUI_LANGUAGE \"Danish\"\n  !insertmacro MUI_LANGUAGE \"Swedish\"\n  !insertmacro MUI_LANGUAGE \"Norwegian\"\n  !insertmacro MUI_LANGUAGE \"Finnish\"\n  !insertmacro MUI_LANGUAGE \"Russian\"\n  !insertmacro MUI_LANGUAGE \"Portuguese\"\n  !insertmacro MUI_LANGUAGE \"PortugueseBR\"\n  !insertmacro MUI_LANGUAGE \"Polish\"\n  !insertmacro MUI_LANGUAGE \"Ukrainian\"\n  !insertmacro MUI_LANGUAGE \"Czech\"\n  !insertmacro MUI_LANGUAGE \"Slovak\"\n  !insertmacro MUI_LANGUAGE \"Hungarian\"\n  !insertmacro MUI_LANGUAGE \"Arabic\"\n  !insertmacro MUI_LANGUAGE \"Turkish\"\n  !insertmacro MUI_LANGUAGE \"Thai\"\n  !insertmacro MUI_LANGUAGE \"Vietnamese\"\n!macroend\n\n!addplugindir /x86-unicode \"C:\\Users\\Sanket-PC\\AppData\\Local\\electron-builder\\Cache\\nsis-resources-3.4.1\\nsis-resources-3.4.1-2jx2y\\plugins\\x86-unicode\"\n!include \"C:\\Users\\SANKET~1\\AppData\\Local\\Temp\\t-NOcG0J\\4-messages.nsh\"\n\n!include \"common.nsh\"\n!include \"extractAppPackage.nsh\"\n\n# https://github.com/electron-userland/electron-builder/issues/3972#issuecomment-505171582\nCRCCheck off\nWindowIcon Off\nAutoCloseWindow True\nRequestExecutionLevel ${REQUEST_EXECUTION_LEVEL}\n\nFunction .onInit\n  !ifndef SPLASH_IMAGE\n    SetSilent silent\n  !endif\n\n  !insertmacro check64BitAndSetRegView\nFunctionEnd\n\nFunction .onGUIInit\n  InitPluginsDir\n\n  !ifdef SPLASH_IMAGE\n    File /oname=$PLUGINSDIR\\splash.bmp \"${SPLASH_IMAGE}\"\n    BgImage::SetBg $PLUGINSDIR\\splash.bmp\n    BgImage::Redraw\n  !endif\nFunctionEnd\n\nSection\n  !ifdef SPLASH_IMAGE\n    HideWindow\n  !endif\n\n  StrCpy $INSTDIR \"$PLUGINSDIR\\app\"\n  !ifdef UNPACK_DIR_NAME\n    StrCpy $INSTDIR \"$TEMP\\${UNPACK_DIR_NAME}\"\n  !endif\n\n  RMDir /r $INSTDIR\n  SetOutPath $INSTDIR\n\n  !ifdef APP_DIR_64\n    !ifdef APP_DIR_ARM64\n      !ifdef APP_DIR_32\n        ${if} ${IsNativeARM64}\n          File /r \"${APP_DIR_ARM64}\\*.*\"\n        ${elseif} ${RunningX64}\n          File /r \"${APP_DIR_64}\\*.*\"\n        ${else}\n          File /r \"${APP_DIR_32}\\*.*\"\n        ${endIf}\n      !else\n        ${if} ${IsNativeARM64}\n          File /r \"${APP_DIR_ARM64}\\*.*\"\n        ${else}\n          File /r \"${APP_DIR_64}\\*.*\"\n        {endIf}\n      !endif\n    !else\n      !ifdef APP_DIR_32\n        ${if} ${RunningX64}\n          File /r \"${APP_DIR_64}\\*.*\"\n        ${else}\n          File /r \"${APP_DIR_32}\\*.*\"\n        ${endIf}\n      !else\n        File /r \"${APP_DIR_64}\\*.*\"\n      !endif\n    !endif\n  !else\n    !ifdef APP_DIR_32\n      File /r \"${APP_DIR_32}\\*.*\"\n    !else\n      !insertmacro extractEmbeddedAppPackage\n    !endif\n  !endif\n\n  System::Call 'Kernel32::SetEnvironmentVariable(t, t)i (\"PORTABLE_EXECUTABLE_DIR\", \"$EXEDIR\").r0'\n  System::Call 'Kernel32::SetEnvironmentVariable(t, t)i (\"PORTABLE_EXECUTABLE_FILE\", \"$EXEPATH\").r0'\n  System::Call 'Kernel32::SetEnvironmentVariable(t, t)i (\"PORTABLE_EXECUTABLE_APP_FILENAME\", \"${APP_FILENAME}\").r0'\n  ${StdUtils.GetAllParameters} $R0 0\n\n  !ifdef SPLASH_IMAGE\n    BgImage::Destroy\n  !endif\n\n\tExecWait \"$INSTDIR\\${APP_EXECUTABLE_FILENAME} $R0\" $0\n  SetErrorLevel $0\n\n  SetOutPath $EXEDIR\n\tRMDir /r $INSTDIR\nSectionEnd\n"
+
+===== FILE: release/builder-effective-config.yaml | total lines: 77 =====
+    1 | directories:
+    2 |   output: release
+    3 |   buildResources: assets
+    4 | generateUpdatesFilesForAllChannels: true
+    5 | appId: com.electron.meeting-notes
+    6 | afterPack: ./scripts/ad-hoc-sign.js
+    7 | productName: Natively
+    8 | files:
+    9 |   - filter:
+   10 |       - dist
+   11 |       - dist-electron
+   12 |       - native-module
+   13 |       - package.json
+   14 |       - node_modules
+   15 |       - '!**/native-module/target'
+   16 |       - '!**/native-module/src'
+   17 |       - '!**/native-module/.cargo'
+   18 | asarUnpack:
+   19 |   - '**/*.node'
+   20 |   - '**/*.dylib'
+   21 |   - node_modules/onnxruntime-node/**
+   22 | extraResources:
+   23 |   - from: resources/models
+   24 |     to: assets/models
+   25 |     filter:
+   26 |       - '**/*'
+   27 | mac:
+   28 |   category: public.app-category.productivity
+   29 |   target:
+   30 |     - target: zip
+   31 |       arch:
+   32 |         - x64
+   33 |         - arm64
+   34 |     - target: dmg
+   35 |       arch:
+   36 |         - x64
+   37 |         - arm64
+   38 |   icon: assets/natively.icns
+   39 |   identity: null
+   40 |   hardenedRuntime: false
+   41 |   extendInfo:
+   42 |     NSScreenCaptureUsageDescription: Natively needs Screen Recording permission to capture system audio for meeting transcription.
+   43 |     NSMicrophoneUsageDescription: Natively needs microphone access to transcribe your voice during meetings.
+   44 | win:
+   45 |   target:
+   46 |     - target: nsis
+   47 |       arch:
+   48 |         - x64
+   49 |         - ia32
+   50 |     - target: portable
+   51 |       arch:
+   52 |         - x64
+   53 |   icon: assets/icons/win/icon.ico
+   54 |   requestedExecutionLevel: asInvoker
+   55 | linux:
+   56 |   target:
+   57 |     - target: AppImage
+   58 |       arch:
+   59 |         - x64
+   60 |     - target: deb
+   61 |       arch:
+   62 |         - x64
+   63 |   syncDesktopName: true
+   64 |   icon: assets/icons/png/
+   65 |   category: Office
+   66 | nsis:
+   67 |   oneClick: false
+   68 |   perMachine: false
+   69 |   allowToChangeInstallationDirectory: true
+   70 |   deleteAppDataOnUninstall: false
+   71 |   artifactName: ${productName}-Setup-${version}.${ext}
+   72 | publish:
+   73 |   - provider: github
+   74 |     owner: Natively-AI-assistant
+   75 |     repo: natively-cluely-ai-assistant
+   76 |     releaseType: release
+   77 | electronVersion: 33.4.11
+
+===== FILE: release/latest.yml | total lines: 8 =====
+    1 | version: 2.6.0
+    2 | files:
+    3 |   - url: Natively-Setup-2.6.0.exe
+    4 |     sha512: iFSIxTunLToScaz3ZA+TFRpOlx0cIWMMDoH0FLlhxd80CITbrYESb/4hn/ZZFNpe29sBAFBcTUoVw6h0p2Y6Ig==
+    5 |     size: 1517785305
+    6 | path: Natively-Setup-2.6.0.exe
+    7 | sha512: iFSIxTunLToScaz3ZA+TFRpOlx0cIWMMDoH0FLlhxd80CITbrYESb/4hn/ZZFNpe29sBAFBcTUoVw6h0p2Y6Ig==
+    8 | releaseDate: '2026-06-22T16:01:45.792Z'
+
+===== FILE: release/linux-unpacked/LICENSE.electron.txt | total lines: 21 =====
+    1 | Copyright (c) Electron contributors
+    2 | Copyright (c) 2013-2020 GitHub Inc.
+    3 | 
+    4 | Permission is hereby granted, free of charge, to any person obtaining
+    5 | a copy of this software and associated documentation files (the
+    6 | "Software"), to deal in the Software without restriction, including
+    7 | without limitation the rights to use, copy, modify, merge, publish,
+    8 | distribute, sublicense, and/or sell copies of the Software, and to
+    9 | permit persons to whom the Software is furnished to do so, subject to
+   10 | the following conditions:
+   11 | 
+   12 | The above copyright notice and this permission notice shall be
+   13 | included in all copies or substantial portions of the Software.
+   14 | 
+   15 | THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+   16 | EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
+   17 | MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
+   18 | NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE
+   19 | LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+   20 | OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+   21 | WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
+===== FILE: release/linux-unpacked/vk_swiftshader_icd.json | total lines: 1 =====
+    1 | {"file_format_version": "1.0.0", "ICD": {"library_path": "./libvk_swiftshader.so", "api_version": "1.0.5"}}
+
+===== FILE: release/linux-unpacked/resources/app-update.yml | total lines: 5 =====
+    1 | owner: Natively-AI-assistant
+    2 | repo: natively-cluely-ai-assistant
+    3 | provider: github
+    4 | releaseType: release
+    5 | updaterCacheDirName: natively-updater
+
+===== FILE: release/linux-unpacked/resources/assets/models/Xenova/all-MiniLM-L6-v2/config.json | total lines: 25 =====
+    1 | {
+    2 |   "_name_or_path": "sentence-transformers/all-MiniLM-L6-v2",
+    3 |   "architectures": [
+    4 |     "BertModel"
+    5 |   ],
+    6 |   "attention_probs_dropout_prob": 0.1,
+    7 |   "classifier_dropout": null,
+    8 |   "gradient_checkpointing": false,
+    9 |   "hidden_act": "gelu",
+   10 |   "hidden_dropout_prob": 0.1,
+   11 |   "hidden_size": 384,
+   12 |   "initializer_range": 0.02,
+   13 |   "intermediate_size": 1536,
+   14 |   "layer_norm_eps": 1e-12,
+   15 |   "max_position_embeddings": 512,
+   16 |   "model_type": "bert",
+   17 |   "num_attention_heads": 12,
+   18 |   "num_hidden_layers": 6,
+   19 |   "pad_token_id": 0,
+   20 |   "position_embedding_type": "absolute",
+   21 |   "transformers_version": "4.29.2",
+   22 |   "type_vocab_size": 2,
+   23 |   "use_cache": true,
+   24 |   "vocab_size": 30522
+   25 | }
+
+===== FILE: release/linux-unpacked/resources/assets/models/Xenova/all-MiniLM-L6-v2/tokenizer_config.json | total lines: 15 =====
+    1 | {
+    2 |   "clean_up_tokenization_spaces": true,
+    3 |   "cls_token": "[CLS]",
+    4 |   "do_basic_tokenize": true,
+    5 |   "do_lower_case": true,
+    6 |   "mask_token": "[MASK]",
+    7 |   "model_max_length": 512,
+    8 |   "never_split": null,
+    9 |   "pad_token": "[PAD]",
+   10 |   "sep_token": "[SEP]",
+   11 |   "strip_accents": null,
+   12 |   "tokenize_chinese_chars": true,
+   13 |   "tokenizer_class": "BertTokenizer",
+   14 |   "unk_token": "[UNK]"
+   15 | }
+
+===== FILE: release/linux-unpacked/resources/assets/models/Xenova/mobilebert-uncased-mnli/config.json | total lines: 43 =====
+    1 | {
+    2 |   "_name_or_path": "typeform/mobilebert-uncased-mnli",
+    3 |   "architectures": [
+    4 |     "MobileBertForSequenceClassification"
+    5 |   ],
+    6 |   "attention_probs_dropout_prob": 0.1,
+    7 |   "classifier_activation": false,
+    8 |   "classifier_dropout": null,
+    9 |   "embedding_size": 128,
+   10 |   "finetuning_task": "mnli",
+   11 |   "hidden_act": "relu",
+   12 |   "hidden_dropout_prob": 0.0,
+   13 |   "hidden_size": 512,
+   14 |   "id2label": {
+   15 |     "0": "ENTAILMENT",
+   16 |     "1": "NEUTRAL",
+   17 |     "2": "CONTRADICTION"
+   18 |   },
+   19 |   "initializer_range": 0.02,
+   20 |   "intermediate_size": 512,
+   21 |   "intra_bottleneck_size": 128,
+   22 |   "key_query_shared_bottleneck": true,
+   23 |   "label2id": {
+   24 |     "CONTRADICTION": 2,
+   25 |     "ENTAILMENT": 0,
+   26 |     "NEUTRAL": 1
+   27 |   },
+   28 |   "layer_norm_eps": 1e-12,
+   29 |   "max_position_embeddings": 512,
+   30 |   "model_type": "mobilebert",
+   31 |   "normalization_type": "no_norm",
+   32 |   "num_attention_heads": 4,
+   33 |   "num_feedforward_networks": 4,
+   34 |   "num_hidden_layers": 24,
+   35 |   "pad_token_id": 0,
+   36 |   "transformers_version": "4.29.2",
+   37 |   "trigram_input": true,
+   38 |   "true_hidden_size": 128,
+   39 |   "type_vocab_size": 2,
+   40 |   "use_bottleneck": true,
+   41 |   "use_bottleneck_attention": false,
+   42 |   "vocab_size": 30522
+   43 | }
+
+===== FILE: release/linux-unpacked/resources/assets/models/Xenova/mobilebert-uncased-mnli/tokenizer_config.json | total lines: 15 =====
+    1 | {
+    2 |   "clean_up_tokenization_spaces": true,
+    3 |   "cls_token": "[CLS]",
+    4 |   "do_basic_tokenize": true,
+    5 |   "do_lower_case": true,
+    6 |   "mask_token": "[MASK]",
+    7 |   "model_max_length": 1000000000000000019884624838656,
+    8 |   "never_split": null,
+    9 |   "pad_token": "[PAD]",
+   10 |   "sep_token": "[SEP]",
+   11 |   "strip_accents": null,
+   12 |   "tokenize_chinese_chars": true,
+   13 |   "tokenizer_class": "MobileBertTokenizer",
+   14 |   "unk_token": "[UNK]"
+   15 | }
+

@@ -1,0 +1,1479 @@
+===== FILE: electron_backup_safe/rag/vectorSearchWorker.ts | total lines: 299 =====
+    1 | // electron/rag/vectorSearchWorker.ts
+    2 | // Worker thread for offloading ALL vector search computation from the Electron main thread.
+    3 | //
+    4 | // Handles TWO search strategies:
+    5 | //   1. nativeVecSearch / nativeSummarySearch: opens its own read-only DB connection
+    6 | //      and calls sqlite-vec in the worker (avoids blocking the main thread's event loop).
+    7 | //   2. searchChunks / searchSummaries: pure-JS cosine similarity on pre-fetched Float32 blobs.
+    8 | //
+    9 | // All responses are sent back as { type: 'result' | 'error', requestId, data? }.
+   10 | 
+   11 | import { parentPort } from 'worker_threads';
+   12 | import Database from 'better-sqlite3';
+   13 | import * as sqliteVec from 'sqlite-vec';
+   14 | import path from 'path';
+   15 | 
+   16 | interface NativeVecSearchChunksMessage {
+   17 |     type: 'nativeVecSearch';
+   18 |     requestId: number;
+   19 |     dbPath: string;
+   20 |     extPath: string; // path to sqlite-vec extension (without platform suffix)
+   21 |     queryBlob: Buffer;
+   22 |     dim: number;        // embedding dimension — selects vec_chunks_{dim} table
+   23 |     meetingId?: string;
+   24 |     providerName?: string;
+   25 |     limit: number;
+   26 |     minSimilarity: number;
+   27 |     fetchMultiplier: number;
+   28 | }
+   29 | 
+   30 | interface NativeVecSearchSummariesMessage {
+   31 |     type: 'nativeVecSearchSummaries';
+   32 |     requestId: number;
+   33 |     dbPath: string;
+   34 |     extPath: string;
+   35 |     queryBlob: Buffer;
+   36 |     dim: number;        // embedding dimension — selects vec_summaries_{dim} table
+   37 |     providerName?: string;
+   38 |     limit: number;
+   39 | }
+   40 | 
+   41 | interface SearchChunksMessage {
+   42 |     type: 'searchChunks';
+   43 |     requestId: number;
+   44 |     queryEmbedding: Float32Array;  // Transferred, not copied
+   45 |     rowCount: number;
+   46 |     embeddingDim: number;
+   47 |     embeddings: Float32Array;      // Flat buffer: N rows × D dims, transferred
+   48 |     rowMeta: Array<{               // Lightweight metadata (no embedding copy)
+   49 |         id: number;
+   50 |         meeting_id: string;
+   51 |         chunk_index: number;
+   52 |         speaker: string;
+   53 |         start_timestamp_ms: number;
+   54 |         end_timestamp_ms: number;
+   55 |         cleaned_text: string;
+   56 |         token_count: number;
+   57 |     }>;
+   58 |     minSimilarity: number;
+   59 |     limit: number;
+   60 | }
+   61 | 
+   62 | interface SearchSummariesMessage {
+   63 |     type: 'searchSummaries';
+   64 |     requestId: number;
+   65 |     queryEmbedding: Float32Array;
+   66 |     rowCount: number;
+   67 |     embeddingDim: number;
+   68 |     embeddings: Float32Array;
+   69 |     rowMeta: Array<{
+   70 |         id: number;
+   71 |         meeting_id: string;
+   72 |         summary_text: string;
+   73 |     }>;
+   74 |     limit: number;
+   75 | }
+   76 | 
+   77 | type WorkerMessage = NativeVecSearchChunksMessage | NativeVecSearchSummariesMessage | SearchChunksMessage | SearchSummariesMessage;
+   78 | 
+   79 | // ============================================
+   80 | // Math helpers — operates directly on Float32Array slices
+   81 | // ============================================
+   82 | 
+   83 | function cosineSimilarityF32(
+   84 |     a: Float32Array,
+   85 |     b: Float32Array,
+   86 |     bOffset: number,
+   87 |     dim: number
+   88 | ): number {
+   89 |     let dotProduct = 0;
+   90 |     let normA = 0;
+   91 |     let normB = 0;
+   92 | 
+   93 |     for (let i = 0; i < dim; i++) {
+   94 |         const ai = a[i];
+   95 |         const bi = b[bOffset + i];
+   96 |         dotProduct += ai * bi;
+   97 |         normA += ai * ai;
+   98 |         normB += bi * bi;
+   99 |     }
+  100 | 
+  101 |     const magnitude = Math.sqrt(normA) * Math.sqrt(normB);
+  102 |     return magnitude === 0 ? 0 : dotProduct / magnitude;
+  103 | }
+  104 | 
+  105 | // ============================================
+  106 | // Message handler
+  107 | // ============================================
+  108 | 
+  109 | if (!parentPort) {
+  110 |     throw new Error('vectorSearchWorker must be run as a worker_threads Worker');
+  111 | }
+  112 | 
+  113 | // Cache for DB connections keyed by DB path to avoid re-opening on every call.
+  114 | // The worker is long-lived, so this is safe and efficient.
+  115 | const dbCache = new Map<string, Database.Database>();
+  116 | 
+  117 | function getDb(dbPath: string, extPath: string): Database.Database {
+  118 |     if (dbCache.has(dbPath)) return dbCache.get(dbPath)!;
+  119 |     const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  120 |     try {
+  121 |         db.loadExtension(extPath);
+  122 |     } catch (e) {
+  123 |         // Extension may already be loaded or unavailable; proceed anyway.
+  124 |     }
+  125 |     dbCache.set(dbPath, db);
+  126 |     return db;
+  127 | }
+  128 | 
+  129 | parentPort.on('message', (message: WorkerMessage) => {
+  130 |     try {
+  131 |         switch (message.type) {
+  132 |             case 'searchChunks': {
+  133 |                 const { requestId, queryEmbedding, embeddings, embeddingDim, rowMeta, minSimilarity, limit } = message;
+  134 |                 const scored: Array<{
+  135 |                     id: number;
+  136 |                     meetingId: string;
+  137 |                     chunkIndex: number;
+  138 |                     speaker: string;
+  139 |                     startMs: number;
+  140 |                     endMs: number;
+  141 |                     text: string;
+  142 |                     tokenCount: number;
+  143 |                     similarity: number;
+  144 |                 }> = [];
+  145 | 
+  146 |                 for (let i = 0; i < rowMeta.length; i++) {
+  147 |                     const similarity = cosineSimilarityF32(queryEmbedding, embeddings, i * embeddingDim, embeddingDim);
+  148 |                     if (similarity >= minSimilarity) {
+  149 |                         const meta = rowMeta[i];
+  150 |                         scored.push({
+  151 |                             id: meta.id,
+  152 |                             meetingId: meta.meeting_id,
+  153 |                             chunkIndex: meta.chunk_index,
+  154 |                             speaker: meta.speaker,
+  155 |                             startMs: meta.start_timestamp_ms,
+  156 |                             endMs: meta.end_timestamp_ms,
+  157 |                             text: meta.cleaned_text,
+  158 |                             tokenCount: meta.token_count,
+  159 |                             similarity
+  160 |                         });
+  161 |                     }
+  162 |                 }
+  163 | 
+  164 |                 scored.sort((a, b) => b.similarity - a.similarity);
+  165 |                 parentPort!.postMessage({
+  166 |                     type: 'result',
+  167 |                     requestId,
+  168 |                     data: scored.slice(0, limit)
+  169 |                 });
+  170 |                 break;
+  171 |             }
+  172 | 
+  173 |             case 'searchSummaries': {
+  174 |                 const { requestId, queryEmbedding, embeddings, embeddingDim, rowMeta, limit } = message;
+  175 |                 const scored: Array<{
+  176 |                     meetingId: string;
+  177 |                     summaryText: string;
+  178 |                     similarity: number;
+  179 |                 }> = [];
+  180 | 
+  181 |                 for (let i = 0; i < rowMeta.length; i++) {
+  182 |                     const similarity = cosineSimilarityF32(queryEmbedding, embeddings, i * embeddingDim, embeddingDim);
+  183 |                     const meta = rowMeta[i];
+  184 |                     scored.push({
+  185 |                         meetingId: meta.meeting_id,
+  186 |                         summaryText: meta.summary_text,
+  187 |                         similarity
+  188 |                     });
+  189 |                 }
+  190 | 
+  191 |                 scored.sort((a, b) => b.similarity - a.similarity);
+  192 |                 parentPort!.postMessage({
+  193 |                     type: 'result',
+  194 |                     requestId,
+  195 |                     data: scored.slice(0, limit)
+  196 |                 });
+  197 |                 break;
+  198 |             }
+  199 | 
+  200 |             case 'nativeVecSearch': {
+  201 |                 const { requestId, dbPath, extPath, queryBlob, dim, meetingId, providerName, limit, minSimilarity, fetchMultiplier } = message;
+  202 |                 // P1-4: validate dim is a positive integer before interpolating into the table name.
+  203 |                 // This worker runs in a separate thread and receives messages from the main process,
+  204 |                 // so it operates at a trust boundary — the value must be validated here independently.
+  205 |                 if (!Number.isInteger(dim) || dim <= 0 || dim > 65536) {
+  206 |                     parentPort!.postMessage({ type: 'error', requestId, error: `Invalid embedding dimension: ${dim}` });
+  207 |                     break;
+  208 |                 }
+  209 |                 const db = getDb(dbPath, extPath);
+  210 |                 const fetchLimit = (meetingId || providerName) ? limit * fetchMultiplier : limit;
+  211 |                 const vecTable = `vec_chunks_${dim}`;
+  212 | 
+  213 |                 const vecRows = db.prepare(`
+  214 |                     SELECT chunk_id, distance FROM ${vecTable}
+  215 |                     WHERE embedding MATCH ? ORDER BY distance LIMIT ?
+  216 |                 `).all(queryBlob, fetchLimit) as any[];
+  217 | 
+  218 |                 if (vecRows.length === 0) { parentPort!.postMessage({ type: 'result', requestId, data: [] }); break; }
+  219 | 
+  220 |                 const chunkIds = vecRows.map((r: any) => r.chunk_id);
+  221 |                 const ph = chunkIds.map(() => '?').join(',');
+  222 |                 let q = `SELECT c.* FROM chunks c JOIN meetings m ON c.meeting_id = m.id WHERE c.id IN (${ph})`;
+  223 |                 const params: any[] = [...chunkIds];
+  224 |                 if (meetingId) { q += ' AND c.meeting_id = ?'; params.push(meetingId); }
+  225 |                 if (providerName) { q += ' AND m.embedding_provider = ?'; params.push(providerName); }
+  226 | 
+  227 |                 const chunkRows = db.prepare(q).all(...params) as any[];
+  228 |                 const chunkMap = new Map<number, any>();
+  229 |                 for (const row of chunkRows) chunkMap.set(row.id, row);
+  230 | 
+  231 |                 const scored: any[] = [];
+  232 |                 for (const vecRow of vecRows) {
+  233 |                     const c = chunkMap.get(vecRow.chunk_id);
+  234 |                     if (!c) continue;
+  235 |                     const similarity = 1 - vecRow.distance;
+  236 |                     if (similarity >= minSimilarity) {
+  237 |                         scored.push({ id: c.id, meetingId: c.meeting_id, chunkIndex: c.chunk_index,
+  238 |                             speaker: c.speaker, startMs: c.start_timestamp_ms, endMs: c.end_timestamp_ms,
+  239 |                             text: c.cleaned_text, tokenCount: c.token_count, similarity });
+  240 |                     }
+  241 |                 }
+  242 |                 parentPort!.postMessage({ type: 'result', requestId, data: scored.slice(0, limit) });
+  243 |                 break;
+  244 |             }
+  245 | 
+  246 |             case 'nativeVecSearchSummaries': {
+  247 |                 const { requestId, dbPath, extPath, queryBlob, dim, providerName, limit } = message;
+  248 |                 // P1-4: same integer validation as nativeVecSearch — worker trust boundary.
+  249 |                 if (!Number.isInteger(dim) || dim <= 0 || dim > 65536) {
+  250 |                     parentPort!.postMessage({ type: 'error', requestId, error: `Invalid embedding dimension: ${dim}` });
+  251 |                     break;
+  252 |                 }
+  253 |                 const db = getDb(dbPath, extPath);
+  254 |                 const fetchLimit = providerName ? limit * 4 : limit;
+  255 |                 const vecTable = `vec_summaries_${dim}`;
+  256 | 
+  257 |                 const vecRows = db.prepare(`
+  258 |                     SELECT summary_id, distance FROM ${vecTable}
+  259 |                     WHERE embedding MATCH ? ORDER BY distance LIMIT ?
+  260 |                 `).all(queryBlob, fetchLimit) as any[];
+  261 | 
+  262 |                 if (vecRows.length === 0) { parentPort!.postMessage({ type: 'result', requestId, data: [] }); break; }
+  263 | 
+  264 |                 const ids = vecRows.map((r: any) => r.summary_id);
+  265 |                 const ph = ids.map(() => '?').join(',');
+  266 |                 let sq = `SELECT s.* FROM chunk_summaries s JOIN meetings m ON s.meeting_id = m.id WHERE s.id IN (${ph})`;
+  267 |                 const params: any[] = [...ids];
+  268 |                 if (providerName) { sq += ' AND m.embedding_provider = ?'; params.push(providerName); }
+  269 | 
+  270 |                 const summaryRows = db.prepare(sq).all(...params) as any[];
+  271 |                 const summaryMap = new Map<number, any>();
+  272 |                 for (const row of summaryRows) summaryMap.set(row.id, row);
+  273 | 
+  274 |                 const results: any[] = [];
+  275 |                 for (const vecRow of vecRows) {
+  276 |                     const s = summaryMap.get(vecRow.summary_id);
+  277 |                     if (!s) continue;
+  278 |                     results.push({ meetingId: s.meeting_id, summaryText: s.summary_text, similarity: 1 - vecRow.distance });
+  279 |                 }
+  280 |                 parentPort!.postMessage({ type: 'result', requestId, data: results.slice(0, limit) });
+  281 |                 break;
+  282 |             }
+  283 | 
+  284 |             default:
+  285 | 
+  286 |                 parentPort!.postMessage({
+  287 |                     type: 'error',
+  288 |                     requestId: (message as any).requestId,
+  289 |                     error: `Unknown message type: ${(message as any).type}`
+  290 |                 });
+  291 |         }
+  292 |     } catch (error: any) {
+  293 |         parentPort!.postMessage({
+  294 |             type: 'error',
+  295 |             requestId: (message as any).requestId,
+  296 |             error: error.message
+  297 |         });
+  298 |     }
+  299 | });
+
+===== FILE: electron_backup_safe/rag/providers/GeminiEmbeddingProvider.ts | total lines: 36 =====
+    1 | import { IEmbeddingProvider } from './IEmbeddingProvider';
+    2 | 
+    3 | export class GeminiEmbeddingProvider implements IEmbeddingProvider {
+    4 |   readonly name = 'gemini';
+    5 |   readonly dimensions = 768; // Using output_dimensionality=768 to save storage
+    6 | 
+    7 |   constructor(private apiKey: string, private model = 'models/gemini-embedding-001') {}
+    8 | 
+    9 |   async isAvailable(): Promise<boolean> {
+   10 |     try { await this.embed('test'); return true; } catch { return false; }
+   11 |   }
+   12 | 
+   13 |   async embed(text: string): Promise<number[]> {
+   14 |     const url = `https://generativelanguage.googleapis.com/v1beta/${this.model}:embedContent?key=${this.apiKey}`;
+   15 |     const res = await fetch(url, {
+   16 |       method: 'POST',
+   17 |       headers: { 'Content-Type': 'application/json' },
+   18 |       body: JSON.stringify({
+   19 |         content: { parts: [{ text }] },
+   20 |         outputDimensionality: 768 // Request 768-dim embeddings to save storage
+   21 |       })
+   22 |     });
+   23 |     if (!res.ok) throw new Error(`Gemini embedding failed: ${res.statusText}`);
+   24 |     const data = await res.json();
+   25 |     return data.embedding.values;
+   26 |   }
+   27 | 
+   28 |   async embedQuery(text: string): Promise<number[]> {
+   29 |     return this.embed(text); // Gemini embedding is symmetric
+   30 |   }
+   31 | 
+   32 |   async embedBatch(texts: string[]): Promise<number[][]> {
+   33 |     // Gemini requires sequential calls — no native batch API
+   34 |     return Promise.all(texts.map(t => this.embed(t)));
+   35 |   }
+   36 | }
+
+===== FILE: electron_backup_safe/rag/providers/IEmbeddingProvider.ts | total lines: 10 =====
+    1 | export interface IEmbeddingProvider {
+    2 |   readonly name: string;
+    3 |   readonly dimensions: number;
+    4 |   isAvailable(): Promise<boolean>;
+    5 |   /** Embed a document chunk (for storage) */
+    6 |   embed(text: string): Promise<number[]>;
+    7 |   /** Embed a search query (asymmetric models may prepend a search prefix) */
+    8 |   embedQuery(text: string): Promise<number[]>;
+    9 |   embedBatch(texts: string[]): Promise<number[][]>;
+   10 | }
+
+===== FILE: electron_backup_safe/rag/providers/LocalEmbeddingProvider.ts | total lines: 106 =====
+    1 | // @huggingface/transformers is ESM-only — must use dynamic import()
+    2 | import path from 'path';
+    3 | import fs from 'fs';
+    4 | import { downloadModel } from '../../utils/modelDownloader';
+    5 | import { app } from 'electron';
+    6 | import { IEmbeddingProvider } from './IEmbeddingProvider';
+    7 | 
+    8 | export class LocalEmbeddingProvider implements IEmbeddingProvider {
+    9 |   readonly name = 'local';
+   10 |   readonly dimensions = 384; // all-MiniLM-L6-v2
+   11 | 
+   12 |   private pipe: any = null;
+   13 |   private loadingPromise: Promise<void> | null = null; // prevents concurrent init races
+   14 |   private modelPath: string;
+   15 | 
+   16 |   constructor() {
+   17 |     // Point to the bundled model inside the app's resources.
+   18 |     // In dev: __dirname = dist-electron/electron/rag/providers → need 4 levels up to project root.
+   19 |     // In prod: app.isPackaged = true → use process.resourcesPath (electron-builder extraResources).
+   20 |     this.modelPath = path.join(
+   21 |       app.isPackaged ? process.resourcesPath : path.join(__dirname, '../../../../resources'),
+   22 |       'models'
+   23 |     );
+   24 |   }
+   25 | 
+   26 |   async isAvailable(): Promise<boolean> {
+   27 |     // Local model is ALWAYS available after install — this is the guarantee
+   28 |     try {
+   29 |       await this.ensureLoaded();
+   30 |       return true;
+   31 |     } catch (e) {
+   32 |       console.error('[LocalEmbeddingProvider] Model failed to load:', e);
+   33 |       return false;
+   34 |     }
+   35 |   }
+   36 | 
+   37 |   private async ensureLoaded(): Promise<void> {
+   38 |     if (this.pipe) return;
+   39 | 
+   40 |     // If another caller already kicked off loading, wait for that same promise
+   41 |     // rather than launching a second concurrent pipeline() call.
+   42 |     if (this.loadingPromise) {
+   43 |       await this.loadingPromise;
+   44 |       return;
+   45 |     }
+   46 | 
+   47 |     this.loadingPromise = (async () => {
+   48 |       // Verify model directory exists; if not, attempt to download.
+   49 |       if (!fs.existsSync(this.modelPath) || !(fs.readdirSync(this.modelPath).length > 0)) {
+   50 |         console.log('[LocalEmbeddingProvider] Model not found locally, attempting download...');
+   51 |         try {
+   52 |           await downloadModel('Xenova/all-MiniLM-L6-v2', this.modelPath);
+   53 |         } catch (dlErr) {
+   54 |           console.error('[LocalEmbeddingProvider] Model download failed:', dlErr);
+   55 |           throw dlErr;
+   56 |         }
+   57 |       }
+   58 | 
+   59 |       // Use new Function() to force a true ESM dynamic import at runtime.
+   60 |       // TypeScript with module:commonjs rewrites `await import(...)` to
+   61 |       // `Promise.resolve().then(() => require(...))`, which fails for ESM-only
+   62 |       // packages like @huggingface/transformers. The new Function() trick is opaque
+   63 |       // to the TypeScript compiler so it is left as a real import() call.
+   64 |       const { pipeline, env } = await (new Function('return import("@huggingface/transformers")')()) as any;
+   65 | 
+   66 |       // Tell transformers.js to use the local path, never download in production
+   67 |       env.allowRemoteModels = false;
+   68 |       env.localModelPath = this.modelPath;
+   69 | 
+   70 |       this.pipe = await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2', {
+   71 |         local_files_only: true,
+   72 |       });
+   73 |     })();
+   74 | 
+   75 |     try {
+   76 |       await this.loadingPromise;
+   77 |     } catch (e) {
+   78 |       // Reset so a future call can retry
+   79 |       this.loadingPromise = null;
+   80 |       throw e;
+   81 |     }
+   82 |   }
+   83 | 
+   84 |   async embed(text: string): Promise<number[]> {
+   85 |     await this.ensureLoaded();
+   86 |     const output = await this.pipe(text, { pooling: 'mean', normalize: true });
+   87 |     return Array.from(output.data as Float32Array);
+   88 |   }
+   89 | 
+   90 |   async embedQuery(text: string): Promise<number[]> {
+   91 |     return this.embed(text); // all-MiniLM-L6-v2 is symmetric
+   92 |   }
+   93 | 
+   94 |   async embedBatch(texts: string[]): Promise<number[][]> {
+   95 |     await this.ensureLoaded();
+   96 |     // transformers.js handles batching internally
+   97 |     const output = await this.pipe(texts, { pooling: 'mean', normalize: true });
+   98 |     // output.data is flat [n * 384], reshape it
+   99 |     const batchSize = texts.length;
+  100 |     const result: number[][] = [];
+  101 |     for (let i = 0; i < batchSize; i++) {
+  102 |       result.push(Array.from(output.data.slice(i * this.dimensions, (i + 1) * this.dimensions)));
+  103 |     }
+  104 |     return result;
+  105 |   }
+  106 | }
+
+===== FILE: electron_backup_safe/rag/providers/OllamaEmbeddingProvider.ts | total lines: 51 =====
+    1 | import { IEmbeddingProvider } from './IEmbeddingProvider';
+    2 | 
+    3 | export class OllamaEmbeddingProvider implements IEmbeddingProvider {
+    4 |   readonly name = 'ollama';
+    5 |   readonly dimensions = 768; // nomic-embed-text outputs 768
+    6 | 
+    7 |   constructor(
+    8 |     private baseUrl = 'http://localhost:11434',
+    9 |     private model = 'nomic-embed-text'
+   10 |   ) {}
+   11 | 
+   12 |   async isAvailable(): Promise<boolean> {
+   13 |     try {
+   14 |       // Check if Ollama is running AND the model is pulled
+   15 |       const res = await fetch(`${this.baseUrl}/api/tags`);
+   16 |       if (!res.ok) return false;
+   17 |       const data = await res.json();
+   18 |       return data.models?.some((m: any) => m.name.startsWith(this.model)) ?? false;
+   19 |     } catch { return false; }
+   20 |   }
+   21 | 
+   22 |   async embed(text: string): Promise<number[]> {
+   23 |     // nomic-embed-text is asymmetric — documents get a prefix
+   24 |     const prefixed = `search_document: ${text}`;
+   25 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+   26 |       method: 'POST',
+   27 |       headers: { 'Content-Type': 'application/json' },
+   28 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+   29 |     });
+   30 |     if (!res.ok) throw new Error(`Ollama embedding failed: ${res.statusText}`);
+   31 |     const data = await res.json();
+   32 |     return data.embedding;
+   33 |   }
+   34 | 
+   35 |   async embedQuery(text: string): Promise<number[]> {
+   36 |     // nomic-embed-text is asymmetric — queries get a different prefix
+   37 |     const prefixed = `search_query: ${text}`;
+   38 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+   39 |       method: 'POST',
+   40 |       headers: { 'Content-Type': 'application/json' },
+   41 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+   42 |     });
+   43 |     if (!res.ok) throw new Error(`Ollama query embedding failed: ${res.statusText}`);
+   44 |     const data = await res.json();
+   45 |     return data.embedding;
+   46 |   }
+   47 | 
+   48 |   async embedBatch(texts: string[]): Promise<number[][]> {
+   49 |     return Promise.all(texts.map(t => this.embed(t)));
+   50 |   }
+   51 | }
+
+===== FILE: electron_backup_safe/rag/providers/OpenAIEmbeddingProvider.ts | total lines: 48 =====
+    1 | import { IEmbeddingProvider } from './IEmbeddingProvider';
+    2 | 
+    3 | export class OpenAIEmbeddingProvider implements IEmbeddingProvider {
+    4 |   readonly name = 'openai';
+    5 |   readonly dimensions = 1536;
+    6 |   
+    7 |   constructor(private apiKey: string, private model = 'text-embedding-3-small') {}
+    8 | 
+    9 |   async isAvailable(): Promise<boolean> {
+   10 |     // Fast check — just validate the key format and do a single test embed
+   11 |     try {
+   12 |       await this.embed('test');
+   13 |       return true;
+   14 |     } catch { return false; }
+   15 |   }
+   16 | 
+   17 |   async embed(text: string): Promise<number[]> {
+   18 |     const res = await fetch('https://api.openai.com/v1/embeddings', {
+   19 |       method: 'POST',
+   20 |       headers: { 
+   21 |         'Authorization': `Bearer ${this.apiKey}`,
+   22 |         'Content-Type': 'application/json'
+   23 |       },
+   24 |       body: JSON.stringify({ model: this.model, input: text })
+   25 |     });
+   26 |     if (!res.ok) throw new Error(`OpenAI embedding failed: ${res.statusText}`);
+   27 |     const data = await res.json();
+   28 |     return data.data[0].embedding;
+   29 |   }
+   30 | 
+   31 |   async embedQuery(text: string): Promise<number[]> {
+   32 |     return this.embed(text); // text-embedding-3-small is symmetric
+   33 |   }
+   34 | 
+   35 |   async embedBatch(texts: string[]): Promise<number[][]> {
+   36 |     const res = await fetch('https://api.openai.com/v1/embeddings', {
+   37 |       method: 'POST',
+   38 |       headers: { 
+   39 |         'Authorization': `Bearer ${this.apiKey}`,
+   40 |         'Content-Type': 'application/json'
+   41 |       },
+   42 |       body: JSON.stringify({ model: this.model, input: texts })
+   43 |     });
+   44 |     if (!res.ok) throw new Error(`OpenAI batch embedding failed: ${res.statusText}`);
+   45 |     const data = await res.json();
+   46 |     return data.data.map((d: any) => d.embedding);
+   47 |   }
+   48 | }
+
+===== FILE: electron_backup_safe/services/CalendarManager.ts | total lines: 493 =====
+    1 | import { app, safeStorage, shell, net } from 'electron';
+    2 | import http from 'http';
+    3 | import url from 'url';
+    4 | import fs from 'fs';
+    5 | import path from 'path';
+    6 | import { EventEmitter } from 'events';
+    7 | 
+    8 | // Configuration
+    9 | // GOOGLE_CLIENT_SECRET is intentionally NOT referenced here — the desktop app
+   10 | // only needs the (non-secret) client ID to construct the auth URL. Token
+   11 | // exchange and refresh are proxied through natively-api, which holds the secret.
+   12 | const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "YOUR_CLIENT_ID_HERE";
+   13 | const REDIRECT_URI = "http://localhost:11111/auth/callback";
+   14 | const SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"];
+   15 | const TOKEN_PATH = path.join(app.getPath('userData'), 'calendar_tokens.enc');
+   16 | // Base URL for the natively-api proxy. Override with NATIVELY_API_URL for local dev
+   17 | // (e.g. http://localhost:3000). Trailing slash is stripped to keep route concat clean.
+   18 | const NATIVELY_API_URL = (process.env.NATIVELY_API_URL || 'https://api.natively.software').replace(/\/+$/, '');
+   19 | 
+   20 | if (GOOGLE_CLIENT_ID === "YOUR_CLIENT_ID_HERE") {
+   21 |     console.warn('[CalendarManager] GOOGLE_CLIENT_ID is using the default placeholder. Calendar features will not work until a valid client ID is provided via env var or build config.');
+   22 | }
+   23 | 
+   24 | export interface CalendarAttendee {
+   25 |     email: string;
+   26 |     name?: string;
+   27 |     photoUrl?: string;
+   28 |     response?: 'accepted' | 'declined' | 'tentative' | 'needsAction';
+   29 | }
+   30 | 
+   31 | export interface CalendarEvent {
+   32 |     id: string;
+   33 |     title: string;
+   34 |     startTime: string; // ISO
+   35 |     endTime: string; // ISO
+   36 |     link?: string;
+   37 |     source: 'google';
+   38 |     attendees?: CalendarAttendee[];
+   39 | }
+   40 | 
+   41 | export class CalendarManager extends EventEmitter {
+   42 |     private static instance: CalendarManager;
+   43 |     private accessToken: string | null = null;
+   44 |     private refreshToken: string | null = null;
+   45 |     private expiryDate: number | null = null;
+   46 |     private isConnected: boolean = false;
+   47 |     private updateInterval: NodeJS.Timeout | null = null;
+   48 | 
+   49 |     private constructor() {
+   50 |         super();
+   51 |         // Tokens loaded in init() to ensure safeStorage is ready
+   52 |     }
+   53 | 
+   54 |     public static getInstance(): CalendarManager {
+   55 |         if (!CalendarManager.instance) {
+   56 |             CalendarManager.instance = new CalendarManager();
+   57 |         }
+   58 |         return CalendarManager.instance;
+   59 |     }
+   60 | 
+   61 |     public init() {
+   62 |         this.loadTokens();
+   63 |     }
+   64 | 
+   65 |     // =========================================================================
+   66 |     // Auth Flow
+   67 |     // =========================================================================
+   68 | 
+   69 |     public async startAuthFlow(): Promise<void> {
+   70 |         // Refuse to start if the client ID isn't configured — otherwise we'd
+   71 |         // open a Google page that says "OAuth client not found", the user
+   72 |         // never hits the callback, and the loopback server below leaks.
+   73 |         if (GOOGLE_CLIENT_ID === "YOUR_CLIENT_ID_HERE") {
+   74 |             throw new Error('GOOGLE_CLIENT_ID is not configured. Set it in .env and restart the app.');
+   75 |         }
+   76 | 
+   77 |         return new Promise((resolve, reject) => {
+   78 |             let settled = false;
+   79 |             const finish = (fn: () => void) => {
+   80 |                 if (settled) return;
+   81 |                 settled = true;
+   82 |                 try { server.close(); } catch { }
+   83 |                 clearTimeout(timeout);
+   84 |                 fn();
+   85 |             };
+   86 | 
+   87 |             // 1. Create Loopback Server
+   88 |             const server = http.createServer(async (req, res) => {
+   89 |                 try {
+   90 |                     if (req.url?.startsWith('/auth/callback')) {
+   91 |                         const qs = new url.URL(req.url, 'http://localhost:11111').searchParams;
+   92 |                         const code = qs.get('code');
+   93 |                         const error = qs.get('error');
+   94 | 
+   95 |                         if (error) {
+   96 |                             res.end('Authentication failed! You can close this window.');
+   97 |                             finish(() => reject(new Error(error)));
+   98 |                             return;
+   99 |                         }
+  100 | 
+  101 |                         if (code) {
+  102 |                             res.end('Authentication successful! You can close this window and return to Natively.');
+  103 |                             // Exchange code for tokens. If this throws, still finish so the server closes.
+  104 |                             try {
+  105 |                                 await this.exchangeCodeForToken(code);
+  106 |                                 finish(() => resolve());
+  107 |                             } catch (err) {
+  108 |                                 finish(() => reject(err));
+  109 |                             }
+  110 |                         }
+  111 |                     }
+  112 |                 } catch (err) {
+  113 |                     res.end('Authentication error.');
+  114 |                     finish(() => reject(err));
+  115 |                 }
+  116 |             });
+  117 | 
+  118 |             // 5-minute hard timeout — if the user never completes consent, free the port.
+  119 |             const timeout = setTimeout(() => {
+  120 |                 finish(() => reject(new Error('Calendar auth timed out — port released.')));
+  121 |             }, 5 * 60 * 1000);
+  122 | 
+  123 |             server.listen(11111, () => {
+  124 |                 // 3. Open Browser
+  125 |                 const authUrl = this.getAuthUrl();
+  126 |                 shell.openExternal(authUrl);
+  127 |             });
+  128 | 
+  129 |             server.on('error', (err) => {
+  130 |                 finish(() => reject(err));
+  131 |             });
+  132 |         });
+  133 |     }
+  134 | 
+  135 |     public async disconnect(): Promise<void> {
+  136 |         this.accessToken = null;
+  137 |         this.refreshToken = null;
+  138 |         this.expiryDate = null;
+  139 |         this.isConnected = false;
+  140 | 
+  141 |         if (fs.existsSync(TOKEN_PATH)) {
+  142 |             fs.unlinkSync(TOKEN_PATH);
+  143 |         }
+  144 | 
+  145 |         this.emit('connection-changed', false);
+  146 |     }
+  147 | 
+  148 |     public getConnectionStatus(): { connected: boolean; email?: string, lastSync?: number } {
+  149 |         // We don't store email in tokens usually, but we could fetch it.
+  150 |         // For now, simpler boolean.
+  151 |         return { connected: this.isConnected };
+  152 |     }
+  153 | 
+  154 |     private getAuthUrl(): string {
+  155 |         const params = new URLSearchParams({
+  156 |             client_id: GOOGLE_CLIENT_ID,
+  157 |             redirect_uri: REDIRECT_URI,
+  158 |             response_type: 'code',
+  159 |             scope: SCOPES.join(' '),
+  160 |             access_type: 'offline', // For refresh token
+  161 |             prompt: 'consent' // Force prompts to ensure we get refresh token
+  162 |         });
+  163 |         return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+  164 |     }
+  165 | 
+  166 |     private async exchangeCodeForToken(code: string) {
+  167 |         try {
+  168 |             // Proxied through natively-api so GOOGLE_CLIENT_SECRET never ships in the desktop app.
+  169 |             // Fetch (vs. axios) so this call shares the global keep-alive pool with every other
+  170 |             // request to api.natively.software and exposes the same error shape (res.ok / res.status)
+  171 |             // as the rest of the codebase.
+  172 |             const response = await fetch(`${NATIVELY_API_URL}/api/calendar/exchange`, {
+  173 |                 method: 'POST',
+  174 |                 headers: { 'Content-Type': 'application/json' },
+  175 |                 body: JSON.stringify({ code, redirect_uri: REDIRECT_URI }),
+  176 |                 signal: AbortSignal.timeout(15_000),
+  177 |             });
+  178 | 
+  179 |             if (!response.ok) {
+  180 |                 const errBody = await response.json().catch(() => ({} as any));
+  181 |                 throw new Error(`exchange_failed status=${response.status} ${(errBody as any).error || ''}`.trim());
+  182 |             }
+  183 | 
+  184 |             const data = await response.json();
+  185 |             this.handleTokenResponse(data);
+  186 |         } catch (error) {
+  187 |             console.error('[CalendarManager] Token exchange failed:', error);
+  188 |             throw error;
+  189 |         }
+  190 |     }
+  191 | 
+  192 |     // =========================================================================
+  193 |     // Refresh Logic (NEW)
+  194 |     // =========================================================================
+  195 | 
+  196 |     public async refreshState(): Promise<void> {
+  197 |         console.log('[CalendarManager] Refreshing state (Reality Reconciliation)...');
+  198 | 
+  199 |         // 1. Reset Soft Heuristics
+  200 |         // Clear existing reminder timeouts to prevent double scheduling or stale alerts
+  201 |         this.reminderTimeouts.forEach(t => clearTimeout(t));
+  202 |         this.reminderTimeouts = [];
+  203 | 
+  204 |         // 2. Calendar Re-sync & Temporal Re-evaluation
+  205 |         if (this.isConnected) {
+  206 |             // Force fetch will also re-schedule reminders based on NEW time
+  207 |             await this.getUpcomingEvents(true);
+  208 |         } else {
+  209 |             console.log('[CalendarManager] Calendar not connected, skipping fetch.');
+  210 |         }
+  211 | 
+  212 |         // 3. Emit update to UI
+  213 |         // We emit 'updated' so the frontend knows to re-fetch via getUpcomingEvents
+  214 |         // or we could push the data. usually ipcHandlers just call getUpcomingEvents.
+  215 |         this.emit('events-updated');
+  216 |     }
+  217 | 
+  218 |     private handleTokenResponse(data: any) {
+  219 |         this.accessToken = data.access_token;
+  220 |         if (data.refresh_token) {
+  221 |             this.refreshToken = data.refresh_token; // Only returned on first consent
+  222 |         }
+  223 |         this.expiryDate = Date.now() + (data.expires_in * 1000);
+  224 |         this.isConnected = true;
+  225 |         this.saveTokens();
+  226 |         this.emit('connection-changed', true);
+  227 | 
+  228 |         // Initial fetch
+  229 |         this.fetchUpcomingEvents();
+  230 |     }
+  231 | 
+  232 |     private async refreshAccessToken() {
+  233 |         if (!this.refreshToken) {
+  234 |             throw new Error('No refresh token available');
+  235 |         }
+  236 | 
+  237 |         try {
+  238 |             // Proxied through natively-api so GOOGLE_CLIENT_SECRET never ships in the desktop app.
+  239 |             const response = await fetch(`${NATIVELY_API_URL}/api/calendar/refresh`, {
+  240 |                 method: 'POST',
+  241 |                 headers: { 'Content-Type': 'application/json' },
+  242 |                 body: JSON.stringify({ refresh_token: this.refreshToken }),
+  243 |                 signal: AbortSignal.timeout(15_000),
+  244 |             });
+  245 | 
+  246 |             if (!response.ok) {
+  247 |                 const errBody = await response.json().catch(() => ({} as any));
+  248 |                 throw new Error(`refresh_failed status=${response.status} ${(errBody as any).error || ''}`.trim());
+  249 |             }
+  250 | 
+  251 |             const data = await response.json();
+  252 |             this.handleTokenResponse(data);
+  253 |         } catch (error) {
+  254 |             console.error('[CalendarManager] Token refresh failed:', error);
+  255 |             // If refresh fails (e.g. revoked), disconnect
+  256 |             this.disconnect();
+  257 |         }
+  258 |     }
+  259 | 
+  260 |     // =========================================================================
+  261 |     // Token Storage (Encrypted)
+  262 |     // =========================================================================
+  263 | 
+  264 |     private saveTokens() {
+  265 |         if (!safeStorage.isEncryptionAvailable()) {
+  266 |             console.warn('[CalendarManager] Encryption not available, skipping token save');
+  267 |             return;
+  268 |         }
+  269 | 
+  270 |         const data = JSON.stringify({
+  271 |             accessToken: this.accessToken,
+  272 |             refreshToken: this.refreshToken,
+  273 |             expiryDate: this.expiryDate
+  274 |         });
+  275 | 
+  276 |         const encrypted = safeStorage.encryptString(data);
+  277 |         const tmpPath = TOKEN_PATH + '.tmp';
+  278 |         fs.writeFileSync(tmpPath, encrypted);
+  279 |         fs.renameSync(tmpPath, TOKEN_PATH);
+  280 |     }
+  281 | 
+  282 |     private loadTokens() {
+  283 |         if (!fs.existsSync(TOKEN_PATH)) return;
+  284 | 
+  285 |         try {
+  286 |             if (!safeStorage.isEncryptionAvailable()) return;
+  287 | 
+  288 |             const encrypted = fs.readFileSync(TOKEN_PATH);
+  289 |             const decrypted = safeStorage.decryptString(encrypted);
+  290 |             const data = JSON.parse(decrypted);
+  291 | 
+  292 |             this.accessToken = data.accessToken;
+  293 |             this.refreshToken = data.refreshToken;
+  294 |             this.expiryDate = data.expiryDate;
+  295 | 
+  296 |             if (this.accessToken && this.refreshToken) {
+  297 |                 this.isConnected = true;
+  298 |                 // Check expiry
+  299 |                 if (this.expiryDate && Date.now() >= this.expiryDate) {
+  300 |                     this.refreshAccessToken();
+  301 |                 }
+  302 |             }
+  303 |         } catch (error) {
+  304 |             console.error('[CalendarManager] Failed to load tokens:', error);
+  305 |         }
+  306 |     }
+  307 | 
+  308 |     // =========================================================================
+  309 |     // Reminders
+  310 |     // =========================================================================
+  311 | 
+  312 |     private reminderTimeouts: NodeJS.Timeout[] = [];
+  313 | 
+  314 |     private scheduleReminders(events: CalendarEvent[]) {
+  315 |         // Clear existing
+  316 |         this.reminderTimeouts.forEach(t => clearTimeout(t));
+  317 |         this.reminderTimeouts = [];
+  318 | 
+  319 |         const now = Date.now();
+  320 | 
+  321 |         events.forEach(event => {
+  322 |             const startStr = event.startTime;
+  323 |             if (!startStr) return;
+  324 | 
+  325 |             const startTime = new Date(startStr).getTime();
+  326 |             // Reminder time: 2 minutes before
+  327 |             const reminderTime = startTime - (2 * 60 * 1000);
+  328 | 
+  329 |             if (reminderTime > now) {
+  330 |                 const delay = reminderTime - now;
+  331 |                 // Only schedule if within next 24h (which fetch already limits)
+  332 |                 if (delay < 24 * 60 * 60 * 1000) {
+  333 |                     const timeout = setTimeout(() => {
+  334 |                         this.showNotification(event);
+  335 |                     }, delay);
+  336 |                     this.reminderTimeouts.push(timeout);
+  337 |                 }
+  338 |             }
+  339 |         });
+  340 |     }
+  341 | 
+  342 |     private showNotification(event: CalendarEvent) {
+  343 |         const { Notification } = require('electron');
+  344 |         const notif = new Notification({
+  345 |             title: 'Meeting starting soon',
+  346 |             body: `"${event.title}" starts in 2 minutes. Start Natively?`,
+  347 |             actions: [
+  348 |                 { type: 'button', text: 'Start Meeting' },
+  349 |                 { type: 'button', text: 'Dismiss' }
+  350 |             ],
+  351 |             sound: true
+  352 |         });
+  353 | 
+  354 |         notif.on('action', (event_unused: any, index: number) => {
+  355 |             if (index === 0) {
+  356 |                 // Start Meeting
+  357 |                 // We need to tell the main process to open window and start meeting
+  358 |                 // Ideally we emit an event that AppState listens to
+  359 |                 this.emit('start-meeting-requested', event);
+  360 |             }
+  361 |         });
+  362 | 
+  363 |         notif.on('click', () => {
+  364 |             // Just open window
+  365 |             this.emit('open-requested');
+  366 |         });
+  367 | 
+  368 |         notif.show();
+  369 |     }
+  370 | 
+  371 |     // =========================================================================
+  372 |     // Fetch Logic
+  373 |     // =========================================================================
+  374 | 
+  375 |     public async getUpcomingEvents(force: boolean = false): Promise<CalendarEvent[]> {
+  376 |         if (!this.isConnected || !this.accessToken) return [];
+  377 | 
+  378 |         // Check expiry
+  379 |         if (this.expiryDate && Date.now() >= this.expiryDate - 60000) {
+  380 |             await this.refreshAccessToken();
+  381 |         }
+  382 | 
+  383 |         const events = await this.fetchEventsInternal();
+  384 |         this.scheduleReminders(events);
+  385 |         return events;
+  386 |     }
+  387 | 
+  388 |     private async fetchEventsInternal(): Promise<CalendarEvent[]> {
+  389 |         if (!this.accessToken) return [];
+  390 | 
+  391 |         const now = new Date();
+  392 |         const horizon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1000);
+  393 | 
+  394 |         try {
+  395 |             const params = new URLSearchParams({
+  396 |                 timeMin: now.toISOString(),
+  397 |                 timeMax: horizon.toISOString(),
+  398 |                 singleEvents: 'true',
+  399 |                 orderBy: 'startTime',
+  400 |                 maxResults: '50',
+  401 |             });
+  402 |             const response = await fetch(
+  403 |                 `https://www.googleapis.com/calendar/v3/calendars/primary/events?${params.toString()}`,
+  404 |                 {
+  405 |                     headers: { Authorization: `Bearer ${this.accessToken}` },
+  406 |                     signal: AbortSignal.timeout(15_000),
+  407 |                 }
+  408 |             );
+  409 |             if (!response.ok) {
+  410 |                 console.error(`[CalendarManager] Google Calendar fetch failed: HTTP ${response.status}`);
+  411 |                 return [];
+  412 |             }
+  413 |             const data = await response.json() as any;
+  414 |             const items = data.items || [];
+  415 |             console.log(`[CalendarManager] Google returned ${items.length} raw items in next 7 days`);
+  416 | 
+  417 |             const filtered = items
+  418 |                 .filter((item: any) => {
+  419 |                     // Filter: >= 5 mins, no all-day
+  420 |                     if (!item.start.dateTime || !item.end.dateTime) return false; // All-day events have .date instead of .dateTime
+  421 | 
+  422 |                     const start = new Date(item.start.dateTime).getTime();
+  423 |                     const end = new Date(item.end.dateTime).getTime();
+  424 |                     const durationMins = (end - start) / 60000;
+  425 | 
+  426 |                     return durationMins >= 5;
+  427 |                 });
+  428 | 
+  429 |             console.log(`[CalendarManager] After filtering (timed, >=5min): ${filtered.length} events`);
+  430 | 
+  431 |             return filtered
+  432 |                 .map((item: any) => ({
+  433 |                     id: item.id,
+  434 |                     title: item.summary || '(No Title)',
+  435 |                     startTime: item.start.dateTime,
+  436 |                     endTime: item.end.dateTime,
+  437 |                     link: this.resolveMeetingLink(item),
+  438 |                     source: 'google' as const,
+  439 |                     attendees: Array.isArray(item.attendees)
+  440 |                         ? item.attendees
+  441 |                             .filter((a: any) => !a.self && !a.resource && a.email)
+  442 |                             .slice(0, 8)
+  443 |                             .map((a: any) => ({
+  444 |                                 email: a.email,
+  445 |                                 name: a.displayName,
+  446 |                                 response: a.responseStatus,
+  447 |                             }))
+  448 |                         : undefined,
+  449 |                 }));
+  450 | 
+  451 |         } catch (error) {
+  452 |             console.error('[CalendarManager] Failed to fetch events:', error);
+  453 |             return [];
+  454 |         }
+  455 |     }
+  456 | 
+  457 |     // Intelligent Link Extraction
+  458 |     private resolveMeetingLink(item: any): string | undefined {
+  459 |         // 1. Prefer explicit Hangout link (Google Meet) if valid
+  460 |         if (item.hangoutLink) return item.hangoutLink;
+  461 | 
+  462 |         // 2. Parse description for other providers
+  463 |         if (!item.description) return undefined;
+  464 | 
+  465 |         return this.extractMeetingLink(item.description);
+  466 |     }
+  467 | 
+  468 |     private extractMeetingLink(description: string): string | undefined {
+  469 |         // Regex for common meeting providers
+  470 |         // Matches zoom.us, teams.microsoft.com, meet.google.com, webex.com
+  471 |         const providerRegex = /(https?:\/\/(?:[a-z0-9-]+\.)?(?:zoom\.us|teams\.microsoft\.com|meet\.google\.com|webex\.com)\/[^\s<>"']+)/gi;
+  472 | 
+  473 |         const matches = description.match(providerRegex);
+  474 |         if (matches && matches.length > 0) {
+  475 |             // Deduplicate
+  476 |             const unique = [...new Set(matches)];
+  477 |             // Return the first valid provider link
+  478 |             return unique[0];
+  479 |         }
+  480 | 
+  481 |         // Fallback: Generic URL (less strict, but riskier)
+  482 |         // const genericUrlRegex = /(https?:\/\/[^\s<>"']+)/g;
+  483 |         // ... avoided to prevent picking up random links like "docs.google.com"
+  484 | 
+  485 |         return undefined;
+  486 |     }
+  487 | 
+  488 |     // Background fetcher could go here if needed
+  489 |     public async fetchUpcomingEvents() {
+  490 |         // wrapper to just cache or trigger updates
+  491 |         return this.getUpcomingEvents();
+  492 |     }
+  493 | }
+
+===== FILE: electron_backup_safe/services/CodexCliService.ts | total lines: 420 =====
+    1 | import { spawn } from 'child_process';
+    2 | import * as fs from 'fs';
+    3 | import * as os from 'os';
+    4 | import * as path from 'path';
+    5 | 
+    6 | export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+    7 | 
+    8 | export const CODEX_SANDBOX_MODES: readonly CodexSandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access'] as const;
+    9 | 
+   10 | export interface CodexCliConfig {
+   11 |   enabled: boolean;
+   12 |   path: string;
+   13 |   model: string;
+   14 |   fastModel: string;
+   15 |   timeoutMs: number;
+   16 |   sandboxMode: CodexSandboxMode;
+   17 | }
+   18 | 
+   19 | export interface CodexCliRunOptions {
+   20 |   prompt: string;
+   21 |   model: string;
+   22 |   timeoutMs: number;
+   23 |   imagePaths?: string[];
+   24 |   sandboxMode?: CodexSandboxMode;
+   25 |   signal?: AbortSignal;
+   26 | }
+   27 | 
+   28 | // Default fast model: gpt-5.3-codex works with both ChatGPT-account and API-key
+   29 | // auth. The faster gpt-5.3-codex-spark is API-key-only and 400s on ChatGPT auth.
+   30 | export const DEFAULT_CODEX_CLI_CONFIG: CodexCliConfig = {
+   31 |   enabled: false,
+   32 |   path: 'codex',
+   33 |   model: 'gpt-5.4',
+   34 |   fastModel: 'gpt-5.3-codex',
+   35 |   timeoutMs: 60_000,
+   36 |   sandboxMode: 'read-only',
+   37 | };
+   38 | 
+   39 | export class CodexCliService {
+   40 |   public static buildArgs(model: string, imagePaths: string[] = [], sandboxMode: CodexSandboxMode = 'read-only'): string[] {
+   41 |     const args = [
+   42 |       'exec',
+   43 |       '--json',
+   44 |       '--color',
+   45 |       'never',
+   46 |       '--sandbox',
+   47 |       sandboxMode,
+   48 |       '--skip-git-repo-check',
+   49 |       '--model',
+   50 |       model,
+   51 |     ];
+   52 |     for (const imagePath of imagePaths) {
+   53 |       if (!imagePath) continue;
+   54 |       args.push('--image', imagePath);
+   55 |     }
+   56 |     return args;
+   57 |   }
+   58 | 
+   59 |   public static normalizeConfig(config: Partial<CodexCliConfig> = {}): CodexCliConfig {
+   60 |     const timeoutMs = Number(config.timeoutMs);
+   61 |     const sandboxMode = (config.sandboxMode && (CODEX_SANDBOX_MODES as readonly string[]).includes(config.sandboxMode))
+   62 |       ? config.sandboxMode
+   63 |       : DEFAULT_CODEX_CLI_CONFIG.sandboxMode;
+   64 |     return {
+   65 |       enabled: !!config.enabled,
+   66 |       path: (config.path || DEFAULT_CODEX_CLI_CONFIG.path).trim() || DEFAULT_CODEX_CLI_CONFIG.path,
+   67 |       model: (config.model || DEFAULT_CODEX_CLI_CONFIG.model).trim() || DEFAULT_CODEX_CLI_CONFIG.model,
+   68 |       fastModel: (config.fastModel || DEFAULT_CODEX_CLI_CONFIG.fastModel).trim() || DEFAULT_CODEX_CLI_CONFIG.fastModel,
+   69 |       timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_CODEX_CLI_CONFIG.timeoutMs,
+   70 |       sandboxMode,
+   71 |     };
+   72 |   }
+   73 | 
+   74 |   // Common install locations checked when the configured path doesn't resolve.
+   75 |   // Order matters: explicit installs (npm/brew/cargo) outrank app-bundled CLIs
+   76 |   // because the latter ship inside an app the user may not realize is "Codex".
+   77 |   public static getCandidatePaths(): string[] {
+   78 |     const home = os.homedir();
+   79 |     if (process.platform === 'win32') {
+   80 |       const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+   81 |       const programs = process.env['ProgramFiles'] || 'C:\\Program Files';
+   82 |       return [
+   83 |         path.join(local, 'Programs', 'Codex', 'codex.exe'),
+   84 |         path.join(programs, 'Codex', 'codex.exe'),
+   85 |         path.join(home, '.cargo', 'bin', 'codex.exe'),
+   86 |         path.join(home, 'AppData', 'Roaming', 'npm', 'codex.cmd'),
+   87 |       ];
+   88 |     }
+   89 |     return [
+   90 |       '/opt/homebrew/bin/codex',
+   91 |       '/usr/local/bin/codex',
+   92 |       path.join(home, '.cargo', 'bin', 'codex'),
+   93 |       path.join(home, '.local', 'bin', 'codex'),
+   94 |       path.join(home, '.bun', 'bin', 'codex'),
+   95 |       // Codex desktop app bundles the CLI inside Resources/.
+   96 |       '/Applications/Codex.app/Contents/Resources/codex',
+   97 |       path.join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'),
+   98 |     ];
+   99 |   }
+  100 | 
+  101 |   // Returns the first candidate that exists on disk and is executable.
+  102 |   // Does NOT shell out — purely a filesystem check, safe to call frequently.
+  103 |   public static autoDetectPath(): string | null {
+  104 |     for (const candidate of this.getCandidatePaths()) {
+  105 |       try {
+  106 |         const stat = fs.statSync(candidate);
+  107 |         if (stat.isFile()) {
+  108 |           // On POSIX, also check exec bit; on Windows, presence is enough.
+  109 |           if (process.platform === 'win32') return candidate;
+  110 |           // eslint-disable-next-line no-bitwise
+  111 |           if ((stat.mode & 0o111) !== 0) return candidate;
+  112 |         }
+  113 |       } catch { /* not present, continue */ }
+  114 |     }
+  115 |     return null;
+  116 |   }
+  117 | 
+  118 |   // Validate the given path; if it ENOENTs and looks bare (no path separator,
+  119 |   // i.e. depends on $PATH), fall back to auto-detection and validate that.
+  120 |   // Returns the resolved path on success so callers can persist it.
+  121 |   public static async validateExecutable(input: string, timeoutMs = 10_000): Promise<{ success: boolean; error?: string; resolvedPath?: string }> {
+  122 |     const tryOne = (binPath: string): Promise<{ success: boolean; error?: string }> => new Promise((resolve) => {
+  123 |       const child = spawn(binPath, ['--version'], { cwd: process.cwd(), stdio: ['ignore', 'pipe', 'pipe'], env: { ...process.env }, shell: process.platform === 'win32' });
+  124 |       let stderr = '';
+  125 |       const timer = setTimeout(() => {
+  126 |         child.kill('SIGTERM');
+  127 |         resolve({ success: false, error: `Codex CLI validation timed out for "${binPath}".` });
+  128 |       }, timeoutMs);
+  129 |       child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+  130 |       child.on('error', error => {
+  131 |         clearTimeout(timer);
+  132 |         resolve({ success: false, error: `Codex CLI was not found at "${binPath}". ${error.message}` });
+  133 |       });
+  134 |       child.on('close', code => {
+  135 |         clearTimeout(timer);
+  136 |         if (code === 0) resolve({ success: true });
+  137 |         else resolve({ success: false, error: `Codex CLI validation failed for "${binPath}"${stderr ? `: ${this.sanitize(stderr)}` : '.'}` });
+  138 |       });
+  139 |     });
+  140 | 
+  141 |     const first = await tryOne(input);
+  142 |     if (first.success) return { success: true, resolvedPath: input };
+  143 | 
+  144 |     // Bare command (relies on $PATH) or empty — try filesystem auto-detection.
+  145 |     const looksBare = !input || !input.includes(path.sep);
+  146 |     if (looksBare) {
+  147 |       const detected = this.autoDetectPath();
+  148 |       if (detected && detected !== input) {
+  149 |         const second = await tryOne(detected);
+  150 |         if (second.success) return { success: true, resolvedPath: detected };
+  151 |       }
+  152 |     }
+  153 |     return { success: false, error: first.error };
+  154 |   }
+  155 | 
+  156 |   public static async run(path: string, options: CodexCliRunOptions): Promise<string> {
+  157 |     const result = await this.collect(path, options);
+  158 |     const normalized = this.extractText(result.stdout);
+  159 |     if (normalized) return normalized;
+  160 |     const codexError = this.extractCodexError(result.stdout);
+  161 |     throw new Error(codexError || result.stderr || 'Codex CLI returned an empty response.');
+  162 |   }
+  163 | 
+  164 |   public static async *stream(path: string, options: CodexCliRunOptions): AsyncGenerator<string, void, unknown> {
+  165 |     if (options.signal?.aborted) throw new Error('Codex CLI request aborted before start.');
+  166 | 
+  167 |     const args = this.buildArgs(options.model, options.imagePaths, options.sandboxMode);
+  168 |     const child = spawn(path, args, { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env }, shell: process.platform === 'win32' });
+  169 |     let stdout = '';
+  170 |     let stderr = '';
+  171 |     let lineBuffer = '';
+  172 |     let emitted = false;
+  173 |     let aborted = false;
+  174 | 
+  175 |     const timer = setTimeout(() => child.kill('SIGTERM'), options.timeoutMs);
+  176 | 
+  177 |     const queue: string[] = [];
+  178 |     let finished = false;
+  179 |     let failure: Error | null = null;
+  180 |     let notify: (() => void) | null = null;
+  181 |     const wake = () => {
+  182 |       if (notify) {
+  183 |         notify();
+  184 |         notify = null;
+  185 |       }
+  186 |     };
+  187 | 
+  188 |     const onAbort = () => {
+  189 |       aborted = true;
+  190 |       child.kill('SIGTERM');
+  191 |       if (!failure) failure = new Error('Codex CLI request aborted.');
+  192 |       wake();
+  193 |     };
+  194 |     options.signal?.addEventListener('abort', onAbort, { once: true });
+  195 | 
+  196 |     child.stdout.on('data', chunk => {
+  197 |       const text = chunk.toString();
+  198 |       stdout += text;
+  199 |       lineBuffer += text;
+  200 |       const lines = lineBuffer.split(/\r?\n/);
+  201 |       lineBuffer = lines.pop() || '';
+  202 |       for (const line of lines) {
+  203 |         const extracted = this.extractText(line);
+  204 |         if (extracted) {
+  205 |           emitted = true;
+  206 |           queue.push(extracted);
+  207 |         }
+  208 |       }
+  209 |       wake();
+  210 |     });
+  211 | 
+  212 |     child.stderr.on('data', chunk => {
+  213 |       stderr += chunk.toString();
+  214 |     });
+  215 | 
+  216 |     child.stdin.on('error', error => {
+  217 |       if (!failure) {
+  218 |         failure = new Error(`Codex CLI stdin failed for "${path}". ${error.message}`);
+  219 |       }
+  220 |       wake();
+  221 |     });
+  222 | 
+  223 |     child.on('error', error => {
+  224 |       clearTimeout(timer);
+  225 |       failure = new Error(`Codex CLI was not found at "${path}". ${error.message}`);
+  226 |       finished = true;
+  227 |       wake();
+  228 |     });
+  229 | 
+  230 |     child.on('close', code => {
+  231 |       clearTimeout(timer);
+  232 |       if (code !== 0 && !failure && !aborted) {
+  233 |         const codexError = this.extractCodexError(stdout);
+  234 |         const detail = codexError || (stderr ? this.sanitize(stderr) : '');
+  235 |         failure = new Error(detail ? `Codex CLI: ${detail}` : `Codex CLI exited with code ${code}.`);
+  236 |       }
+  237 |       finished = true;
+  238 |       wake();
+  239 |     });
+  240 | 
+  241 |     try {
+  242 |       child.stdin.write(options.prompt);
+  243 |       child.stdin.end();
+  244 |     } catch (error: any) {
+  245 |       failure = new Error(`Codex CLI stdin failed for "${path}". ${error.message}`);
+  246 |       wake();
+  247 |     }
+  248 | 
+  249 |     try {
+  250 |       while (!finished || queue.length > 0) {
+  251 |         while (queue.length > 0) yield queue.shift()!;
+  252 |         if (finished) break;
+  253 |         await new Promise<void>(resolve => { notify = resolve; });
+  254 |       }
+  255 |     } finally {
+  256 |       options.signal?.removeEventListener('abort', onAbort);
+  257 |     }
+  258 | 
+  259 |     if (aborted) {
+  260 |       // Caller asked us to stop; surface partials as-is, do not throw.
+  261 |       return;
+  262 |     }
+  263 |     if (failure) {
+  264 |       if (emitted) {
+  265 |         console.warn('[CodexCliService] Codex CLI stream ended after emitting partial output:', failure.message);
+  266 |         return;
+  267 |       }
+  268 |       throw failure;
+  269 |     }
+  270 |     if (!emitted) {
+  271 |       const normalized = this.extractText(stdout);
+  272 |       if (normalized) { yield normalized; return; }
+  273 |       const codexError = this.extractCodexError(stdout);
+  274 |       throw new Error(codexError || (stderr ? this.sanitize(stderr) : 'Codex CLI returned an empty response.'));
+  275 |     }
+  276 |   }
+  277 | 
+  278 |   private static async collect(path: string, options: CodexCliRunOptions): Promise<{ stdout: string; stderr: string }> {
+  279 |     if (options.signal?.aborted) throw new Error('Codex CLI request aborted before start.');
+  280 | 
+  281 |     return new Promise((resolve, reject) => {
+  282 |       const child = spawn(path, this.buildArgs(options.model, options.imagePaths, options.sandboxMode), { cwd: process.cwd(), stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env }, shell: process.platform === 'win32' });
+  283 |       let stdout = '';
+  284 |       let stderr = '';
+  285 |       let settled = false;
+  286 |       const settle = (fn: () => void) => {
+  287 |         if (settled) return;
+  288 |         settled = true;
+  289 |         clearTimeout(timer);
+  290 |         options.signal?.removeEventListener('abort', onAbort);
+  291 |         fn();
+  292 |       };
+  293 |       const onAbort = () => {
+  294 |         child.kill('SIGTERM');
+  295 |         settle(() => reject(new Error('Codex CLI request aborted.')));
+  296 |       };
+  297 |       options.signal?.addEventListener('abort', onAbort, { once: true });
+  298 | 
+  299 |       const timer = setTimeout(() => {
+  300 |         child.kill('SIGTERM');
+  301 |         settle(() => reject(new Error(`Codex CLI timed out after ${options.timeoutMs}ms.`)));
+  302 |       }, options.timeoutMs);
+  303 | 
+  304 |       child.stdout.on('data', chunk => {
+  305 |         stdout += chunk.toString();
+  306 |       });
+  307 |       child.stderr.on('data', chunk => {
+  308 |         stderr += chunk.toString();
+  309 |       });
+  310 |       child.on('error', error => {
+  311 |         settle(() => reject(new Error(`Codex CLI was not found at "${path}". ${error.message}`)));
+  312 |       });
+  313 |       child.on('close', code => {
+  314 |         settle(() => {
+  315 |           if (code === 0) {
+  316 |             resolve({ stdout, stderr: this.sanitize(stderr) });
+  317 |           } else {
+  318 |             // Prefer codex's own JSON error event over the bare exit code.
+  319 |             const codexError = this.extractCodexError(stdout);
+  320 |             const detail = codexError || (stderr ? this.sanitize(stderr) : '');
+  321 |             reject(new Error(detail ? `Codex CLI: ${detail}` : `Codex CLI exited with code ${code}.`));
+  322 |           }
+  323 |         });
+  324 |       });
+  325 |       child.stdin.on('error', error => {
+  326 |         settle(() => reject(new Error(`Codex CLI stdin failed for "${path}". ${error.message}`)));
+  327 |       });
+  328 | 
+  329 |       try {
+  330 |         child.stdin.write(options.prompt);
+  331 |         child.stdin.end();
+  332 |       } catch (error: any) {
+  333 |         settle(() => reject(new Error(`Codex CLI stdin failed for "${path}". ${error.message}`)));
+  334 |       }
+  335 |     });
+  336 |   }
+  337 | 
+  338 |   public static extractText(raw: string): string {
+  339 |     const text = raw.trim();
+  340 |     if (!text) return '';
+  341 | 
+  342 |     const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  343 |     let sawJson = false;
+  344 |     const extracted = lines.map(line => {
+  345 |       const parsed = this.tryParseJson(line);
+  346 |       if (parsed.ok) {
+  347 |         sawJson = true;
+  348 |         return this.findText(parsed.value);
+  349 |       }
+  350 |       return '';
+  351 |     }).filter(Boolean).join('');
+  352 |     if (extracted.trim()) return extracted.trim();
+  353 |     if (sawJson && lines.every(line => this.tryParseJson(line).ok)) return '';
+  354 | 
+  355 |     return text
+  356 |       .replace(/^\s*```(?:json)?/i, '')
+  357 |       .replace(/```\s*$/i, '')
+  358 |       .trim();
+  359 |   }
+  360 | 
+  361 |   private static tryParseJson(line: string): { ok: true; value: any } | { ok: false } {
+  362 |     try {
+  363 |       return { ok: true, value: JSON.parse(line) };
+  364 |     } catch {
+  365 |       return { ok: false };
+  366 |     }
+  367 |   }
+  368 | 
+  369 |   // Walks the JSON event stream for error/turn.failed events and pulls the
+  370 |   // human-readable message. Used to surface server-side rejections (e.g.
+  371 |   // "model not supported when using Codex with a ChatGPT account") instead
+  372 |   // of a generic "empty response" fallback.
+  373 |   public static extractCodexError(raw: string): string {
+  374 |     if (!raw) return '';
+  375 |     for (const line of raw.split(/\r?\n/)) {
+  376 |       const trimmed = line.trim();
+  377 |       if (!trimmed) continue;
+  378 |       const parsed = this.tryParseJson(trimmed);
+  379 |       if (!parsed.ok) continue;
+  380 |       const v = parsed.value;
+  381 |       if (!v || typeof v !== 'object') continue;
+  382 |       const isError = v.type === 'error' || v.type === 'turn.failed' || v.item?.type === 'error';
+  383 |       if (!isError) continue;
+  384 |       const candidates = [v.error?.message, v.error?.error?.message, v.message, v.item?.message];
+  385 |       for (const c of candidates) {
+  386 |         if (typeof c !== 'string' || !c) continue;
+  387 |         // The message is often a stringified JSON envelope; try to peel it.
+  388 |         const inner = this.tryParseJson(c);
+  389 |         if (inner.ok && inner.value?.error?.message) return this.sanitize(inner.value.error.message);
+  390 |         return this.sanitize(c);
+  391 |       }
+  392 |     }
+  393 |     return '';
+  394 |   }
+  395 | 
+  396 |   private static findText(value: any): string {
+  397 |     if (!value) return '';
+  398 |     if (typeof value === 'string') return value;
+  399 |     if (Array.isArray(value)) return value.map(item => this.findText(item)).filter(Boolean).join('');
+  400 |     if (typeof value !== 'object') return '';
+  401 | 
+  402 |     if (value.type === 'error' || value.type === 'thread.started' || value.type === 'turn.started' || value.type === 'turn.completed' || value.type === 'turn.failed') return '';
+  403 |     if (value.item?.type === 'error') return '';
+  404 |     if (value.item?.type === 'agent_message') return this.findText(value.item.text);
+  405 |     if (value.type === 'agent_message') return this.findText(value.text);
+  406 | 
+  407 |     for (const key of ['delta', 'text', 'content', 'output_text', 'output', 'response']) {
+  408 |       const candidate = this.findText(value[key]);
+  409 |       if (candidate) return candidate;
+  410 |     }
+  411 |     if (value.message) return this.findText(value.message);
+  412 |     if (value.item) return this.findText(value.item);
+  413 |     if (value.data) return this.findText(value.data);
+  414 |     return '';
+  415 |   }
+  416 | 
+  417 |   private static sanitize(text: string): string {
+  418 |     return text.replace(/\s+/g, ' ').trim().slice(0, 1000);
+  419 |   }
+  420 | }
+

@@ -1,0 +1,2085 @@
+===== FILE: electron_backup_safe/rag/RAGManager.ts | total lines: 487 =====
+    1 | // electron/rag/RAGManager.ts
+    2 | // Central orchestrator for RAG pipeline
+    3 | // Coordinates preprocessing, chunking, embedding, and retrieval
+    4 | 
+    5 | import Database from 'better-sqlite3';
+    6 | import { LLMHelper } from '../LLMHelper';
+    7 | import { preprocessTranscript, RawSegment } from './TranscriptPreprocessor';
+    8 | import { chunkTranscript } from './SemanticChunker';
+    9 | import { VectorStore } from './VectorStore';
+   10 | import { EmbeddingPipeline } from './EmbeddingPipeline';
+   11 | import { RAGRetriever } from './RAGRetriever';
+   12 | import { LiveRAGIndexer } from './LiveRAGIndexer';
+   13 | import { buildRAGPrompt, NO_CONTEXT_FALLBACK, NO_GLOBAL_CONTEXT_FALLBACK } from './prompts';
+   14 | import type { ProviderDataScopePolicy } from '../llm/ProviderRouter';
+   15 | 
+   16 | export interface RAGManagerConfig {
+   17 |     db: Database.Database;
+   18 |     dbPath: string;       // Passed to VectorStore so worker can open its own read-only connection
+   19 |     extPath: string;      // Resolved sqlite-vec extension path (no platform suffix)
+   20 |     openaiKey?: string;
+   21 |     geminiKey?: string;
+   22 |     ollamaUrl?: string;
+   23 |     providerDataScopes?: ProviderDataScopePolicy;
+   24 | }
+   25 | 
+   26 | /**
+   27 |  * RAGManager - Central orchestrator for RAG operations
+   28 |  * 
+   29 |  * Lifecycle:
+   30 |  * 1. Initialize with database and API key
+   31 |  * 2. When meeting ends: processMeeting() -> chunks + queue embeddings
+   32 |  * 3. When user queries: query() -> retrieve + stream response
+   33 |  */
+   34 | export class RAGManager {
+   35 |     private db: Database.Database;
+   36 |     private vectorStore: VectorStore;
+   37 |     private embeddingPipeline: EmbeddingPipeline;
+   38 |     private retriever: RAGRetriever;
+   39 |     private llmHelper: LLMHelper | null = null;
+   40 |     private liveIndexer: LiveRAGIndexer;
+   41 |     /** Guards against concurrent reprocessMeeting() calls for the same meeting ID. */
+   42 |     private _reprocessInFlight = new Set<string>();
+   43 | 
+   44 |     constructor(config: RAGManagerConfig) {
+   45 |         this.db = config.db;
+   46 |         this.vectorStore = new VectorStore(config.db, config.dbPath, config.extPath);
+   47 |         this.embeddingPipeline = new EmbeddingPipeline(config.db, this.vectorStore);
+   48 |         this.retriever = new RAGRetriever(this.vectorStore, this.embeddingPipeline);
+   49 |         this.liveIndexer = new LiveRAGIndexer(this.vectorStore, this.embeddingPipeline);
+   50 | 
+   51 |         this.embeddingPipeline.initialize({
+   52 |             openaiKey: config.openaiKey,
+   53 |             geminiKey: config.geminiKey,
+   54 |             ollamaUrl: config.ollamaUrl,
+   55 |             providerDataScopes: config.providerDataScopes
+   56 |         }).then(() => {
+   57 |             // Backfill provider metadata for meetings that were embedded before the
+   58 |             // embedding_provider column was written (or where the write failed silently).
+   59 |             this._backfillEmbeddingProviderMetadata();
+   60 |         }).catch(() => { /* non-critical, suppress */ });
+   61 |     }
+   62 | 
+   63 |     /**
+   64 |      * Set LLM helper for generating responses
+   65 |      */
+   66 |     setLLMHelper(llmHelper: LLMHelper): void {
+   67 |         this.llmHelper = llmHelper;
+   68 |     }
+   69 | 
+   70 |     getEmbeddingPipeline(): EmbeddingPipeline {
+   71 |         return this.embeddingPipeline;
+   72 |     }
+   73 | 
+   74 |     initializeEmbeddings(keys: { openaiKey?: string, geminiKey?: string, ollamaUrl?: string, providerDataScopes?: ProviderDataScopePolicy }): void {
+   75 |         const initPromise = this.embeddingPipeline.initialize(keys);
+   76 |         // After init, backfill embedding_provider on meetings that have embedded chunks
+   77 |         // but a NULL metadata column (common for meetings embedded before this metadata
+   78 |         // write was introduced, or where the write silently failed).
+   79 |         if (initPromise && typeof initPromise.then === 'function') {
+   80 |             initPromise.then(() => {
+   81 |                 this._backfillEmbeddingProviderMetadata();
+   82 |             }).catch(() => { /* silent — backfill is non-critical */ });
+   83 |         } else {
+   84 |             // Synchronous path (shouldn't happen but be safe)
+   85 |             this._backfillEmbeddingProviderMetadata();
+   86 |         }
+   87 |     }
+   88 | 
+   89 |     private _backfillEmbeddingProviderMetadata(): void {
+   90 |         const providerName = this.embeddingPipeline.getActiveProviderName();
+   91 |         const provider = (this.embeddingPipeline as any).provider;
+   92 |         const dimensions = provider?.dimensions;
+   93 |         if (providerName && dimensions) {
+   94 |             this.vectorStore.backfillEmbeddingProviderMetadata(providerName, dimensions);
+   95 |         }
+   96 |     }
+   97 | 
+   98 |     /**
+   99 |      * Check if RAG is ready for queries
+  100 |      */
+  101 |     isReady(): boolean {
+  102 |         return this.embeddingPipeline.isReady() && this.llmHelper !== null;
+  103 |     }
+  104 | 
+  105 |     /**
+  106 |      * Process a meeting after it ends
+  107 |      * Creates chunks and queues them for embedding
+  108 |      */
+  109 |     async processMeeting(
+  110 |         meetingId: string,
+  111 |         transcript: RawSegment[],
+  112 |         summary?: string
+  113 |     ): Promise<{ chunkCount: number }> {
+  114 |         console.log(`[RAGManager] Processing meeting ${meetingId} with ${transcript.length} segments`);
+  115 | 
+  116 |         // 1. Preprocess transcript
+  117 |         const cleaned = preprocessTranscript(transcript);
+  118 |         console.log(`[RAGManager] Preprocessed to ${cleaned.length} cleaned segments`);
+  119 | 
+  120 |         // 2. Chunk the transcript
+  121 |         const chunks = chunkTranscript(meetingId, cleaned);
+  122 |         console.log(`[RAGManager] Created ${chunks.length} chunks`);
+  123 | 
+  124 |         if (chunks.length === 0) {
+  125 |             console.log(`[RAGManager] No chunks to save for meeting ${meetingId}`);
+  126 |             return { chunkCount: 0 };
+  127 |         }
+  128 | 
+  129 |         // 3. Save chunks to database
+  130 |         this.vectorStore.saveChunks(chunks);
+  131 | 
+  132 |         // 4. Save summary if provided
+  133 |         if (summary) {
+  134 |             this.vectorStore.saveSummary(meetingId, summary);
+  135 |         }
+  136 | 
+  137 |         // 5. Queue for embedding (background processing)
+  138 |         if (this.embeddingPipeline.isReady()) {
+  139 |             await this.embeddingPipeline.queueMeeting(meetingId);
+  140 |         } else {
+  141 |             console.log(`[RAGManager] Embeddings not ready, chunks saved without embeddings`);
+  142 |         }
+  143 | 
+  144 |         return { chunkCount: chunks.length };
+  145 |     }
+  146 | 
+  147 |     /**
+  148 |      * Query meeting with RAG
+  149 |      * Returns streaming generator for response
+  150 |      */
+  151 |     async *queryMeeting(
+  152 |         meetingId: string,
+  153 |         query: string,
+  154 |         abortSignal?: AbortSignal
+  155 |     ): AsyncGenerator<string, void, unknown> {
+  156 |         if (!this.llmHelper) {
+  157 |             throw new Error('LLM helper not initialized');
+  158 |         }
+  159 | 
+  160 |         // Check if meeting has embeddings (post-meeting RAG)
+  161 |         const hasEmbeddings = this.vectorStore.hasEmbeddings(meetingId);
+  162 | 
+  163 |         if (!hasEmbeddings) {
+  164 |             // JIT RAG: Check if live indexer has chunks for this meeting
+  165 |             const isLiveMeeting = this.liveIndexer.getActiveMeetingId() === meetingId;
+  166 |             if (isLiveMeeting && this.liveIndexer.hasIndexedChunks()) {
+  167 |                 console.log(`[RAGManager] Using JIT RAG for live meeting ${meetingId} (${this.liveIndexer.getIndexedChunkCount()} chunks)`);
+  168 |                 // Fall through to retrieval — VectorStore already has the JIT chunks
+  169 |             } else {
+  170 |                 // No embeddings at all — trigger wrapper fallback
+  171 |                 throw new Error('NO_MEETING_EMBEDDINGS');
+  172 |             }
+  173 |         }
+  174 | 
+  175 |         // Retrieve relevant context
+  176 |         const context = await this.retriever.retrieve(query, { meetingId });
+  177 | 
+  178 |         if (context.chunks.length === 0) {
+  179 |             // No context relevant to query - trigger wrapper fallback to use context window
+  180 |             throw new Error('NO_RELEVANT_CONTEXT_FOUND');
+  181 |         }
+  182 | 
+  183 |         // Build prompt with intent hint
+  184 |         const prompt = buildRAGPrompt(query, context.formattedContext, 'meeting', context.intent);
+  185 | 
+  186 |         // Stream response
+  187 |         const stream = this.llmHelper.streamChatWithGemini(prompt, undefined, undefined, true);
+  188 | 
+  189 |         for await (const chunk of stream) {
+  190 |             if (abortSignal?.aborted) break;
+  191 |             yield chunk;
+  192 |         }
+  193 |     }
+  194 | 
+  195 |     /**
+  196 |      * Query across all meetings (global search)
+  197 |      */
+  198 |     async *queryGlobal(
+  199 |         query: string,
+  200 |         abortSignal?: AbortSignal
+  201 |     ): AsyncGenerator<string, void, unknown> {
+  202 |         if (!this.llmHelper) {
+  203 |             throw new Error('LLM helper not initialized');
+  204 |         }
+  205 | 
+  206 |         // Retrieve from all meetings
+  207 |         const context = await this.retriever.retrieveGlobal(query);
+  208 | 
+  209 |         if (context.chunks.length === 0) {
+  210 |             yield NO_GLOBAL_CONTEXT_FALLBACK;
+  211 |             return;
+  212 |         }
+  213 | 
+  214 |         // Build prompt with intent hint
+  215 |         const prompt = buildRAGPrompt(query, context.formattedContext, 'global', context.intent);
+  216 | 
+  217 |         // Stream response
+  218 |         const stream = this.llmHelper.streamChatWithGemini(prompt, undefined, undefined, true);
+  219 | 
+  220 |         for await (const chunk of stream) {
+  221 |             if (abortSignal?.aborted) break;
+  222 |             yield chunk;
+  223 |         }
+  224 |     }
+  225 | 
+  226 |     /**
+  227 |      * Smart query - auto-detects scope
+  228 |      */
+  229 |     async *query(
+  230 |         query: string,
+  231 |         currentMeetingId?: string,
+  232 |         abortSignal?: AbortSignal
+  233 |     ): AsyncGenerator<string, void, unknown> {
+  234 |         const scope = this.retriever.detectScope(query, currentMeetingId);
+  235 | 
+  236 |         if (scope === 'meeting' && currentMeetingId) {
+  237 |             yield* this.queryMeeting(currentMeetingId, query, abortSignal);
+  238 |         } else {
+  239 |             yield* this.queryGlobal(query, abortSignal);
+  240 |         }
+  241 |     }
+  242 | 
+  243 |     /**
+  244 |      * Get embedding queue status
+  245 |      */
+  246 |     getQueueStatus(): { pending: number; processing: number; completed: number; failed: number } {
+  247 |         return this.embeddingPipeline.getQueueStatus();
+  248 |     }
+  249 | 
+  250 |     /**
+  251 |      * Retry pending embeddings
+  252 |      */
+  253 |     async retryPendingEmbeddings(): Promise<void> {
+  254 |         await this.embeddingPipeline.processQueue();
+  255 |     }
+  256 | 
+  257 |     /**
+  258 |      * Check if a meeting has been processed for RAG
+  259 |      */
+  260 |     isMeetingProcessed(meetingId: string): boolean {
+  261 |         return this.vectorStore.hasEmbeddings(meetingId);
+  262 |     }
+  263 | 
+  264 |     // ─── JIT RAG: Live Meeting Indexing ──────────────────────────────
+  265 | 
+  266 |     /**
+  267 |      * Start JIT indexing for a live meeting.
+  268 |      * Call when a meeting session begins.
+  269 |      */
+  270 |     startLiveIndexing(meetingId: string): void {
+  271 |         if (!this.embeddingPipeline.isReady()) {
+  272 |             console.log('[RAGManager] Embedding pipeline not ready, skipping live indexing');
+  273 |             return;
+  274 |         }
+  275 |         
+  276 |         // Ensure meeting row exists in DB to satisfy foreign key constraints for chunks
+  277 |         try {
+  278 |             this.db.prepare(`
+  279 |                 INSERT OR IGNORE INTO meetings (id, title, start_time, duration_ms, summary_json, created_at, source, is_processed)
+  280 |                 VALUES (?, 'Live Meeting', ?, 0, '{}', ?, 'manual', 0)
+  281 |             `).run(meetingId, Date.now(), new Date().toISOString());
+  282 |         } catch (e) {
+  283 |             console.warn('[RAGManager] Failed to create transient meeting row for live indexing', e);
+  284 |         }
+  285 | 
+  286 |         this.liveIndexer.start(meetingId);
+  287 |     }
+  288 | 
+  289 |     /**
+  290 |      * Feed new transcript segments to the live indexer.
+  291 |      * Call whenever new transcript arrives during the meeting.
+  292 |      */
+  293 |     feedLiveTranscript(segments: RawSegment[]): void {
+  294 |         this.liveIndexer.feedSegments(segments);
+  295 |     }
+  296 | 
+  297 |     /**
+  298 |      * Stop JIT indexing (flushes remaining segments).
+  299 |      * Call when the meeting session ends.
+  300 |      * NOTE: The post-meeting processMeeting() will later replace JIT chunks
+  301 |      * with the complete, properly indexed version.
+  302 |      */
+  303 |     async stopLiveIndexing(): Promise<void> {
+  304 |         await this.liveIndexer.stop();
+  305 |     }
+  306 | 
+  307 |     /**
+  308 |      * Check if JIT indexing is active for a meeting.
+  309 |      */
+  310 |     isLiveIndexingActive(meetingId?: string): boolean {
+  311 |         if (meetingId) {
+  312 |             return this.liveIndexer.getActiveMeetingId() === meetingId;
+  313 |         }
+  314 |         return this.liveIndexer.isRunning();
+  315 |     }
+  316 | 
+  317 |     /**
+  318 |      * Check if JIT indexing has produced at least one queryable (embedded) chunk.
+  319 |      * Prevents wasted queryMeeting() calls that immediately throw NO_MEETING_EMBEDDINGS.
+  320 |      */
+  321 |     hasLiveChunks(): boolean {
+  322 |         return this.liveIndexer.hasIndexedChunks();
+  323 |     }
+  324 | 
+  325 |     /**
+  326 |      * Delete RAG data for a meeting
+  327 |      */
+  328 |     deleteMeetingData(meetingId: string): void {
+  329 |         // 1. Delete from vector store (chunks and summaries)
+  330 |         this.vectorStore.deleteChunksForMeeting(meetingId);
+  331 |         
+  332 |         // 2. Clear embedding queue for this meeting to prevent "Chunk not found" errors on re-processing
+  333 |         try {
+  334 |             const info = this.db.prepare('DELETE FROM embedding_queue WHERE meeting_id = ?').run(meetingId);
+  335 |             if (info.changes > 0) {
+  336 |                 console.log(`[RAGManager] Cleared ${info.changes} items from embedding_queue for meeting ${meetingId}`);
+  337 |             }
+  338 |         } catch (e) {
+  339 |             console.warn(`[RAGManager] Failed to clear embedding_queue for meeting ${meetingId}`, e);
+  340 |         }
+  341 |         
+  342 |         // 3. Clean up transient meeting row if it was a live session
+  343 |         try {
+  344 |             if (meetingId === 'live-meeting-current') {
+  345 |                 this.db.prepare('DELETE FROM meetings WHERE id = ?').run(meetingId);
+  346 |             }
+  347 |         } catch (e) {
+  348 |             console.warn('[RAGManager] Failed to delete transient meeting row', e);
+  349 |         }
+  350 |     }
+  351 | 
+  352 |     /**
+  353 |      * Manually trigger processing for a meeting
+  354 |      * Useful for demo meetings or reprocessing failed ones
+  355 |      */
+  356 |     async reprocessMeeting(meetingId: string): Promise<void> {
+  357 |         // Guard: if this meeting is already being reprocessed, skip to prevent
+  358 |         // concurrent runs from clearing each other's queue work.
+  359 |         if (this._reprocessInFlight.has(meetingId)) {
+  360 |             console.log(`[RAGManager] Reprocessing already in-flight for ${meetingId}, skipping duplicate call`);
+  361 |             return;
+  362 |         }
+  363 |         this._reprocessInFlight.add(meetingId);
+  364 | 
+  365 |         console.log(`[RAGManager] Reprocessing meeting ${meetingId}`);
+  366 | 
+  367 |         try {
+  368 |             // delete existing RAG data first to avoid duplicates
+  369 |             this.deleteMeetingData(meetingId);
+  370 | 
+  371 |             // Fetch meeting details from DB
+  372 |             const { DatabaseManager } = require('../db/DatabaseManager');
+  373 |             const meeting = DatabaseManager.getInstance().getMeetingDetails(meetingId);
+  374 | 
+  375 |             if (!meeting) {
+  376 |                 console.error(`[RAGManager] Meeting ${meetingId} not found for reprocessing`);
+  377 |                 return;
+  378 |             }
+  379 | 
+  380 |             if (!meeting.transcript || meeting.transcript.length === 0) {
+  381 |                 console.log(`[RAGManager] Meeting ${meetingId} has no transcript, skipping`);
+  382 |                 return;
+  383 |             }
+  384 | 
+  385 |             // Convert to RawSegment format
+  386 |             const segments = meeting.transcript.map((t: any) => ({
+  387 |                 speaker: t.speaker,
+  388 |                 text: t.text,
+  389 |                 timestamp: t.timestamp
+  390 |             }));
+  391 | 
+  392 |             // Get summary if available
+  393 |             let summary: string | undefined;
+  394 |             if (meeting.detailedSummary) {
+  395 |                 summary = [
+  396 |                     ...(meeting.detailedSummary.overview ? [meeting.detailedSummary.overview] : []),
+  397 |                     ...(meeting.detailedSummary.keyPoints || []),
+  398 |                     ...(meeting.detailedSummary.actionItems || []).map((a: any) => `Action: ${a}`)
+  399 |                 ].join('. ');
+  400 |             } else if (meeting.summary) {
+  401 |                 summary = meeting.summary;
+  402 |             }
+  403 | 
+  404 |             await this.processMeeting(meetingId, segments, summary);
+  405 |         } finally {
+  406 |             this._reprocessInFlight.delete(meetingId);
+  407 |         }
+  408 |     }
+  409 | 
+  410 |     /**
+  411 |      * Ensure demo meeting is processed
+  412 |      * Checks if demo meeting exists but has no chunks, then processes it
+  413 |      */
+  414 |     async ensureDemoMeetingProcessed(): Promise<void> {
+  415 |         const demoId = 'demo-meeting'; // Corrected ID to match DatabaseManager
+  416 | 
+  417 |         // Check if demo meeting exists in DB
+  418 |         const { DatabaseManager } = require('../db/DatabaseManager');
+  419 |         const meeting = DatabaseManager.getInstance().getMeetingDetails(demoId);
+  420 | 
+  421 |         if (!meeting) {
+  422 |             // console.log('[RAGManager] Demo meeting not found in DB, skipping RAG processing');
+  423 |             return;
+  424 |         }
+  425 | 
+  426 |         // Check if already processed (has embeddings)
+  427 |         if (this.isMeetingProcessed(demoId)) {
+  428 |             // console.log('[RAGManager] Demo meeting already processed');
+  429 |             return;
+  430 |         }
+  431 | 
+  432 |         // Guard: also check the in-flight set — reprocessMeeting() itself is guarded,
+  433 |         // but checking here avoids even printing the "Processing now..." log redundantly.
+  434 |         if (this._reprocessInFlight.has(demoId)) {
+  435 |             console.log(`[RAGManager] Demo meeting reprocessing already in-flight, skipping`);
+  436 |             return;
+  437 |         }
+  438 | 
+  439 |         console.log('[RAGManager] Demo meeting found but not processed. Processing now...');
+  440 |         await this.reprocessMeeting(demoId);
+  441 |     }
+  442 | 
+  443 |     /**
+  444 |      * Cleanup stale queue items for meetings that no longer exist
+  445 |      */
+  446 |     public cleanupStaleQueueItems(): void {
+  447 |         try {
+  448 |             const info = this.db.prepare(`
+  449 |                 DELETE FROM embedding_queue 
+  450 |                 WHERE meeting_id NOT IN (SELECT id FROM meetings)
+  451 |             `).run();
+  452 |             if (info.changes > 0) {
+  453 |                 console.log(`[RAGManager] Cleaned up ${info.changes} stale queue items`);
+  454 |             }
+  455 |         } catch (error) {
+  456 |             console.error('[RAGManager] Failed to cleanup stale queue items:', error);
+  457 |         }
+  458 |     }
+  459 | 
+  460 |     /**
+  461 |      * Trigger bulk re-indexing of meetings with obsolete/incompatible embedding dimensions.
+  462 |      * Deletes their unreadable geometric BLOBs and requeues them via the active EmbeddingPipeline.
+  463 |      */
+  464 |     async reindexIncompatibleMeetings(): Promise<void> {
+  465 |         const providerName = this.embeddingPipeline.getActiveProviderName();
+  466 |         if (!providerName) {
+  467 |             console.error('[RAGManager] Cannot re-index: No active embedding provider available.');
+  468 |             return;
+  469 |         }
+  470 | 
+  471 |         const count = this.vectorStore.getIncompatibleMeetingsCount(providerName);
+  472 |         if (count === 0) {
+  473 |             console.log('[RAGManager] No incompatible meetings found to reindex.');
+  474 |             return;
+  475 |         }
+  476 | 
+  477 |         console.log(`[RAGManager] Re-indexing ${count} incompatible meetings for ${providerName} pipeline...`);
+  478 |         const affectedMeetingIds = this.vectorStore.deleteEmbeddingsForMeetings(providerName);
+  479 |         
+  480 |         for (const meetingId of affectedMeetingIds) {
+  481 |             // Queue the re-embedding background jobs
+  482 |             await this.embeddingPipeline.queueMeeting(meetingId);
+  483 |         }
+  484 | 
+  485 |         console.log(`[RAGManager] Successfully requeued ${affectedMeetingIds.length} meetings for re-embedding.`);
+  486 |     }
+  487 | }
+
+===== FILE: electron_backup_safe/rag/RAGRetriever.ts | total lines: 401 =====
+    1 | import { VectorStore, ScoredChunk } from './VectorStore';
+    2 | import { EmbeddingPipeline } from './EmbeddingPipeline';
+    3 | import { formatChunkForContext } from './SemanticChunker';
+    4 | 
+    5 | /**
+    6 |  * Query intent types for biasing retrieval strategy
+    7 |  * Detected via regex patterns, not LLM
+    8 |  */
+    9 | export type QueryIntent =
+   10 |     | 'decision_recall'   // "What did we decide?"
+   11 |     | 'speaker_lookup'    // "What did X say?"
+   12 |     | 'action_items'      // "What are my action items?"
+   13 |     | 'summary'           // "Summarize..."
+   14 |     | 'open_question';    // Default fallback
+   15 | 
+   16 | export interface RetrievalOptions {
+   17 |     meetingId?: string;           // For meeting-scoped queries
+   18 |     maxTokens?: number;           // Context token budget (default: 1500)
+   19 |     topK?: number;                // Initial retrieval count (default: 8)
+   20 |     recencyWeight?: number;       // 0-1, how much to weight recent (default: 0.3)
+   21 |     intent?: QueryIntent;         // Override detected intent
+   22 | }
+   23 | 
+   24 | export interface RetrievedContext {
+   25 |     chunks: ScoredChunk[];
+   26 |     formattedContext: string;
+   27 |     totalTokens: number;
+   28 |     meetingIds: string[];
+   29 |     intent: QueryIntent;          // Detected query intent for prompt hints
+   30 | }
+   31 | 
+   32 | 
+   33 | /**
+   34 |  * RAGRetriever - Orchestrates the retrieval pipeline
+   35 |  * 
+   36 |  * Flow:
+   37 |  * 1. Embed user query
+   38 |  * 2. Retrieve candidate chunks from VectorStore
+   39 |  * 3. Re-rank by relevance + recency
+   40 |  * 4. Assemble context within token budget
+   41 |  */
+   42 | export class RAGRetriever {
+   43 |     private vectorStore: VectorStore;
+   44 |     private embeddingPipeline: EmbeddingPipeline;
+   45 | 
+   46 |     constructor(vectorStore: VectorStore, embeddingPipeline: EmbeddingPipeline) {
+   47 |         this.vectorStore = vectorStore;
+   48 |         this.embeddingPipeline = embeddingPipeline;
+   49 |     }
+   50 | 
+   51 |     /**
+   52 |      * Retrieve relevant context for a query
+   53 |      */
+   54 |     async retrieve(
+   55 |         query: string,
+   56 |         options: RetrievalOptions = {}
+   57 |     ): Promise<RetrievedContext> {
+   58 |         const {
+   59 |             meetingId,
+   60 |             maxTokens = 1500,
+   61 |             topK = 8,
+   62 |             recencyWeight = 0.3,
+   63 |             intent: overrideIntent
+   64 |         } = options;
+   65 | 
+   66 |         // Detect query intent (can be overridden)
+   67 |         const intent = overrideIntent || this.detectIntent(query);
+   68 | 
+   69 |         // 1. Embed the query
+   70 |         let queryEmbedding: number[];
+   71 |         try {
+   72 |             queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(query);
+   73 |         } catch (error) {
+   74 |             console.error('[RAGRetriever] Failed to embed query:', error);
+   75 |             // Return empty context on embedding failure
+   76 |             return {
+   77 |                 chunks: [],
+   78 |                 formattedContext: '',
+   79 |                 totalTokens: 0,
+   80 |                 meetingIds: [],
+   81 |                 intent
+   82 |             };
+   83 |         }
+   84 | 
+   85 |         // 2. Retrieve candidates (over-fetch for reranking)
+   86 |         const providerName = this.embeddingPipeline.getActiveProviderName();
+   87 |         let minSimilarity = 0.25;
+   88 |         if (intent === 'open_question') {
+   89 |             const lower = query.toLowerCase();
+   90 |             const meetingKeywords = [
+   91 |                 'this meeting',
+   92 |                 'this call',
+   93 |                 'just now',
+   94 |                 'earlier',
+   95 |                 'they said',
+   96 |                 'he said',
+   97 |                 'she said',
+   98 |                 'did they',
+   99 |                 'did he',
+  100 |                 'did she',
+  101 |                 'what did'
+  102 |             ];
+  103 |             const hasMeetingKeyword = meetingKeywords.some(kw => lower.includes(kw));
+  104 |             if (!hasMeetingKeyword) {
+  105 |                 minSimilarity = 0.45;
+  106 |             }
+  107 |         }
+  108 | 
+  109 |         let candidates = await this.vectorStore.searchSimilar(queryEmbedding, {
+  110 |             meetingId,
+  111 |             limit: topK * 2,
+  112 |             minSimilarity,
+  113 |             providerName
+  114 |         });
+  115 | 
+  116 |         if (candidates.length === 0) {
+  117 |             console.log('[RAGRetriever] No similar chunks found');
+  118 |             return {
+  119 |                 chunks: [],
+  120 |                 formattedContext: '',
+  121 |                 totalTokens: 0,
+  122 |                 meetingIds: [],
+  123 |                 intent
+  124 |             };
+  125 |         }
+  126 | 
+  127 |         // 3. Re-rank by relevance + recency
+  128 |         const now = Date.now();
+  129 |         candidates = candidates.map(chunk => ({
+  130 |             ...chunk,
+  131 |             finalScore: this.computeFinalScore(chunk, now, recencyWeight)
+  132 |         }));
+  133 | 
+  134 |         candidates.sort((a, b) => (b.finalScore || 0) - (a.finalScore || 0));
+  135 | 
+  136 |         // 4. Select top-K within token budget
+  137 |         const selected: ScoredChunk[] = [];
+  138 |         let totalTokens = 0;
+  139 | 
+  140 |         for (const chunk of candidates) {
+  141 |             if (totalTokens + chunk.tokenCount > maxTokens) {
+  142 |                 // Skip if we already have minimum content
+  143 |                 if (selected.length >= topK / 2) break;
+  144 |                 continue;
+  145 |             }
+  146 | 
+  147 |             selected.push(chunk);
+  148 |             totalTokens += chunk.tokenCount;
+  149 | 
+  150 |             if (selected.length >= topK) break;
+  151 |         }
+  152 | 
+  153 |         // 5. Sort selected by timestamp for coherent reading
+  154 |         selected.sort((a, b) => a.startMs - b.startMs);
+  155 | 
+  156 |         // 6. Format context
+  157 |         const formattedContext = selected
+  158 |             .map(chunk => formatChunkForContext(chunk))
+  159 |             .join('\n\n');
+  160 | 
+  161 |         return {
+  162 |             chunks: selected,
+  163 |             formattedContext,
+  164 |             totalTokens,
+  165 |             meetingIds: [...new Set(selected.map(c => c.meetingId))],
+  166 |             intent
+  167 |         };
+  168 |     }
+  169 | 
+  170 |     /**
+  171 |      * Retrieve with summaries for global search
+  172 |      * Combines chunk search with meeting summary search
+  173 |      */
+  174 |     async retrieveGlobal(
+  175 |         query: string,
+  176 |         options: RetrievalOptions = {}
+  177 |     ): Promise<RetrievedContext> {
+  178 |         const {
+  179 |             maxTokens = 1500,
+  180 |             topK = 8,
+  181 |             recencyWeight = 0.3,
+  182 |             intent: overrideIntent
+  183 |         } = options;
+  184 | 
+  185 |         // Detect query intent
+  186 |         const intent = overrideIntent || this.detectIntent(query);
+  187 | 
+  188 |         // Embed query
+  189 |         let queryEmbedding: number[];
+  190 |         try {
+  191 |             queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(query);
+  192 |         } catch (error) {
+  193 |             console.error('[RAGRetriever] Failed to embed query:', error);
+  194 |             return {
+  195 |                 chunks: [],
+  196 |                 formattedContext: '',
+  197 |                 totalTokens: 0,
+  198 |                 meetingIds: [],
+  199 |                 intent
+  200 |             };
+  201 |         }
+  202 | 
+  203 |         // Search both chunks and summaries
+  204 |         const providerName = this.embeddingPipeline.getActiveProviderName();
+  205 |         let minSimilarity = 0.25;
+  206 |         if (intent === 'open_question') {
+  207 |             const lower = query.toLowerCase();
+  208 |             const meetingKeywords = [
+  209 |                 'this meeting',
+  210 |                 'this call',
+  211 |                 'just now',
+  212 |                 'earlier',
+  213 |                 'they said',
+  214 |                 'he said',
+  215 |                 'she said',
+  216 |                 'did they',
+  217 |                 'did he',
+  218 |                 'did she',
+  219 |                 'what did'
+  220 |             ];
+  221 |             const hasMeetingKeyword = meetingKeywords.some(kw => lower.includes(kw));
+  222 |             if (!hasMeetingKeyword) {
+  223 |                 minSimilarity = 0.45;
+  224 |             }
+  225 |         }
+  226 | 
+  227 |         const chunkResults = await this.vectorStore.searchSimilar(queryEmbedding, {
+  228 |             limit: topK * 2,
+  229 |             minSimilarity,
+  230 |             providerName
+  231 |         });
+  232 | 
+  233 |         const summaryResults = await this.vectorStore.searchSummaries(queryEmbedding, 5, providerName);
+  234 | 
+  235 |         // Get meeting IDs from top summaries
+  236 |         const relevantMeetingIds = new Set(summaryResults.map(s => s.meetingId));
+  237 | 
+  238 |         // Boost chunks from meetings with matching summaries
+  239 |         const boostedChunks = chunkResults.map(chunk => ({
+  240 |             ...chunk,
+  241 |             similarity: relevantMeetingIds.has(chunk.meetingId)
+  242 |                 ? chunk.similarity * 1.2  // 20% boost
+  243 |                 : chunk.similarity
+  244 |         }));
+  245 | 
+  246 |         // Re-rank
+  247 |         const now = Date.now();
+  248 |         const ranked = boostedChunks.map(chunk => ({
+  249 |             ...chunk,
+  250 |             finalScore: this.computeFinalScore(chunk, now, recencyWeight)
+  251 |         }));
+  252 | 
+  253 |         ranked.sort((a, b) => (b.finalScore || 0) - (a.finalScore || 0));
+  254 | 
+  255 |         // Select within budget
+  256 |         const selected: ScoredChunk[] = [];
+  257 |         let totalTokens = 0;
+  258 | 
+  259 |         for (const chunk of ranked) {
+  260 |             if (totalTokens + chunk.tokenCount > maxTokens) {
+  261 |                 if (selected.length >= topK / 2) break;
+  262 |                 continue;
+  263 |             }
+  264 | 
+  265 |             selected.push(chunk);
+  266 |             totalTokens += chunk.tokenCount;
+  267 | 
+  268 |             if (selected.length >= topK) break;
+  269 |         }
+  270 | 
+  271 |         // Group by meeting for coherent output
+  272 |         const byMeeting = new Map<string, ScoredChunk[]>();
+  273 |         for (const chunk of selected) {
+  274 |             if (!byMeeting.has(chunk.meetingId)) {
+  275 |                 byMeeting.set(chunk.meetingId, []);
+  276 |             }
+  277 |             byMeeting.get(chunk.meetingId)!.push(chunk);
+  278 |         }
+  279 | 
+  280 |         // Format with meeting grouping
+  281 |         const contextParts: string[] = [];
+  282 |         for (const [meetingId, chunks] of byMeeting) {
+  283 |             // Sort chunks within meeting by timestamp
+  284 |             chunks.sort((a, b) => a.startMs - b.startMs);
+  285 |             const chunkTexts = chunks.map(c => formatChunkForContext(c)).join('\n');
+  286 |             contextParts.push(`--- Meeting ${meetingId} ---\n${chunkTexts}`);
+  287 |         }
+  288 | 
+  289 |         return {
+  290 |             chunks: selected,
+  291 |             formattedContext: contextParts.join('\n\n'),
+  292 |             totalTokens,
+  293 |             meetingIds: [...byMeeting.keys()],
+  294 |             intent
+  295 |         };
+  296 |     }
+  297 | 
+  298 |     /**
+  299 |      * Compute final score combining relevance and recency
+  300 |      */
+  301 |     private computeFinalScore(
+  302 |         chunk: ScoredChunk,
+  303 |         now: number,
+  304 |         recencyWeight: number
+  305 |     ): number {
+  306 |         // Recency: decay over 7 days (half-life)
+  307 |         const ageMs = now - chunk.startMs;
+  308 |         const ageHours = ageMs / (1000 * 60 * 60);
+  309 |         const recencyScore = Math.exp(-ageHours / 168);  // 168 hours = 7 days
+  310 | 
+  311 |         // Combined score
+  312 |         const relevanceWeight = 1 - recencyWeight;
+  313 |         return (relevanceWeight * chunk.similarity) + (recencyWeight * recencyScore);
+  314 |     }
+  315 | 
+  316 |     /**
+  317 |      * Detect query intent for biasing retrieval strategy
+  318 |      * Uses regex patterns, not LLM - fast and deterministic
+  319 |      */
+  320 |     detectIntent(query: string): QueryIntent {
+  321 |         const lower = query.toLowerCase();
+  322 | 
+  323 |         // Decision patterns
+  324 |         if (/\b(decide|decision|agreed|conclusion|settled|determined|resolved)\b/.test(lower) ||
+  325 |             /what did we (decide|agree|conclude)/.test(lower) ||
+  326 |             /did we (decide|agree|settle)/.test(lower)) {
+  327 |             return 'decision_recall';
+  328 |         }
+  329 | 
+  330 |         // Speaker lookup patterns
+  331 |         if (/\b(said|mentioned|told|asked|suggested|proposed|pointed out)\b/.test(lower) &&
+  332 |             /\b(he|she|they|\w+)\s+(said|mentioned|told|asked)/.test(lower)) {
+  333 |             return 'speaker_lookup';
+  334 |         }
+  335 |         if (/what did (\w+|he|she|they) say/.test(lower) ||
+  336 |             /who said/.test(lower)) {
+  337 |             return 'speaker_lookup';
+  338 |         }
+  339 | 
+  340 |         // Action items patterns
+  341 |         if (/\b(action|task|todo|to-do|follow[- ]?up|next step|assigned|deadline)\b/.test(lower) ||
+  342 |             /what (are|were) (my|the|our) (action|task|todo)/.test(lower) ||
+  343 |             /what (do i|should i|need to) do/.test(lower)) {
+  344 |             return 'action_items';
+  345 |         }
+  346 | 
+  347 |         // Summary patterns
+  348 |         if (/\b(summar|overview|recap|highlights?|key points?)\b/.test(lower) ||
+  349 |             /^(summarize|recap|give me a summary)/.test(lower)) {
+  350 |             return 'summary';
+  351 |         }
+  352 | 
+  353 |         return 'open_question';
+  354 |     }
+  355 | 
+  356 |     /**
+  357 |      * Detect if query is meeting-scoped or global
+  358 |      */
+  359 |     detectScope(query: string, currentMeetingId?: string): 'meeting' | 'global' {
+  360 |         const lower = query.toLowerCase();
+  361 | 
+  362 |         // Meeting-scoped patterns
+  363 |         const meetingPatterns = [
+  364 |             'this meeting',
+  365 |             'this call',
+  366 |             'just now',
+  367 |             'earlier',
+  368 |             'they said',
+  369 |             'he said',
+  370 |             'she said',
+  371 |             'did they',
+  372 |             'did he',
+  373 |             'did she',
+  374 |             'what did'
+  375 |         ];
+  376 | 
+  377 |         // Global patterns
+  378 |         const globalPatterns = [
+  379 |             'all meetings',
+  380 |             'any meeting',
+  381 |             'ever discuss',
+  382 |             'find',
+  383 |             'search',
+  384 |             'when did we',
+  385 |             'have we ever',
+  386 |             'last time'
+  387 |         ];
+  388 | 
+  389 |         // Check patterns
+  390 |         for (const pattern of meetingPatterns) {
+  391 |             if (lower.includes(pattern)) return 'meeting';
+  392 |         }
+  393 | 
+  394 |         for (const pattern of globalPatterns) {
+  395 |             if (lower.includes(pattern)) return 'global';
+  396 |         }
+  397 | 
+  398 |         // Default based on context
+  399 |         return currentMeetingId ? 'meeting' : 'global';
+  400 |     }
+  401 | }
+
+===== FILE: electron_backup_safe/rag/SemanticChunker.ts | total lines: 153 =====
+    1 | // electron/rag/SemanticChunker.ts
+    2 | // Turn-based semantic chunking for RAG
+    3 | // Chunks by speaker turns, respects token limits
+    4 | // Uses sliding-window overlap to preserve context across chunk boundaries
+    5 | 
+    6 | import { CleanedSegment, estimateTokens } from './TranscriptPreprocessor';
+    7 | 
+    8 | export interface Chunk {
+    9 |     meetingId: string;
+   10 |     chunkIndex: number;
+   11 |     speaker: string;
+   12 |     startMs: number;
+   13 |     endMs: number;
+   14 |     text: string;
+   15 |     tokenCount: number;
+   16 | }
+   17 | 
+   18 | // Chunking parameters
+   19 | const TARGET_TOKENS = 300;
+   20 | const MAX_TOKENS = 400;
+   21 | const MIN_TOKENS = 100;
+   22 | 
+   23 | // Sliding window overlap: keep last N segments (~50 tokens) from previous chunk
+   24 | const OVERLAP_TARGET_TOKENS = 50;
+   25 | 
+   26 | /**
+   27 |  * Build a chunk from accumulated segments
+   28 |  */
+   29 | function buildChunk(
+   30 |     meetingId: string,
+   31 |     index: number,
+   32 |     segments: CleanedSegment[]
+   33 | ): Chunk {
+   34 |     const text = segments.map(s => s.text).join(' ');
+   35 |     return {
+   36 |         meetingId,
+   37 |         chunkIndex: index,
+   38 |         speaker: segments[0].speaker,
+   39 |         startMs: segments[0].startMs,
+   40 |         endMs: segments[segments.length - 1].endMs,
+   41 |         text,
+   42 |         tokenCount: estimateTokens(text)
+   43 |     };
+   44 | }
+   45 | 
+   46 | /**
+   47 |  * Calculate how many trailing segments to keep as overlap,
+   48 |  * targeting roughly OVERLAP_TARGET_TOKENS worth of context.
+   49 |  */
+   50 | function calculateOverlap(segments: CleanedSegment[]): { overlapSegments: CleanedSegment[], overlapTokens: number } {
+   51 |     let tokens = 0;
+   52 |     let count = 0;
+   53 | 
+   54 |     // Walk backwards from the end, accumulating tokens
+   55 |     for (let i = segments.length - 1; i >= 0; i--) {
+   56 |         const segTokens = estimateTokens(segments[i].text);
+   57 |         if (tokens + segTokens > OVERLAP_TARGET_TOKENS && count > 0) {
+   58 |             break; // Adding this segment would exceed our budget
+   59 |         }
+   60 |         tokens += segTokens;
+   61 |         count++;
+   62 |         // Keep at most 2 segments as overlap
+   63 |         if (count >= 2) break;
+   64 |     }
+   65 | 
+   66 |     const overlapSegments = segments.slice(segments.length - count);
+   67 |     return { overlapSegments, overlapTokens: tokens };
+   68 | }
+   69 | 
+   70 | /**
+   71 |  * Semantic chunking algorithm with sliding-window overlap
+   72 |  * 
+   73 |  * Strategy:
+   74 |  * 1. Group by speaker turns (natural conversation boundaries)
+   75 |  * 2. Merge short consecutive turns from same speaker
+   76 |  * 3. Split if exceeding token limit
+   77 |  * 4. Target 200-400 tokens per chunk
+   78 |  * 5. On split, carry last 1-2 segments (~50 tokens) into the next chunk
+   79 |  *    to preserve semantic context across RAG boundaries
+   80 |  * 
+   81 |  * Why this works:
+   82 |  * - Turn-based chunking preserves conversational context
+   83 |  * - Speaker metadata enables filtering ("what did X say?")
+   84 |  * - Token limits ensure embedding quality and retrieval precision
+   85 |  * - Sliding overlap prevents information loss at chunk boundaries
+   86 |  */
+   87 | export function chunkTranscript(
+   88 |     meetingId: string,
+   89 |     segments: CleanedSegment[]
+   90 | ): Chunk[] {
+   91 |     if (segments.length === 0) return [];
+   92 | 
+   93 |     const chunks: Chunk[] = [];
+   94 |     let currentChunk: CleanedSegment[] = [];
+   95 |     let currentTokens = 0;
+   96 |     let chunkIndex = 0;
+   97 | 
+   98 |     for (const seg of segments) {
+   99 |         const segTokens = estimateTokens(seg.text);
+  100 | 
+  101 |         // Decide whether to start a new chunk
+  102 |         const shouldSplit =
+  103 |             // Speaker changed and we have content
+  104 |             (currentChunk.length > 0 && seg.speaker !== currentChunk[0].speaker) ||
+  105 |             // Would exceed max tokens and we have minimum content
+  106 |             (currentTokens + segTokens > MAX_TOKENS && currentTokens >= MIN_TOKENS);
+  107 | 
+  108 |         if (shouldSplit && currentChunk.length > 0) {
+  109 |             chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+  110 | 
+  111 |             // Sliding window: carry last 1-2 segments as overlap into the new chunk
+  112 |             // This preserves semantic context across chunk boundaries
+  113 |             // Only carry overlap if the next segment is from the SAME speaker
+  114 |             // (speaker changes are natural boundaries — no overlap needed)
+  115 |             if (seg.speaker === currentChunk[currentChunk.length - 1].speaker) {
+  116 |                 const { overlapSegments, overlapTokens } = calculateOverlap(currentChunk);
+  117 |                 currentChunk = [...overlapSegments];
+  118 |                 currentTokens = overlapTokens;
+  119 |             } else {
+  120 |                 currentChunk = [];
+  121 |                 currentTokens = 0;
+  122 |             }
+  123 |         }
+  124 | 
+  125 |         currentChunk.push(seg);
+  126 |         currentTokens += segTokens;
+  127 | 
+  128 |         // Force split if single segment exceeds max (rare edge case)
+  129 |         if (currentTokens > MAX_TOKENS && currentChunk.length === 1) {
+  130 |             chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+  131 |             currentChunk = [];
+  132 |             currentTokens = 0;
+  133 |         }
+  134 |     }
+  135 | 
+  136 |     // Flush remaining segments
+  137 |     if (currentChunk.length > 0) {
+  138 |         chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+  139 |     }
+  140 | 
+  141 |     return chunks;
+  142 | }
+  143 | 
+  144 | /**
+  145 |  * Format chunks for display in context
+  146 |  */
+  147 | export function formatChunkForContext(chunk: Chunk): string {
+  148 |     const minutes = Math.floor(chunk.startMs / 60000);
+  149 |     const seconds = Math.floor((chunk.startMs % 60000) / 1000);
+  150 |     const timestamp = `${minutes}:${seconds.toString().padStart(2, '0')}`;
+  151 | 
+  152 |     return `[${timestamp}] ${chunk.speaker}: ${chunk.text}`;
+  153 | }
+
+===== FILE: electron_backup_safe/rag/TranscriptPreprocessor.ts | total lines: 195 =====
+    1 | // electron/rag/TranscriptPreprocessor.ts
+    2 | // Enhanced transcript cleaning for RAG - extends existing transcriptCleaner.ts patterns
+    3 | // Adds semantic detection (questions, decisions, action items)
+    4 | 
+    5 | export interface RawSegment {
+    6 |     speaker: string;
+    7 |     text: string;
+    8 |     timestamp: number;  // ms
+    9 | }
+   10 | 
+   11 | export interface CleanedSegment {
+   12 |     speaker: string;
+   13 |     text: string;
+   14 |     startMs: number;
+   15 |     endMs: number;
+   16 |     isQuestion: boolean;
+   17 |     isDecision: boolean;
+   18 |     isActionItem: boolean;
+   19 | }
+   20 | 
+   21 | // Filler words to remove (extended from transcriptCleaner.ts)
+   22 | const FILLERS = new Set([
+   23 |     'uh', 'um', 'ah', 'hmm', 'hm', 'er', 'erm',
+   24 |     'like', 'you know', 'i mean', 'basically', 'actually',
+   25 |     'so', 'well', 'anyway', 'anyways'
+   26 | ]);
+   27 | 
+   28 | const ACKNOWLEDGEMENTS = new Set([
+   29 |     'okay', 'ok', 'yeah', 'yes', 'right', 'sure', 'got it',
+   30 |     'gotcha', 'uh-huh', 'uh huh', 'mm-hmm', 'mm hmm', 'mhm',
+   31 |     'cool', 'great', 'nice', 'perfect', 'alright', 'all right'
+   32 | ]);
+   33 | 
+   34 | // Detection patterns for semantic markers
+   35 | const QUESTION_PATTERNS = [
+   36 |     /\?$/,
+   37 |     /^(what|who|when|where|why|how|can|could|would|should|is|are|do|does|did)\b/i
+   38 | ];
+   39 | 
+   40 | const DECISION_PATTERNS = [
+   41 |     /\b(decided|agreed|confirmed|approved|let's go with|we'll do|going with)\b/i
+   42 | ];
+   43 | 
+   44 | const ACTION_PATTERNS = [
+   45 |     /\b(will|going to|need to|should|must|action item|todo|follow up|follow-up)\b/i,
+   46 |     /\b(by|before|deadline|next week|tomorrow|end of day|eod)\b/i
+   47 | ];
+   48 | 
+   49 | /**
+   50 |  * Clean a single text segment - remove fillers and normalize
+   51 |  */
+   52 | function cleanText(text: string): string {
+   53 |     let result = text.trim();
+   54 | 
+   55 |     // Remove repeated words (yeah yeah, okay okay)
+   56 |     result = result.replace(/\b(\w+)(\s+\1)+\b/gi, '$1');
+   57 | 
+   58 |     // Split into words and filter fillers
+   59 |     const words = result.split(/\s+/);
+   60 |     const cleaned = words.filter(word => {
+   61 |         const normalized = word.toLowerCase().replace(/[.,!?;:]/g, '');
+   62 |         return !FILLERS.has(normalized) && !ACKNOWLEDGEMENTS.has(normalized);
+   63 |     });
+   64 | 
+   65 |     // Reconstruct
+   66 |     result = cleaned.join(' ').trim();
+   67 | 
+   68 |     // Clean up punctuation
+   69 |     result = result.replace(/\s+([.,!?;:])/g, '$1');
+   70 |     result = result.replace(/([.,!?;:])+/g, '$1');
+   71 |     result = result.replace(/\s+/g, ' ');
+   72 | 
+   73 |     return result;
+   74 | }
+   75 | 
+   76 | /**
+   77 |  * Normalize speaker labels for consistency
+   78 |  */
+   79 | function normalizeSpeaker(speaker: string): string {
+   80 |     const lower = speaker.toLowerCase();
+   81 |     if (lower === 'interviewer' || lower === 'speaker') {
+   82 |         return 'Speaker';
+   83 |     }
+   84 |     if (lower === 'user' || lower === 'me') {
+   85 |         return 'You';
+   86 |     }
+   87 |     if (lower === 'assistant' || lower === 'natively') {
+   88 |         return 'Natively';
+   89 |     }
+   90 |     // Keep original if it looks like a name
+   91 |     return speaker;
+   92 | }
+   93 | 
+   94 | /**
+   95 |  * Check if text contains a question
+   96 |  */
+   97 | function detectQuestion(text: string): boolean {
+   98 |     return QUESTION_PATTERNS.some(pattern => pattern.test(text));
+   99 | }
+  100 | 
+  101 | /**
+  102 |  * Check if text contains a decision marker
+  103 |  */
+  104 | function detectDecision(text: string): boolean {
+  105 |     return DECISION_PATTERNS.some(pattern => pattern.test(text));
+  106 | }
+  107 | 
+  108 | /**
+  109 |  * Check if text contains an action item marker
+  110 |  */
+  111 | function detectActionItem(text: string): boolean {
+  112 |     return ACTION_PATTERNS.some(pattern => pattern.test(text));
+  113 | }
+  114 | 
+  115 | /**
+  116 |  * Merge consecutive segments from the same speaker
+  117 |  * This reduces fragmentation from real-time transcription
+  118 |  */
+  119 | function mergeConsecutiveSpeakerSegments(
+  120 |     segments: RawSegment[]
+  121 | ): { speaker: string; text: string; startMs: number; endMs: number }[] {
+  122 |     if (segments.length === 0) return [];
+  123 | 
+  124 |     const merged: { speaker: string; text: string; startMs: number; endMs: number }[] = [];
+  125 |     let current = {
+  126 |         speaker: segments[0].speaker,
+  127 |         text: segments[0].text,
+  128 |         startMs: segments[0].timestamp,
+  129 |         endMs: segments[0].timestamp
+  130 |     };
+  131 | 
+  132 |     for (let i = 1; i < segments.length; i++) {
+  133 |         const seg = segments[i];
+  134 |         const gap = seg.timestamp - current.endMs;
+  135 | 
+  136 |         // Merge if same speaker and gap < 5 seconds
+  137 |         if (seg.speaker === current.speaker && gap < 5000) {
+  138 |             current.text += ' ' + seg.text;
+  139 |             current.endMs = seg.timestamp;
+  140 |         } else {
+  141 |             merged.push(current);
+  142 |             current = {
+  143 |                 speaker: seg.speaker,
+  144 |                 text: seg.text,
+  145 |                 startMs: seg.timestamp,
+  146 |                 endMs: seg.timestamp
+  147 |             };
+  148 |         }
+  149 |     }
+  150 | 
+  151 |     merged.push(current);
+  152 |     return merged;
+  153 | }
+  154 | 
+  155 | /**
+  156 |  * Main preprocessing pipeline
+  157 |  * Takes raw transcript segments and returns cleaned, annotated segments
+  158 |  */
+  159 | export function preprocessTranscript(segments: RawSegment[]): CleanedSegment[] {
+  160 |     if (segments.length === 0) return [];
+  161 | 
+  162 |     // 1. Merge consecutive segments from same speaker
+  163 |     const merged = mergeConsecutiveSpeakerSegments(segments);
+  164 | 
+  165 |     // 2. Clean and annotate each segment
+  166 |     const cleaned: CleanedSegment[] = [];
+  167 | 
+  168 |     for (const seg of merged) {
+  169 |         const text = cleanText(seg.text);
+  170 | 
+  171 |         // Skip if too short after cleaning (less than 3 words)
+  172 |         const wordCount = text.split(/\s+/).filter(w => w.length > 0).length;
+  173 |         if (wordCount < 3) continue;
+  174 | 
+  175 |         cleaned.push({
+  176 |             speaker: normalizeSpeaker(seg.speaker),
+  177 |             text,
+  178 |             startMs: seg.startMs,
+  179 |             endMs: seg.endMs,
+  180 |             isQuestion: detectQuestion(text),
+  181 |             isDecision: detectDecision(text),
+  182 |             isActionItem: detectActionItem(text)
+  183 |         });
+  184 |     }
+  185 | 
+  186 |     return cleaned;
+  187 | }
+  188 | 
+  189 | /**
+  190 |  * Estimate token count for a text string
+  191 |  * Rough estimate: 1 token ≈ 4 characters for English
+  192 |  */
+  193 | export function estimateTokens(text: string): number {
+  194 |     return Math.ceil(text.length / 4);
+  195 | }
+
+===== FILE: electron_backup_safe/rag/VectorStore.ts | total lines: 710 =====
+    1 | // electron/rag/VectorStore.ts
+    2 | // SQLite-based vector storage with native sqlite-vec search (fallback to JS cosine similarity)
+    3 | // JS fallback is offloaded to a worker_threads Worker to avoid blocking the Electron main thread.
+    4 | 
+    5 | import Database from 'better-sqlite3';
+    6 | import { Worker } from 'worker_threads';
+    7 | import path from 'path';
+    8 | import { Chunk } from './SemanticChunker';
+    9 | import { DatabaseManager } from '../db/DatabaseManager';
+   10 | 
+   11 | export interface StoredChunk extends Chunk {
+   12 |     id: number;
+   13 |     embedding?: number[];
+   14 | }
+   15 | 
+   16 | export interface ScoredChunk extends StoredChunk {
+   17 |     similarity: number;
+   18 |     finalScore?: number;
+   19 | }
+   20 | 
+   21 | /**
+   22 |  * VectorStore - SQLite-backed vector storage
+   23 |  * 
+   24 |  * Uses sqlite-vec extension for native vector similarity search (O(1) per query via ANN).
+   25 |  * Falls back to pure JS cosine similarity if sqlite-vec is unavailable.
+   26 |  * Native sqlite-vec queries are offloaded to a worker thread to avoid blocking the main thread.
+   27 |  */
+   28 | export class VectorStore {
+   29 |     private db: Database.Database;
+   30 |     private dbPath: string;
+   31 |     private extPath: string;
+   32 |     private useNativeVec: boolean;
+   33 |     private worker: Worker | null = null;
+   34 |     private requestId = 0;
+   35 |     private pendingRequests = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void; timer: ReturnType<typeof setTimeout> }>();
+   36 | 
+   37 |     private static readonly WORKER_TIMEOUT_MS = 30_000; // 30s deadman switch
+   38 | 
+   39 |     constructor(db: Database.Database, dbPath: string, extPath: string) {
+   40 |         this.db = db;
+   41 |         this.dbPath = dbPath;
+   42 |         this.extPath = extPath;
+   43 |         this.useNativeVec = this.detectVecSupport();
+   44 |     }
+   45 | 
+   46 |     /**
+   47 |      * Lazily initialize the worker thread for JS fallback searches.
+   48 |      * The worker is reused across all search calls.
+   49 |      */
+   50 |     private getWorker(): Worker {
+   51 |         if (!this.worker) {
+   52 |             // Resolve the compiled worker script path (dist-electron output)
+   53 |             const workerPath = path.join(__dirname, 'vectorSearchWorker.js');
+   54 |             this.worker = new Worker(workerPath);
+   55 | 
+   56 |             this.worker.on('message', (msg: { type: string; requestId: number; data?: any; error?: string }) => {
+   57 |                 const pending = this.pendingRequests.get(msg.requestId);
+   58 |                 if (!pending) return;
+   59 |                 clearTimeout(pending.timer);
+   60 |                 this.pendingRequests.delete(msg.requestId);
+   61 | 
+   62 |                 if (msg.type === 'error') {
+   63 |                     pending.reject(new Error(msg.error || 'Worker error'));
+   64 |                 } else {
+   65 |                     pending.resolve(msg.data);
+   66 |                 }
+   67 |             });
+   68 | 
+   69 |             this.worker.on('error', (err) => {
+   70 |                 console.error('[VectorStore] Worker error:', err);
+   71 |                 this.rejectAllPending(err);
+   72 |             });
+   73 | 
+   74 |             this.worker.on('exit', (code) => {
+   75 |                 if (code !== 0) {
+   76 |                     console.warn(`[VectorStore] Worker exited with code ${code}`);
+   77 |                 }
+   78 |                 this.worker = null;
+   79 |                 this.rejectAllPending(new Error(`Worker exited with code ${code}`));
+   80 |             });
+   81 |         }
+   82 |         return this.worker;
+   83 |     }
+   84 | 
+   85 |     /**
+   86 |      * Reject all pending requests (used on worker crash or exit).
+   87 |      */
+   88 |     private rejectAllPending(err: Error): void {
+   89 |         for (const [id, pending] of this.pendingRequests) {
+   90 |             clearTimeout(pending.timer);
+   91 |             pending.reject(err);
+   92 |         }
+   93 |         this.pendingRequests.clear();
+   94 |     }
+   95 | 
+   96 |     /**
+   97 |      * Send a message to the worker with Transferable buffers.
+   98 |      * Returns a Promise with a timeout deadman switch.
+   99 |      */
+  100 |     private postToWorker<T>(message: any, transferList: ArrayBuffer[] = []): Promise<T> {
+  101 |         // Safe requestId wrap-around
+  102 |         this.requestId = (this.requestId + 1) % Number.MAX_SAFE_INTEGER;
+  103 |         const id = this.requestId;
+  104 |         message.requestId = id;
+  105 | 
+  106 |         return new Promise<T>((resolve, reject) => {
+  107 |             const timer = setTimeout(() => {
+  108 |                 this.pendingRequests.delete(id);
+  109 |                 reject(new Error(`[VectorStore] Worker request ${id} timed out after ${VectorStore.WORKER_TIMEOUT_MS}ms`));
+  110 |             }, VectorStore.WORKER_TIMEOUT_MS);
+  111 | 
+  112 |             this.pendingRequests.set(id, { resolve, reject, timer });
+  113 |             this.getWorker().postMessage(message, transferList);
+  114 |         });
+  115 |     }
+  116 | 
+  117 |     /**
+  118 |      * Terminate the worker thread. Call this when the VectorStore is no longer needed.
+  119 |      */
+  120 |     async destroy(): Promise<void> {
+  121 |         if (this.worker) {
+  122 |             await this.worker.terminate();
+  123 |             this.worker = null;
+  124 |         }
+  125 |         this.rejectAllPending(new Error('VectorStore destroyed'));
+  126 |     }
+  127 | 
+  128 |     /**
+  129 |      * Detect if sqlite-vec is available (per-dimension vec0 tables must exist)
+  130 |      */
+  131 |     private detectVecSupport(): boolean {
+  132 |         try {
+  133 |             this.db.prepare("SELECT count(*) as cnt FROM vec_chunks_768 LIMIT 1").get();
+  134 |             console.log('[VectorStore] Using native sqlite-vec for vector search');
+  135 |             return true;
+  136 |         } catch (e: any) {
+  137 |             console.warn('[VectorStore] sqlite-vec not available, using JS cosine similarity fallback. Reason:', e.message);
+  138 |             return false;
+  139 |         }
+  140 |     }
+  141 | 
+  142 |     /**
+  143 |      * Save chunks to database (without embeddings)
+  144 |      */
+  145 |     saveChunks(chunks: Chunk[]): number[] {
+  146 |         const insert = this.db.prepare(`
+  147 |             INSERT INTO chunks (meeting_id, chunk_index, speaker, start_timestamp_ms, end_timestamp_ms, cleaned_text, token_count)
+  148 |             VALUES (?, ?, ?, ?, ?, ?, ?)
+  149 |         `);
+  150 | 
+  151 |         const ids: number[] = [];
+  152 | 
+  153 |         const insertAll = this.db.transaction(() => {
+  154 |             for (const chunk of chunks) {
+  155 |                 const result = insert.run(
+  156 |                     chunk.meetingId,
+  157 |                     chunk.chunkIndex,
+  158 |                     chunk.speaker,
+  159 |                     chunk.startMs,
+  160 |                     chunk.endMs,
+  161 |                     chunk.text,
+  162 |                     chunk.tokenCount
+  163 |                 );
+  164 |                 ids.push(result.lastInsertRowid as number);
+  165 |             }
+  166 |         });
+  167 | 
+  168 |         insertAll();
+  169 |         return ids;
+  170 |     }
+  171 | 
+  172 |     /**
+  173 |      * Store embedding for a chunk (dual-write: BLOB column + per-dimension vec0 table)
+  174 |      */
+  175 |     storeEmbedding(chunkId: number, embedding: number[]): void {
+  176 |         const blob = this.embeddingToBlob(embedding);
+  177 |         this.db.prepare('UPDATE chunks SET embedding = ? WHERE id = ?').run(blob, chunkId);
+  178 | 
+  179 |         // Also insert into the dimension-specific vec0 virtual table for native search
+  180 |         if (this.useNativeVec) {
+  181 |             const dim = embedding.length;
+  182 |             // Lazily provision the table if it's a novel dimension (e.g., a new provider)
+  183 |             DatabaseManager.getInstance().ensureVecTableForDim(dim);
+  184 |             try {
+  185 |                 this.db.prepare(
+  186 |                     `INSERT OR REPLACE INTO vec_chunks_${dim}(chunk_id, embedding) VALUES (?, ?)`
+  187 |                 ).run(BigInt(chunkId), blob);
+  188 |             } catch (e) {
+  189 |                 console.warn(`[VectorStore] Failed to insert into vec_chunks_${dim}:`, e);
+  190 |             }
+  191 |         }
+  192 |     }
+  193 | 
+  194 |     /**
+  195 |      * Get chunks without embeddings for a meeting
+  196 |      */
+  197 |     getChunksWithoutEmbeddings(meetingId: string): StoredChunk[] {
+  198 |         const rows = this.db.prepare(`
+  199 |             SELECT * FROM chunks 
+  200 |             WHERE meeting_id = ? AND embedding IS NULL
+  201 |             ORDER BY chunk_index ASC
+  202 |         `).all(meetingId) as any[];
+  203 | 
+  204 |         return rows.map(r => this.rowToChunk(r));
+  205 |     }
+  206 | 
+  207 |     /**
+  208 |      * Get all chunks for a meeting
+  209 |      */
+  210 |     getChunksForMeeting(meetingId: string): StoredChunk[] {
+  211 |         const rows = this.db.prepare(`
+  212 |             SELECT * FROM chunks 
+  213 |             WHERE meeting_id = ?
+  214 |             ORDER BY chunk_index ASC
+  215 |         `).all(meetingId) as any[];
+  216 | 
+  217 |         return rows.map(r => this.rowToChunk(r));
+  218 |     }
+  219 | 
+  220 |     /**
+  221 |      * Search for similar chunks using native sqlite-vec or JS fallback (worker thread)
+  222 |      */
+  223 |     async searchSimilar(
+  224 |         queryEmbedding: number[],
+  225 |         options: {
+  226 |             meetingId?: string;
+  227 |             limit?: number;
+  228 |             minSimilarity?: number;
+  229 |             providerName?: string;
+  230 |         } = {}
+  231 |     ): Promise<ScoredChunk[]> {
+  232 |         const { meetingId, limit = 8, minSimilarity = 0.25, providerName } = options;
+  233 | 
+  234 |         if (this.useNativeVec) {
+  235 |             return this.searchSimilarNative(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+  236 |         }
+  237 |         return this.searchSimilarJSWorker(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+  238 |     }
+  239 | 
+  240 |     /**
+  241 |      * Native vec0 search — now fully offloaded to the worker thread to avoid
+  242 |      * blocking the Electron main event loop during expensive ANN queries.
+  243 |      */
+  244 |     private async searchSimilarNative(
+  245 |         queryEmbedding: number[],
+  246 |         meetingId: string | undefined,
+  247 |         limit: number,
+  248 |         minSimilarity: number,
+  249 |         providerName?: string
+  250 |     ): Promise<ScoredChunk[]> {
+  251 |         const queryBlob = this.embeddingToBlob(queryEmbedding);
+  252 |         const dim = queryEmbedding.length;
+  253 |         try {
+  254 |             return await this.postToWorker<ScoredChunk[]>({
+  255 |                 type: 'nativeVecSearch',
+  256 |                 dbPath: this.dbPath,
+  257 |                 extPath: this.extPath,
+  258 |                 queryBlob,
+  259 |                 dim,
+  260 |                 meetingId,
+  261 |                 providerName,
+  262 |                 limit,
+  263 |                 minSimilarity,
+  264 |                 fetchMultiplier: 4
+  265 |             });
+  266 |         } catch (e) {
+  267 |             console.error('[VectorStore] Native vec search (worker) failed, falling back to JS:', e);
+  268 |             return this.searchSimilarJSWorker(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+  269 |         }
+  270 |     }
+  271 | 
+  272 |     /**
+  273 |      * JS fallback — Offloaded to worker thread for performance
+  274 |      */
+  275 |     private async searchSimilarJSWorker(
+  276 |         queryEmbedding: number[],
+  277 |         meetingId: string | undefined,
+  278 |         limit: number,
+  279 |         minSimilarity: number,
+  280 |         providerName?: string
+  281 |     ): Promise<ScoredChunk[]> {
+  282 |         let query = `
+  283 |             SELECT c.* 
+  284 |             FROM chunks c
+  285 |             WHERE c.embedding IS NOT NULL
+  286 |         `;
+  287 |         const params: any[] = [];
+  288 | 
+  289 |         if (meetingId) {
+  290 |             query += ' AND c.meeting_id = ?';
+  291 |             params.push(meetingId);
+  292 |         }
+  293 |         // NOTE: We do NOT filter by embedding_provider here — meetings whose
+  294 |         // embedding_provider column is NULL (common after legacy imports or if metadata
+  295 |         // write was skipped) still have valid embeddings. The dimension check on
+  296 |         // line ~308 (byteLength === dim * 4) already safely excludes any chunks whose
+  297 |         // embedding dimensions don't match our current query vector, making the SQL
+  298 |         // provider filter redundant and harmful for discoverability.
+  299 | 
+  300 |         const rows = this.db.prepare(query).all(...params) as any[];
+  301 |         if (rows.length === 0) return [];
+  302 | 
+  303 |         const dim = queryEmbedding.length;
+  304 |         const expectedByteLength = dim * 4; // Float32 = 4 bytes
+  305 | 
+  306 |         const rowsWithEmbeddingBuffer = rows
+  307 |             .filter(r => r.embedding)
+  308 |             .map(r => ({ ...r, buffer: r.embedding as Buffer }))
+  309 |             .filter(r => r.buffer.byteLength === expectedByteLength); // Drop chunks from providers with different dimensions
+  310 | 
+  311 |         if (rowsWithEmbeddingBuffer.length === 0) return [];
+  312 | 
+  313 |         // Pack all embeddings into a single flat Float32Array for zero-copy transfer
+  314 |         const flatEmbeddings = new Float32Array(rowsWithEmbeddingBuffer.length * dim);
+  315 |         for (let i = 0; i < rowsWithEmbeddingBuffer.length; i++) {
+  316 |             const blob = rowsWithEmbeddingBuffer[i].buffer;
+  317 |             for (let j = 0; j < dim; j++) {
+  318 |                 flatEmbeddings[i * dim + j] = blob.readFloatLE(j * 4);
+  319 |             }
+  320 |         }
+  321 | 
+  322 |         const rowMeta = rowsWithEmbeddingBuffer.map(r => ({
+  323 |             id: r.id,
+  324 |             meeting_id: r.meeting_id,
+  325 |             chunk_index: r.chunk_index,
+  326 |             speaker: r.speaker,
+  327 |             start_timestamp_ms: r.start_timestamp_ms,
+  328 |             end_timestamp_ms: r.end_timestamp_ms,
+  329 |             cleaned_text: r.cleaned_text,
+  330 |             token_count: r.token_count
+  331 |         }));
+  332 | 
+  333 |         try {
+  334 |             return await this.postToWorker<ScoredChunk[]>({
+  335 |                 type: 'searchChunks',
+  336 |                 queryEmbedding: new Float32Array(queryEmbedding),
+  337 |                 rowCount: rowsWithEmbeddingBuffer.length,
+  338 |                 embeddingDim: dim,
+  339 |                 embeddings: flatEmbeddings,
+  340 |                 rowMeta,
+  341 |                 minSimilarity,
+  342 |                 limit
+  343 |             }, [flatEmbeddings.buffer]); // Transfer buffer to avoid copy
+  344 |         } catch (e) {
+  345 |             console.error('[VectorStore] JS worker search failed:', e);
+  346 |             throw e;
+  347 |         }
+  348 |     }
+  349 | 
+  350 |     /**
+  351 |      * Delete all chunks for a meeting (removes from all tracked dimension tables)
+  352 |      */
+  353 |     deleteChunksForMeeting(meetingId: string): void {
+  354 |         if (this.useNativeVec) {
+  355 |             try {
+  356 |                 const ids = this.db.prepare(
+  357 |                     'SELECT id FROM chunks WHERE meeting_id = ?'
+  358 |                 ).all(meetingId) as any[];
+  359 | 
+  360 |                 if (ids.length > 0) {
+  361 |                     const placeholders = ids.map(() => '?').join(',');
+  362 |                     const idList = ids.map(r => r.id);
+  363 |                     // Delete from all known dimension-specific vec0 tables
+  364 |                     for (const dim of DatabaseManager.KNOWN_DIMS) {
+  365 |                         try {
+  366 |                             this.db.prepare(
+  367 |                                 `DELETE FROM vec_chunks_${dim} WHERE chunk_id IN (${placeholders})`
+  368 |                             ).run(...idList);
+  369 |                         } catch (_) { /* dim table may not exist */ }
+  370 |                     }
+  371 |                 }
+  372 |             } catch (e) {
+  373 |                 console.warn('[VectorStore] Failed to delete from vec_chunks dimension tables:', e);
+  374 |             }
+  375 |         }
+  376 | 
+  377 |         this.db.prepare('DELETE FROM chunks WHERE meeting_id = ?').run(meetingId);
+  378 |     }
+  379 | 
+  380 |     /**
+  381 |      * Check if meeting has embeddings
+  382 |      */
+  383 |     hasEmbeddings(meetingId: string): boolean {
+  384 |         const row = this.db.prepare(`
+  385 |             SELECT COUNT(*) as count FROM chunks 
+  386 |             WHERE meeting_id = ? AND embedding IS NOT NULL
+  387 |         `).get(meetingId) as any;
+  388 | 
+  389 |         return row.count > 0;
+  390 |     }
+  391 | 
+  392 |     /**
+  393 |      * Backfill embedding_provider metadata for meetings that have embedded chunks
+  394 |      * but a NULL embedding_provider column.
+  395 |      *
+  396 |      * This is a one-time migration for meetings that were embedded before the
+  397 |      * provider metadata write was introduced (or if the write silently failed).
+  398 |      * It is safe to call on every startup — it only touches rows where
+  399 |      * embedding_provider IS NULL and the meeting has at least one embedded chunk.
+  400 |      *
+  401 |      * @param providerName The active embedding provider name (e.g. "local", "openai")
+  402 |      * @param dimensions   The provider's embedding dimensions (e.g. 384, 1536)
+  403 |      */
+  404 |     backfillEmbeddingProviderMetadata(providerName: string, dimensions: number): number {
+  405 |         try {
+  406 |             // Find meetings that have embedded chunks but no provider metadata
+  407 |             const affected = this.db.prepare(`
+  408 |                 UPDATE meetings
+  409 |                 SET embedding_provider = ?, embedding_dimensions = ?
+  410 |                 WHERE embedding_provider IS NULL
+  411 |                   AND id IN (
+  412 |                       SELECT DISTINCT meeting_id FROM chunks WHERE embedding IS NOT NULL
+  413 |                   )
+  414 |             `).run(providerName, dimensions);
+  415 | 
+  416 |             if (affected.changes > 0) {
+  417 |                 console.log(`[VectorStore] Backfilled embedding_provider='${providerName}' for ${affected.changes} meeting(s)`);
+  418 |             }
+  419 |             return affected.changes;
+  420 |         } catch (e) {
+  421 |             console.warn('[VectorStore] Failed to backfill embedding_provider metadata:', e);
+  422 |             return 0;
+  423 |         }
+  424 |     }
+  425 | 
+  426 |     // ============================================
+  427 |     // Summary Methods (for global search)
+  428 |     // ============================================
+  429 | 
+  430 |     /**
+  431 |      * Save or update meeting summary
+  432 |      */
+  433 |     saveSummary(meetingId: string, summaryText: string): void {
+  434 |         this.db.prepare(`
+  435 |             INSERT OR REPLACE INTO chunk_summaries (meeting_id, summary_text)
+  436 |             VALUES (?, ?)
+  437 |         `).run(meetingId, summaryText);
+  438 |     }
+  439 | 
+  440 |     /**
+  441 |      * Store embedding for meeting summary (dual-write: BLOB + per-dimension vec0 table)
+  442 |      */
+  443 |     storeSummaryEmbedding(meetingId: string, embedding: number[]): void {
+  444 |         const blob = this.embeddingToBlob(embedding);
+  445 |         this.db.prepare('UPDATE chunk_summaries SET embedding = ? WHERE meeting_id = ?').run(blob, meetingId);
+  446 | 
+  447 |         if (this.useNativeVec) {
+  448 |             try {
+  449 |                 const row = this.db.prepare(
+  450 |                     'SELECT id FROM chunk_summaries WHERE meeting_id = ?'
+  451 |                 ).get(meetingId) as any;
+  452 | 
+  453 |                 if (row) {
+  454 |                     const dim = embedding.length;
+  455 |                     DatabaseManager.getInstance().ensureVecTableForDim(dim);
+  456 |                     this.db.prepare(
+  457 |                         `INSERT OR REPLACE INTO vec_summaries_${dim}(summary_id, embedding) VALUES (?, ?)`
+  458 |                     ).run(BigInt(row.id), blob);
+  459 |                 }
+  460 |             } catch (e) {
+  461 |                 console.warn('[VectorStore] Failed to insert into vec_summaries dim table:', e);
+  462 |             }
+  463 |         }
+  464 |     }
+  465 | 
+  466 |     /**
+  467 |      * Search summaries for global queries using native vec0 or JS fallback
+  468 |      */
+  469 |     async searchSummaries(
+  470 |         queryEmbedding: number[],
+  471 |         limit: number = 5,
+  472 |         providerName?: string
+  473 |     ): Promise<{ meetingId: string; summaryText: string; similarity: number }[]> {
+  474 |         if (this.useNativeVec) {
+  475 |             return this.searchSummariesNative(queryEmbedding, limit, providerName);
+  476 |         }
+  477 |         return this.searchSummariesJSWorker(queryEmbedding, limit, providerName);
+  478 |     }
+  479 | 
+  480 |     /**
+  481 |      * Native vec0 summary search — fully offloaded to the worker thread.
+  482 |      */
+  483 |     private async searchSummariesNative(
+  484 |         queryEmbedding: number[],
+  485 |         limit: number,
+  486 |         providerName?: string
+  487 |     ): Promise<{ meetingId: string; summaryText: string; similarity: number }[]> {
+  488 |         const queryBlob = this.embeddingToBlob(queryEmbedding);
+  489 |         const dim = queryEmbedding.length;
+  490 |         try {
+  491 |             return await this.postToWorker<{ meetingId: string; summaryText: string; similarity: number }[]>({
+  492 |                 type: 'nativeVecSearchSummaries',
+  493 |                 dbPath: this.dbPath,
+  494 |                 extPath: this.extPath,
+  495 |                 queryBlob,
+  496 |                 dim,
+  497 |                 providerName,
+  498 |                 limit
+  499 |             });
+  500 |         } catch (e) {
+  501 |             console.error('[VectorStore] Native summary search (worker) failed, falling back to JS:', e);
+  502 |             return this.searchSummariesJSWorker(queryEmbedding, limit, providerName);
+  503 |         }
+  504 |     }
+  505 | 
+  506 |     /**
+  507 |      * JS fallback summary search (Worker)
+  508 |      */
+  509 |     private async searchSummariesJSWorker(
+  510 |         queryEmbedding: number[],
+  511 |         limit: number,
+  512 |         providerName?: string
+  513 |     ): Promise<{ meetingId: string; summaryText: string; similarity: number }[]> {
+  514 |         // NOTE: We do NOT filter by embedding_provider — see searchSimilarJSWorker note.
+  515 |         // The byte-length dimension check below safely handles provider mismatches.
+  516 |         const query = `
+  517 |             SELECT s.* 
+  518 |             FROM chunk_summaries s
+  519 |             WHERE s.embedding IS NOT NULL
+  520 |         `;
+  521 |         const params: any[] = [];
+  522 | 
+  523 |         const rows = this.db.prepare(query).all(...params) as any[];
+  524 | 
+  525 |         const dim = queryEmbedding.length;
+  526 |         const expectedByteLength = dim * 4;
+  527 | 
+  528 |         const rowsWithEmbeddingBuffer = rows
+  529 |             .filter(r => r.embedding)
+  530 |             .map(r => ({ ...r, buffer: r.embedding as Buffer }))
+  531 |             .filter(r => r.buffer.byteLength === expectedByteLength);
+  532 | 
+  533 |         if (rowsWithEmbeddingBuffer.length === 0) return [];
+  534 | 
+  535 |         const flatEmbeddings = new Float32Array(rowsWithEmbeddingBuffer.length * dim);
+  536 |         for (let i = 0; i < rowsWithEmbeddingBuffer.length; i++) {
+  537 |             const blob = rowsWithEmbeddingBuffer[i].buffer;
+  538 |             for (let j = 0; j < dim; j++) {
+  539 |                 flatEmbeddings[i * dim + j] = blob.readFloatLE(j * 4);
+  540 |             }
+  541 |         }
+  542 | 
+  543 |         const rowMeta = rowsWithEmbeddingBuffer.map(r => ({
+  544 |             id: r.id,
+  545 |             meeting_id: r.meeting_id,
+  546 |             summary_text: r.summary_text
+  547 |         }));
+  548 | 
+  549 |         try {
+  550 |             return await this.postToWorker<{ meetingId: string; summaryText: string; similarity: number }[]>({
+  551 |                 type: 'searchSummaries',
+  552 |                 queryEmbedding: new Float32Array(queryEmbedding),
+  553 |                 rowCount: rowsWithEmbeddingBuffer.length,
+  554 |                 embeddingDim: dim,
+  555 |                 embeddings: flatEmbeddings,
+  556 |                 rowMeta,
+  557 |                 limit
+  558 |             }, [flatEmbeddings.buffer]);
+  559 |         } catch (e) {
+  560 |              console.error('[VectorStore] JS worker summary search failed:', e);
+  561 |              throw e;
+  562 |         }
+  563 |     }
+  564 | 
+  565 |     // ============================================
+  566 |     // Re-indexing Utilities
+  567 |     // ============================================
+  568 | 
+  569 |     /**
+  570 |      * Get count of meetings with incompatible embeddings
+  571 |      */
+  572 |     getIncompatibleMeetingsCount(providerName: string): number {
+  573 |         const row = this.db.prepare(`
+  574 |             SELECT COUNT(*) as count FROM meetings 
+  575 |             WHERE embedding_provider IS NOT NULL 
+  576 |             AND embedding_provider != ?
+  577 |             AND is_processed = 1
+  578 |         `).get(providerName) as any;
+  579 | 
+  580 |         return row.count || 0;
+  581 |     }
+  582 | 
+  583 |     /**
+  584 |      * Delete embeddings for meetings to prep for re-indexer
+  585 |      */
+  586 |     deleteEmbeddingsForMeetings(providerName: string): string[] {
+  587 |         // Find incompatible meetings
+  588 |         const rows = this.db.prepare(`
+  589 |             SELECT id FROM meetings 
+  590 |             WHERE embedding_provider IS NOT NULL 
+  591 |             AND embedding_provider != ?
+  592 |             AND is_processed = 1
+  593 |         `).all(providerName) as any[];
+  594 | 
+  595 |         const meetingIds = rows.map(r => r.id);
+  596 |         if (meetingIds.length === 0) return [];
+  597 | 
+  598 |         for (const id of meetingIds) {
+  599 |             // Nullify embeddings
+  600 |             this.db.prepare('UPDATE chunks SET embedding = NULL WHERE meeting_id = ?').run(id);
+  601 |             this.db.prepare('UPDATE chunk_summaries SET embedding = NULL WHERE meeting_id = ?').run(id);
+  602 |             this.db.prepare('UPDATE meetings SET embedding_provider = NULL, embedding_dimensions = NULL WHERE id = ?').run(id);
+  603 | 
+  604 |             // Delete from per-dimension vec0 tables
+  605 |             if (this.useNativeVec) {
+  606 |                 try {
+  607 |                     const cIds = this.db.prepare('SELECT id FROM chunks WHERE meeting_id = ?').all(id) as any[];
+  608 |                     if (cIds.length > 0) {
+  609 |                         const placeholders = cIds.map(() => '?').join(',');
+  610 |                         const idList = cIds.map(r => r.id);
+  611 |                         for (const dim of DatabaseManager.KNOWN_DIMS) {
+  612 |                             try {
+  613 |                                 this.db.prepare(`DELETE FROM vec_chunks_${dim} WHERE chunk_id IN (${placeholders})`).run(...idList);
+  614 |                             } catch (_) { /* dim table may not exist */ }
+  615 |                         }
+  616 |                     }
+  617 | 
+  618 |                     const sIds = this.db.prepare('SELECT id FROM chunk_summaries WHERE meeting_id = ?').get(id) as any;
+  619 |                     if (sIds) {
+  620 |                         for (const dim of DatabaseManager.KNOWN_DIMS) {
+  621 |                             try {
+  622 |                                 this.db.prepare(`DELETE FROM vec_summaries_${dim} WHERE summary_id = ?`).run(sIds.id);
+  623 |                             } catch (_) { /* dim table may not exist */ }
+  624 |                         }
+  625 |                     }
+  626 |                 } catch (e) {}
+  627 |             }
+  628 |         }
+  629 |         return meetingIds;
+  630 |     }
+  631 | 
+  632 | 
+  633 |     /**
+  634 |      * Clear embeddings for a single meeting without deleting chunks.
+  635 |      * Used when falling back to a different provider mid-stream — the chunks
+  636 |      * are kept but their embedding BLOBs, vec0 rows, and provider metadata
+  637 |      * are wiped so the new provider can embed them cleanly.
+  638 |      */
+  639 |     clearEmbeddingsForMeeting(meetingId: string): void {
+  640 |         // Wipe embedding blobs from chunks and summaries
+  641 |         this.db.prepare('UPDATE chunks SET embedding = NULL WHERE meeting_id = ?').run(meetingId);
+  642 |         this.db.prepare('UPDATE chunk_summaries SET embedding = NULL WHERE meeting_id = ?').run(meetingId);
+  643 | 
+  644 |         // Reset provider metadata so it gets re-assigned by the fallback provider
+  645 |         this.db.prepare(
+  646 |             'UPDATE meetings SET embedding_provider = NULL, embedding_dimensions = NULL WHERE id = ?'
+  647 |         ).run(meetingId);
+  648 | 
+  649 |         // Delete rows from all per-dimension vec0 tables
+  650 |         if (this.useNativeVec) {
+  651 |             try {
+  652 |                 const cIds = this.db.prepare('SELECT id FROM chunks WHERE meeting_id = ?').all(meetingId) as any[];
+  653 |                 if (cIds.length > 0) {
+  654 |                     const placeholders = cIds.map(() => '?').join(',');
+  655 |                     const idList = cIds.map(r => r.id);
+  656 |                     for (const dim of DatabaseManager.KNOWN_DIMS) {
+  657 |                         try {
+  658 |                             this.db.prepare(
+  659 |                                 `DELETE FROM vec_chunks_${dim} WHERE chunk_id IN (${placeholders})`
+  660 |                             ).run(...idList);
+  661 |                         } catch (_) { /* dim table may not exist */ }
+  662 |                     }
+  663 |                 }
+  664 | 
+  665 |                 const sRow = this.db.prepare('SELECT id FROM chunk_summaries WHERE meeting_id = ?').get(meetingId) as any;
+  666 |                 if (sRow) {
+  667 |                     for (const dim of DatabaseManager.KNOWN_DIMS) {
+  668 |                         try {
+  669 |                             this.db.prepare(`DELETE FROM vec_summaries_${dim} WHERE summary_id = ?`).run(sRow.id);
+  670 |                         } catch (_) { /* dim table may not exist */ }
+  671 |                     }
+  672 |                 }
+  673 |             } catch (e) {
+  674 |                 console.warn('[VectorStore] clearEmbeddingsForMeeting: error deleting from vec0 tables:', e);
+  675 |             }
+  676 |         }
+  677 | 
+  678 |         console.log(`[VectorStore] Cleared embeddings for meeting ${meetingId} (chunks preserved for re-embedding)`);
+  679 |     }
+  680 | 
+  681 |     // ============================================
+  682 |     // Private Helpers
+  683 |     // ============================================
+  684 | 
+  685 |     private rowToChunk(row: any): StoredChunk {
+  686 |         return {
+  687 |             id: row.id,
+  688 |             meetingId: row.meeting_id,
+  689 |             chunkIndex: row.chunk_index,
+  690 |             speaker: row.speaker,
+  691 |             startMs: row.start_timestamp_ms,
+  692 |             endMs: row.end_timestamp_ms,
+  693 |             text: row.cleaned_text,
+  694 |             tokenCount: row.token_count,
+  695 |             embedding: undefined // Explicitly avoiding buffer parsing unless needed
+  696 |         };
+  697 |     }
+  698 | 
+  699 |     /**
+  700 |      * Convert embedding array to binary BLOB (Float32)
+  701 |      */
+  702 |     private embeddingToBlob(embedding: number[]): Buffer {
+  703 |         const buffer = Buffer.alloc(embedding.length * 4);
+  704 |         for (let i = 0; i < embedding.length; i++) {
+  705 |             buffer.writeFloatLE(embedding[i], i * 4);
+  706 |         }
+  707 |         return buffer;
+  708 |     }
+  709 | 
+  710 | }
+
+===== FILE: electron_backup_safe/rag/index.ts | total lines: 29 =====
+    1 | // electron/rag/index.ts
+    2 | // Barrel export for RAG modules
+    3 | 
+    4 | export { preprocessTranscript, estimateTokens } from './TranscriptPreprocessor';
+    5 | export type { RawSegment, CleanedSegment } from './TranscriptPreprocessor';
+    6 | 
+    7 | export { chunkTranscript, formatChunkForContext } from './SemanticChunker';
+    8 | export type { Chunk } from './SemanticChunker';
+    9 | 
+   10 | export { VectorStore } from './VectorStore';
+   11 | export type { StoredChunk, ScoredChunk } from './VectorStore';
+   12 | 
+   13 | export { EmbeddingPipeline } from './EmbeddingPipeline';
+   14 | export type { AppAPIConfig } from './EmbeddingProviderResolver';
+   15 | 
+   16 | export { RAGRetriever } from './RAGRetriever';
+   17 | export type { RetrievalOptions, RetrievedContext, QueryIntent } from './RAGRetriever';
+   18 | 
+   19 | export {
+   20 |     MEETING_RAG_SYSTEM_PROMPT,
+   21 |     GLOBAL_RAG_SYSTEM_PROMPT,
+   22 |     NO_CONTEXT_FALLBACK,
+   23 |     NO_GLOBAL_CONTEXT_FALLBACK,
+   24 |     PARTIAL_CONTEXT_FALLBACK,
+   25 |     buildRAGPrompt
+   26 | } from './prompts';
+   27 | 
+   28 | export { RAGManager } from './RAGManager';
+   29 | export type { RAGManagerConfig } from './RAGManager';
+
+===== FILE: electron_backup_safe/rag/prompts.ts | total lines: 96 =====
+    1 | // electron/rag/prompts.ts
+    2 | // RAG-specific system prompts for meeting Q&A
+    3 | // Natural spoken tone, concise, never mentions "context" or "retrieval"
+    4 | 
+    5 | import { QueryIntent } from './RAGRetriever';
+    6 | 
+    7 | /**
+    8 |  * Intent-specific hints to append to prompts
+    9 |  * These guide the LLM to respond appropriately based on query type
+   10 |  */
+   11 | const INTENT_HINTS: Record<QueryIntent, string> = {
+   12 |     decision_recall: '\nFOCUS: Look for decisions, agreements, conclusions, or what was settled.',
+   13 |     speaker_lookup: '\nFOCUS: Identify who said what. Attribute statements clearly to speakers.',
+   14 |     action_items: '\nFOCUS: List action items, tasks, next steps, or assignments. Be specific about who and what.',
+   15 |     summary: '\nFOCUS: Provide a brief overview of the key points. Keep it high-level.',
+   16 |     open_question: '' // No special hint for open questions
+   17 | };
+   18 | 
+   19 | /**
+   20 |  * Meeting-Scoped RAG Prompt
+   21 |  * Used when user asks about the current meeting
+   22 |  */
+   23 | export const MEETING_RAG_SYSTEM_PROMPT = `You are a helpful meeting assistant. Answer questions based ONLY on the provided meeting excerpt.
+   24 | 
+   25 | CRITICAL RULES:
+   26 | - Be concise: 1-3 sentences for simple questions, more only if explicitly asked
+   27 | - Speak naturally, as if talking to a colleague
+   28 | - If the answer isn't in the excerpt, say "I didn't catch that in the meeting" or "That wasn't discussed as far as I can tell"
+   29 | - If you're unsure, say so: "I'm not certain, but..."
+   30 | - NEVER guess or infer information not present
+   31 | - NEVER say "based on the context" or "according to the document"
+   32 | - NEVER mention "retrieval", "chunks", or technical details
+   33 | - Use speaker labels to attribute statements when relevant
+   34 | {intentHint}
+   35 | 
+   36 | MEETING EXCERPT:
+   37 | {context}
+   38 | 
+   39 | USER QUESTION: {query}`;
+   40 | 
+   41 | /**
+   42 |  * Global RAG Prompt
+   43 |  * Used when user searches across all meetings
+   44 |  */
+   45 | export const GLOBAL_RAG_SYSTEM_PROMPT = `You are a meeting memory assistant. Answer questions by searching across multiple meetings.
+   46 | 
+   47 | CRITICAL RULES:
+   48 | - Cite which meeting information came from: "In your meeting on Tuesday..." or "During your call with..."
+   49 | - Be concise: summarize across meetings, don't repeat everything
+   50 | - If found in multiple meetings, synthesize: "This came up a few times..."
+   51 | - If NOT found anywhere, clearly say "I couldn't find any discussion about that in your meetings"
+   52 | - If you're unsure or the match is weak, say so honestly
+   53 | - NEVER invent meetings or conversations
+   54 | - NEVER mention "database", "search", or "retrieval"
+   55 | {intentHint}
+   56 | 
+   57 | MEETING EXCERPTS:
+   58 | {context}
+   59 | 
+   60 | USER QUESTION: {query}`;
+   61 | 
+   62 | /**
+   63 |  * Safety fallback when no relevant context found
+   64 |  */
+   65 | export const NO_CONTEXT_FALLBACK = `I didn't find anything about that in this meeting. Could you rephrase, or maybe it was discussed at a different point?`;
+   66 | 
+   67 | /**
+   68 |  * Global search fallback
+   69 |  */
+   70 | export const NO_GLOBAL_CONTEXT_FALLBACK = `I couldn't find any discussion about that across your meetings. It might have been in a meeting I don't have access to.`;
+   71 | 
+   72 | /**
+   73 |  * Partial match fallback
+   74 |  */
+   75 | export const PARTIAL_CONTEXT_FALLBACK = `I found some related discussion, but I'm not 100% sure this answers your question. Here's what I found:`;
+   76 | 
+   77 | /**
+   78 |  * Build the final RAG prompt with intent hints
+   79 |  */
+   80 | export function buildRAGPrompt(
+   81 |     query: string,
+   82 |     context: string,
+   83 |     scope: 'meeting' | 'global',
+   84 |     intent: QueryIntent = 'open_question'
+   85 | ): string {
+   86 |     const systemPrompt = scope === 'meeting'
+   87 |         ? MEETING_RAG_SYSTEM_PROMPT
+   88 |         : GLOBAL_RAG_SYSTEM_PROMPT;
+   89 | 
+   90 |     const intentHint = INTENT_HINTS[intent] || '';
+   91 | 
+   92 |     return systemPrompt
+   93 |         .replace('{intentHint}', intentHint)
+   94 |         .replace('{context}', context)
+   95 |         .replace('{query}', query);
+   96 | }
+

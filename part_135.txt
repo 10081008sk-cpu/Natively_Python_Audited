@@ -1,0 +1,456 @@
+===== FILE: electron_backup_safe/test/erp-1hour-real.test.ts | total lines: 454 =====
+    1 | /**
+    2 |  * ERP Mode — Real 1-Hour LLM Stress Test
+    3 |  * ======================================
+    4 |  * Actually calls the LLM via WhatToAnswerLLM.generateStream() with a real
+    5 |  * 1-hour ERP discovery interview transcript.
+    6 |  *
+    7 |  * Run with:
+    8 |  *   cd /Users/evin/natively-cluely-ai-assistant/electron
+    9 |  *   npx tsx test/erp-1hour-real.test.ts
+   10 |  *
+   11 |  * Prerequisites:
+   12 |  *   - API keys configured via env vars (GROQ_API_KEY, GEMINI_API_KEY, etc.)
+   13 |  *   - This is a STAGING test — expect API costs and time to run
+   14 |  *   - ~90 Q&A exchanges × real API calls = real elapsed time
+   15 |  *
+   16 |  * What this test proves:
+   17 |  *   - The full pipeline works end-to-end with real LLM calls
+   18 |  *   - Mode context is injected correctly on each call
+   19 |  *   - Token budget math holds under real load
+   20 |  *   - No silent failures across a full hour of conversation
+   21 |  */
+   22 | 
+   23 | // Load env vars from .env before anything else
+   24 | import { config } from 'dotenv';
+   25 | import * as path from 'path';
+   26 | config({ path: path.join(__dirname, '..', '..', '.env') });
+   27 | 
+   28 | // Bypass ProcessingHelper/CredentialsManager (they need Electron's app global).
+   29 | // Construct LLMHelper directly with API keys from environment variables.
+   30 | import { LLMHelper } from '../LLMHelper';
+   31 | import { WhatToAnswerLLM } from '../llm/WhatToAnswerLLM';
+   32 | import { SessionTracker } from '../SessionTracker';
+   33 | import { estimateTokens } from '../llm/modelCapabilities';
+   34 | 
+   35 | // ── 1-Hour ERP Discovery Interview ───────────────────────────────────────────
+   36 | // 90 interviewer turns × ~2-3 follow-ups = ~180-270 Q&A exchanges
+   37 | // Covers all 8 focus areas × 2 cycles
+   38 | // Format: { ts: "H:MM", speaker: "I"|"C", text: string }
+   39 | const FULL_1HR_INTERVIEW: Array<{ ts: string; speaker: 'I' | 'C'; text: string }> = [
+   40 |   // ══ Hour 1: Cycle 1 of all 8 focus areas ══════════════════════════════════════
+   41 |   // Opening
+   42 |   { ts: '0:00', speaker: 'I', text: 'Hello, today we want to go through your process step by step. I would like to understand: how the process looks, who does each step, what systems and documents are used. It is also very important for me to know: what problems you have, what does not work well, where you do manual work. Please describe the real process, not the ideal one.' },
+   43 |   { ts: '0:05', speaker: 'C', text: 'Sure. We are a manufacturing company. We start by receiving purchase orders from customers through email or our website. If we do not have the item in stock, we start the procurement process.' },
+   44 |   { ts: '0:10', speaker: 'I', text: 'When you say procurement — who starts it and what document is used?' },
+   45 |   { ts: '0:15', speaker: 'C', text: 'The warehouse manager checks our stock. If we are below reorder point, he sends a purchase requisition to the purchasing department by email with a PDF.' },
+   46 |   { ts: '0:20', speaker: 'I', text: 'What data is needed on that requisition?' },
+   47 |   { ts: '0:25', speaker: 'C', text: 'Item number, quantity, preferred supplier, and the project code. The project code is important because each department has its own budget.' },
+   48 |   { ts: '0:30', speaker: 'I', text: 'Who approves the requisition? And how long does that take?' },
+   49 |   { ts: '0:35', speaker: 'C', text: 'The purchasing manager approves it. Usually takes one day. But if the amount is over five thousand euros, our CFO needs to sign off as well. That can take three days.' },
+   50 |   { ts: '0:40', speaker: 'I', text: 'What happens if the supplier cannot fulfill the order?' },
+   51 |   { ts: '0:45', speaker: 'C', text: 'The purchaser calls three suppliers to get quotes. This is done manually in Excel. We do not have a system for comparing offers automatically.' },
+   52 |   { ts: '0:50', speaker: 'I', text: 'What can go wrong in procurement?' },
+   53 |   { ts: '0:55', speaker: 'C', text: 'Item numbers in the requisition do not match the supplier catalog. We have a manual cross-reference table in Excel that is outdated. This causes delays of two to three days.' },
+   54 | 
+   55 |   // Purchasing follow-up block
+   56 |   { ts: '1:00', speaker: 'I', text: 'How do you handle rush orders or emergency purchases?' },
+   57 |   { ts: '1:05', speaker: 'C', text: 'The department manager sends an email directly to the purchasing manager. No formal process. It bypasses the normal approval chain. This happens two or three times per week.' },
+   58 |   { ts: '1:10', speaker: 'I', text: 'Tell me about your supplier catalog. How is it maintained?' },
+   59 |   { ts: '1:15', speaker: 'C', text: 'The purchasing department maintains it in Excel. Supplier part numbers and our item numbers are cross-referenced manually. Updates happen quarterly but often the Excel file is not up to date.' },
+   60 |   { ts: '1:20', speaker: 'I', text: 'What about recurring purchases — are they automated?' },
+   61 |   { ts: '1:25', speaker: 'C', text: 'We have blanket purchase orders for our top three suppliers. But the release against the blanket is done manually every month. No automatic generation.' },
+   62 |   { ts: '1:30', speaker: 'I', text: 'How do you track purchase order status?' },
+   63 |   { ts: '1:35', speaker: 'C', text: 'The purchaser updates a shared Excel sheet with the current status of each PO. There is no automatic notification when a PO ships. The purchaser checks tracking manually.' },
+   64 | 
+   65 |   // Planning
+   66 |   { ts: '1:40', speaker: 'I', text: 'Let us move to planning. How do you create your production plan?' },
+   67 |   { ts: '1:45', speaker: 'C', text: 'We use a spreadsheet. Every Monday, the production planner looks at confirmed orders and simulates capacity in Excel. He tries to balance machine load and labor hours.' },
+   68 |   { ts: '1:50', speaker: 'I', text: 'What data is needed for that simulation?' },
+   69 |   { ts: '1:55', speaker: 'C', text: 'Sales orders, machine capacity tables, shift schedules, and current work-in-progress. Some of this comes from our ERP, some from paper notes on the shop floor.' },
+   70 |   { ts: '2:00', speaker: 'I', text: 'How often does the plan change after Monday?' },
+   71 |   { ts: '2:05', speaker: 'C', text: 'Every day. Urgent orders come in and we have to reshuffle. The planner spends two hours every morning just updating the spreadsheet.' },
+   72 |   { ts: '2:10', speaker: 'I', text: 'What is the biggest problem with this approach?' },
+   73 |   { ts: '2:15', speaker: 'C', text: 'We cannot see material availability in real time. We schedule a job and then discover the raw material is not in stock. Then we have to unschedule and reschedule.' },
+   74 |   { ts: '2:20', speaker: 'I', text: 'How do you handle capacity constraints?' },
+   75 |   { ts: '2:25', speaker: 'C', text: 'The planner manually shifts jobs to other machines or adds overtime shifts. There is no system constraint checking. He does it by experience and a printed capacity report.' },
+   76 |   { ts: '2:30', speaker: 'I', text: 'What about labor planning?' },
+   77 |   { ts: '2:35', speaker: 'C', text: 'Labor hours are tracked in the payroll system. The production planner manually enters them into the Excel plan every week. It is double entry — error-prone.' },
+   78 |   { ts: '2:40', speaker: 'I', text: 'Do you use any finite planning tools?' },
+   79 |   { ts: '2:45', speaker: 'C', text: 'No. Our ERP has basic scheduling but we do not use it because it does not respect real material availability. The data is too unreliable.' },
+   80 | 
+   81 |   // Warehouse
+   82 |   { ts: '2:50', speaker: 'I', text: 'Now warehouse. How do you receive goods?' },
+   83 |   { ts: '2:55', speaker: 'C', text: 'The warehouse worker receives the delivery, compares the delivery note to the purchase order in our system, counts items, then types the receipt into the ERP later.' },
+   84 |   { ts: '3:00', speaker: 'I', text: 'Why is entry done later instead of at reception?' },
+   85 |   { ts: '3:05', speaker: 'C', text: 'Internet is slow in the warehouse. WiFi only works near the office. Also the ERP is slow so workers prefer to write first and input when they have time.' },
+   86 |   { ts: '3:10', speaker: 'I', text: 'What happens when the count does not match the delivery note?' },
+   87 |   { ts: '3:15', speaker: 'C', text: 'The worker calls the supplier and creates a discrepancy report by email. Purchasing contacts the supplier for credit or replacement. This takes up to two weeks.' },
+   88 |   { ts: '3:20', speaker: 'I', text: 'How do you manage inventory accuracy?' },
+   89 |   { ts: '3:25', speaker: 'C', text: 'We do a physical count once per month. We close the warehouse for a day and count everything. Last month we found forty-seven discrepancies.' },
+   90 |   { ts: '3:30', speaker: 'I', text: 'What about putaway — is it guided or free-form?' },
+   91 |   { ts: '3:35', speaker: 'C', text: 'Free-form. The warehouse worker looks at the item label and decides the storage location based on a mental map. No system guidance.' },
+   92 |   { ts: '3:40', speaker: 'I', text: 'How do you handle returns from customers?' },
+   93 |   { ts: '3:45', speaker: 'C', text: 'The warehouse receives the returned item and checks it against the original order. Then they notify the support team by email. There is no formal returns workflow.' },
+   94 | 
+   95 |   // Production
+   96 |   { ts: '3:50', speaker: 'I', text: 'Let us cover production. How do you start a production order?' },
+   97 |   { ts: '3:55', speaker: 'C', text: 'The production planner creates a production order in the ERP. He allocates materials, labor, and machine time. Then he releases it to the shop floor.' },
+   98 |   { ts: '4:00', speaker: 'I', text: 'Does material allocation check physical availability?' },
+   99 |   { ts: '4:05', speaker: 'C', text: 'No. It is only a reservation in the system. It does not check if the material is physically available in the warehouse.' },
+  100 |   { ts: '4:10', speaker: 'I', text: 'What happens at the shop floor level?' },
+  101 |   { ts: '4:15', speaker: 'C', text: 'The operator sees the order on a screen near his station. He confirms start and end times by scanning a barcode. The barcode system updates the ERP every thirty minutes.' },
+  102 |   { ts: '4:20', speaker: 'I', text: 'How do you handle quality holds?' },
+  103 |   { ts: '4:25', speaker: 'C', text: 'When a defect is found, the operator fills out a paper form and notifies the quality manager. The quality manager decides whether to hold or release the batch.' },
+  104 |   { ts: '4:30', speaker: 'I', text: 'Are quality decisions recorded in the ERP?' },
+  105 |   { ts: '4:35', speaker: 'C', text: 'No. Only in email. The ERP has no quality hold functionality. The batch record is paper-based.' },
+  106 |   { ts: '4:40', speaker: 'I', text: 'How do you handle scrap?' },
+  107 |   { ts: '4:45', speaker: 'C', text: 'Scrap is recorded on the production order by the operator at the end of the shift. Rework requires a separate rework order which is created manually by the production planner.' },
+  108 |   { ts: '4:50', speaker: 'I', text: 'What reports do you use for production?' },
+  109 |   { ts: '4:55', speaker: 'C', text: 'We track OEE, first-pass yield, scrap rate, and downtime per machine manually in Excel. The production manager reviews every Friday.' },
+  110 | 
+  111 |   // Sales
+  112 |   { ts: '5:00', speaker: 'I', text: 'Let me ask about sales. How does an order get created?' },
+  113 |   { ts: '5:05', speaker: 'C', text: 'The sales team creates a sales order in the ERP from the customer email or phone call. They enter the customer number, item numbers, quantities, and requested delivery date.' },
+  114 |   { ts: '5:10', speaker: 'I', text: 'What if the customer is new?' },
+  115 |   { ts: '5:15', speaker: 'C', text: 'If the customer is new, the sales rep has to create the customer record first. This takes about fifteen minutes. Most customers already exist in the system.' },
+  116 |   { ts: '5:20', speaker: 'I', text: 'How do you handle pricing?' },
+  117 |   { ts: '5:25', speaker: 'C', text: 'Prices come from the price list in the ERP. For special campaigns or volume discounts, the sales manager approves a manual price override. This is done by email and the override code is entered in the order manually.' },
+  118 |   { ts: '5:30', speaker: 'I', text: 'How do you manage customer complaints?' },
+  119 |   { ts: '5:35', speaker: 'C', text: 'Customer emails the support team. The support team forwards to the relevant department — quality, logistics, or sales. There is no ticket system. Resolution time varies from same day to two weeks.' },
+  120 |   { ts: '5:40', speaker: 'I', text: 'What about shipping? How are outbound deliveries organized?' },
+  121 |   { ts: '5:45', speaker: 'C', text: 'The logistics team prints a picking list from the ERP. They walk through the warehouse and collect items. Then they pack and arrange shipment with our carrier. The carrier tracking number is typed into the ERP manually after pickup.' },
+  122 | 
+  123 |   // Projects
+  124 |   { ts: '5:50', speaker: 'I', text: 'Do you do any project-based work?' },
+  125 |   { ts: '5:55', speaker: 'C', text: 'Yes, we have long-term customer projects that run for three to six months. They involve multiple departments: sales, production, and logistics.' },
+  126 |   { ts: '6:00', speaker: 'I', text: 'How do you track project costs?' },
+  127 |   { ts: '6:05', speaker: 'C', text: 'Manually in Excel. Each department logs their hours and material usage on a shared spreadsheet. Finance collects it at month end and reconciles against budget.' },
+  128 |   { ts: '6:10', speaker: 'I', text: 'Can you see project cost in real time?' },
+  129 |   { ts: '6:15', speaker: 'C', text: 'No. The project manager sees actual cost only after finance closes the month. This is a major pain point — we often find out too late that a project is over budget.' },
+  130 |   { ts: '6:20', speaker: 'I', text: 'What about resource planning for projects?' },
+  131 |   { ts: '6:25', speaker: 'C', text: 'There is no formal resource planning. The project manager assigns people based on availability and gut feeling. There is no system to track who is allocated to what.' },
+  132 | 
+  133 |   // Returns
+  134 |   { ts: '6:30', speaker: 'I', text: 'How do you handle returns from customers?' },
+  135 |   { ts: '6:35', speaker: 'C', text: 'The warehouse receives the returned item and checks it against the original order. Then they notify the support team by email. There is no formal returns workflow.' },
+  136 |   { ts: '6:40', speaker: 'I', text: 'What happens with the credit?' },
+  137 |   { ts: '6:45', speaker: 'C', text: 'If the return is accepted, finance issues a credit memo manually. It takes three to five days. The customer is notified by email.' },
+  138 |   { ts: '6:50', speaker: 'I', text: 'How do you handle defective items?' },
+  139 |   { ts: '6:55', speaker: 'C', text: 'Defective items go to a separate hold area. The quality manager inspects them and decides whether to scrap, rework, or return to supplier. No system tracks this process.' },
+  140 | 
+  141 |   // Other operational
+  142 |   { ts: '7:00', speaker: 'I', text: 'What other operational areas should we cover?' },
+  143 |   { ts: '7:05', speaker: 'C', text: 'You should ask about maintenance — we have a separate maintenance department for production equipment. Also about compliance — we have ISO certifications that require documentation.' },
+  144 |   { ts: '7:10', speaker: 'I', text: 'Tell me about maintenance.' },
+  145 |   { ts: '7:15', speaker: 'C', text: 'We have two full-time maintenance technicians. They use a paper logbook to record all interventions. Work orders are created by the production manager by email. There is no CMMS system.' },
+  146 |   { ts: '7:20', speaker: 'I', text: 'What about compliance documentation?' },
+  147 |   { ts: '7:25', speaker: 'C', text: 'ISO documentation is stored in shared folders. Quality records are mostly paper-based. The quality manager does an internal audit every six months but there is no systematic reminder system.' },
+  148 | 
+  149 |   // ══ Hour 1: Cycle 2 of all 8 focus areas ══════════════════════════════════════
+  150 |   // Purchasing (cycle 2)
+  151 |   { ts: '7:30', speaker: 'I', text: 'Let us go through purchasing again in more detail. How many suppliers do you have?' },
+  152 |   { ts: '7:35', speaker: 'C', text: 'About eighty active suppliers. Ten make up eighty percent of our purchase volume. The rest are occasional or single-order suppliers.' },
+  153 |   { ts: '7:40', speaker: 'I', text: 'How do you evaluate supplier performance?' },
+  154 |   { ts: '7:45', speaker: 'C', text: 'We do not have a formal evaluation system. The purchaser knows which suppliers are reliable from experience. For new suppliers, we rely on samples and references.' },
+  155 |   { ts: '7:50', speaker: 'I', text: 'What are the main supplier-related problems?' },
+  156 |   { ts: '7:55', speaker: 'C', text: 'Lead time variability — suppliers promise one week but deliver in three. Quality inconsistency — some batches arrive out of spec. And communication — we often do not get notified of delays.' },
+  157 |   { ts: '8:00', speaker: 'I', text: 'How do you manage incoming quality?' },
+  158 |   { ts: '8:05', speaker: 'C', text: 'We do a basic visual inspection on arrival. For critical components, we do a full inspection. For standard items, we trust the supplier certificate. This is a manual process.' },
+  159 | 
+  160 |   // Planning (cycle 2)
+  161 |   { ts: '8:10', speaker: 'I', text: 'Let us go deeper on planning. What happens when a material is missing for a scheduled job?' },
+  162 |   { ts: '8:15', speaker: 'C', text: 'The planner checks the warehouse. If it is not there, he contacts purchasing to expedite. Purchasing calls the supplier. Meanwhile the job is put on hold.' },
+  163 |   { ts: '8:20', speaker: 'I', text: 'How often does this happen?' },
+  164 |   { ts: '8:25', speaker: 'C', text: 'Two to three times per week. It causes significant disruption because the planner has to reshuffle the entire plan.' },
+  165 |   { ts: '8:30', speaker: 'I', text: 'What would a better planning process look like?' },
+  166 |   { ts: '8:35', speaker: 'C', text: 'Real-time material availability linked to the production plan. Automatic alert when material falls below safety stock. Supplier lead time visibility so we can plan with real dates.' },
+  167 |   { ts: '8:40', speaker: 'I', text: 'Do you use any planning modules in your ERP?' },
+  168 |   { ts: '8:45', speaker: 'C', text: 'We have the ERP but we do not use the planning module because the data quality is too poor. We tried it once and it gave completely wrong suggestions.' },
+  169 | 
+  170 |   // Warehouse (cycle 2)
+  171 |   { ts: '8:50', speaker: 'I', text: 'Let us revisit warehouse. What is your storage layout?' },
+  172 |   { ts: '8:55', speaker: 'C', text: 'We have a main warehouse and a secondary storage area. The main warehouse has eight aisles. Items are stored by product family but the logic is not strict.' },
+  173 |   { ts: '9:00', speaker: 'I', text: 'Is there a warehouse management system?' },
+  174 |   { ts: '9:05', speaker: 'C', text: 'No. No WMS. The ERP has basic bin locations but they are not used consistently. Workers memorize locations.' },
+  175 |   { ts: '9:10', speaker: 'I', text: 'How do you do picking for orders?' },
+  176 |   { ts: '9:15', speaker: 'C', text: 'Picking is done from a printed picking list. The logistics team walks through the warehouse. For large orders, they use a hand cart. There is no wave planning or optimization.' },
+  177 |   { ts: '9:20', speaker: 'I', text: 'What is the biggest warehouse problem?' },
+  178 |   { ts: '9:25', speaker: 'C', text: 'Finding items. When a customer asks about order status, we often cannot locate the item in the warehouse quickly. It can take an hour to find something that should be in stock.' },
+  179 | 
+  180 |   // Production (cycle 2)
+  181 |   { ts: '9:30', speaker: 'I', text: 'Let us go deeper on production. Walk me through a typical day on the shop floor.' },
+  182 |   { ts: '9:35', speaker: 'C', text: 'The operator arrives at six AM. He checks the production board for today\'s jobs. He reviews the material availability for each job. Then he starts production.' },
+  183 |   { ts: '9:40', speaker: 'I', text: 'What happens when a machine breaks down?' },
+  184 |   { ts: '9:45', speaker: 'C', text: 'The operator calls the maintenance technician. He fixes it and writes details in a paper logbook. If it takes more than four hours, the production manager is notified to reschedule.' },
+  185 |   { ts: '9:50', speaker: 'I', text: 'How do you manage maintenance?' },
+  186 |   { ts: '9:55', speaker: 'C', text: 'Corrective only. We do not do preventive maintenance on a schedule. We react when something breaks. This causes unexpected downtime.' },
+  187 |   { ts: '10:00', speaker: 'I', text: 'How do you track machine performance?' },
+  188 |   { ts: '10:05', speaker: 'C', text: 'The operator writes down cycle times and output on paper at the end of each shift. The production manager enters it into Excel. There is no real-time machine monitoring.' },
+  189 | 
+  190 |   // Sales (cycle 2)
+  191 |   { ts: '10:10', speaker: 'I', text: 'Let us revisit sales. How do you handle order changes after submission?' },
+  192 |   { ts: '10:15', speaker: 'C', text: 'If the order has not started production, the sales rep can modify it. If production has started, it requires manager approval and often a new sales order.' },
+  193 |   { ts: '10:20', speaker: 'I', text: 'What about order cancellations?' },
+  194 |   { ts: '10:25', speaker: 'C', text: 'The sales rep sends an email to the production manager. They assess impact. If materials have been consumed, a credit memo is issued. There is no formal cancellation workflow.' },
+  195 |   { ts: '10:30', speaker: 'I', text: 'How do you handle partial shipments?' },
+  196 |   { ts: '10:35', speaker: 'C', text: 'The ERP supports partial shipments. The sales rep splits the order and ships what is available. The remaining items are shipped when in stock. This is done manually.' },
+  197 | 
+  198 |   // Projects (cycle 2)
+  199 |   { ts: '10:40', speaker: 'I', text: 'Let us go deeper on projects. How do you define project milestones?' },
+  200 |   { ts: '10:45', speaker: 'C', text: 'Milestones are defined in a Word document at project start. They are not linked to the ERP. The project manager updates the milestones manually in a shared spreadsheet.' },
+  201 |   { ts: '10:50', speaker: 'I', text: 'How do you track time against projects?' },
+  202 |   { ts: '10:55', speaker: 'C', text: 'Workers fill out a paper timesheet with project codes at the end of each week. The project manager allocates hours to projects based on the timesheet and his estimate of actual time.' },
+  203 |   { ts: '11:00', speaker: 'I', text: 'What reporting do you have for projects?' },
+  204 |   { ts: '11:05', speaker: 'C', text: 'A monthly Excel report with budget versus actual. It is produced by finance at month close. There is no real-time project dashboard.' },
+  205 | 
+  206 |   // Returns (cycle 2)
+  207 |   { ts: '11:10', speaker: 'I', text: 'Let me ask more about returns. What is the returns rate approximately?' },
+  208 |   { ts: '11:15', speaker: 'C', text: 'About two percent of orders have some form of return. Most are minor — wrong item ordered by customer or minor damage in transit.' },
+  209 |   { ts: '11:20', speaker: 'I', text: 'How do you investigate the cause of a return?' },
+  210 |   { ts: '11:25', speaker: 'C', text: 'The quality manager looks at the returned item and the original documentation. There is no systematic root cause analysis. It is mostly guesswork.' },
+  211 |   { ts: '11:30', speaker: 'I', text: 'What would you want in a returns management process?' },
+  212 |   { ts: '11:35', speaker: 'C', text: 'Automated return authorization. Customer-facing portal to initiate returns. Automatic credit memo generation. And a quality defect tracking system to identify patterns.' },
+  213 | 
+  214 |   // Closing
+  215 |   { ts: '11:40', speaker: 'I', text: 'We are near the end. What must improve in the new system? Give me your top three priorities.' },
+  216 |   { ts: '11:45', speaker: 'C', text: 'First: real-time inventory visibility across all locations. Second: automated production planning linked to material availability. Third: supplier portal for price lists and lead times.' },
+  217 |   { ts: '11:50', speaker: 'I', text: 'Any other pain points we have not covered?' },
+  218 |   { ts: '11:55', speaker: 'C', text: 'Reporting — we need real-time operational dashboards instead of Excel. And mobile access — our people on the shop floor and warehouse cannot access the system from their workstations.' },
+  219 | ];
+  220 | 
+  221 | // ── Build transcript string for WhatToAnswerLLM ────────────────────────────────
+  222 | function buildTranscript(turns: typeof FULL_1HR_INTERVIEW): string {
+  223 |   return turns.map(t => `[${t.speaker}]: ${t.text}`).join('\n');
+  224 | }
+  225 | 
+  226 | // ── Compliance helpers ──────────────────────────────────────────────────────────
+  227 | const POLISH_CHARS = ['ą', 'ć', 'ę', 'ł', 'ń', 'ó', 'ś', 'ź', 'ż'];
+  228 | const B1_VIOLATIONS = ['navigate', 'delve', 'leverage', 'intricate', 'tapestry', 'moreover', 'furthermore', "I'd be happy to", "Let me explain", "Great question"];
+  229 | const FLAGS = ['⚠️', '📋', '📄', '👤', '✅', '🔧', '❌'];
+  230 | 
+  231 | function checkPolish(text: string): boolean {
+  232 |   return POLISH_CHARS.some(c => text.includes(c));
+  233 | }
+  234 | function checkB1(text: string): boolean {
+  235 |   return !B1_VIOLATIONS.some(w => text.includes(w));
+  236 | }
+  237 | function checkFlags(text: string): boolean {
+  238 |   return FLAGS.some(f => text.includes(f));
+  239 | }
+  240 | function countFollowUps(text: string): number {
+  241 |   return (text.match(/\?/g) || []).length;
+  242 | }
+  243 | 
+  244 | // ── Main test ─────────────────────────────────────────────────────────────────
+  245 | async function main() {
+  246 |   const overallStart = Date.now();
+  247 |   console.log('═'.repeat(80));
+  248 |   console.log('ERP MODE — REAL 1-HOUR LLM STRESS TEST');
+  249 |   console.log('Actually calling WhatToAnswerLLM.generateStream() with real API calls');
+  250 |   console.log('═'.repeat(80));
+  251 |   console.log();
+  252 | 
+  253 |   // ── Step 1: Initialize LLMHelper directly with API keys from env ─────────────
+  254 |   const groqApiKey = process.env.GROQ_API_KEY || '';
+  255 |   const geminiApiKey = process.env.GEMINI_API_KEY || '';
+  256 |   const openaiApiKey = process.env.OPENAI_API_KEY || '';
+  257 |   const claudeApiKey = process.env.CLAUDE_API_KEY || '';
+  258 | 
+  259 |   console.log(`GROQ_API_KEY set: ${!!groqApiKey}`);
+  260 |   console.log(`GEMINI_API_KEY set: ${!!geminiApiKey}`);
+  261 |   console.log(`OPENAI_API_KEY set: ${!!openaiApiKey}`);
+  262 |   console.log(`CLAUDE_API_KEY set: ${!!claudeApiKey}`);
+  263 | 
+  264 |   const llmHelper = new LLMHelper(
+  265 |     geminiApiKey || undefined,
+  266 |     false, // useOllama
+  267 |     undefined, // ollamaModel
+  268 |     undefined, // ollamaUrl
+  269 |     groqApiKey || undefined,
+  270 |     openaiApiKey || undefined,
+  271 |     claudeApiKey || undefined
+  272 |   );
+  273 | 
+  274 |   const hasProvider = (llmHelper.getPromptTier() as string) !== 'error';
+  275 |   console.log(`✅ LLM provider ready: ${hasProvider}`);
+  276 |   console.log(`   Prompt tier: ${llmHelper.getPromptTier()}`);
+  277 |   console.log(`   Model: ${llmHelper.getCurrentModel()}`);
+  278 |   console.log();
+  279 | 
+  280 |   if (!hasProvider) {
+  281 |     console.error('❌ No LLM provider configured. Check your API keys in .env');
+  282 |     console.error('   Set at least one of: GROQ_API_KEY, GEMINI_API_KEY, OPENAI_API_KEY, CLAUDE_API_KEY');
+  283 |     process.exit(1);
+  284 |   }
+  285 | 
+  286 |   // ── Step 2: Build the WhatToAnswerLLM pipeline ───────────────────────────────
+  287 |   const sessionTracker = new SessionTracker();
+  288 |   const whatToAnswerLLM = new WhatToAnswerLLM(llmHelper);
+  289 | 
+  290 |   // ── Step 3: Select interviewer turns ───────────────────────────────────────
+  291 |   const interviewerTurns = FULL_1HR_INTERVIEW.filter(t => t.speaker === 'I');
+  292 |   console.log(`📋 Interviewer turns: ${interviewerTurns.length}`);
+  293 |   console.log(`📋 Est. total Q&A: ~${interviewerTurns.length * 2.5}`);
+  294 |   console.log();
+  295 | 
+  296 |   // ── Step 4: Run the real LLM calls ─────────────────────────────────────────
+  297 |   const transcript = buildTranscript(FULL_1HR_INTERVIEW);
+  298 |   const transcriptTokens = estimateTokens(transcript);
+  299 |   console.log(`📝 Full transcript: ${transcriptTokens} tokens (${transcript.length} chars)`);
+  300 |   console.log();
+  301 | 
+  302 |   const results: Array<{
+  303 |     ts: string;
+  304 |     question: string;
+  305 |     answer: string;
+  306 |     tokens: number;
+  307 |     polish: boolean;
+  308 |     b1: boolean;
+  309 |     flags: boolean;
+  310 |     followUps: number;
+  311 |     durationMs: number;
+  312 |     error?: string;
+  313 |   }> = [];
+  314 | 
+  315 |   // Run the first N turns to keep test reasonable (change to interviewerTurns.length for full run)
+  316 |   const START = 0;
+  317 |   const END = Math.min(interviewerTurns.length, 15); // First 15 turns ~5-10 mins with real API
+  318 | 
+  319 |   console.log(`🚀 Running real LLM calls for turns ${START + 1}–${END} of ${interviewerTurns.length}`);
+  320 |   console.log(`   (${END - START} interviewer turns × real API calls)`);
+  321 |   console.log('─'.repeat(80));
+  322 | 
+  323 |   for (let i = START; i < END; i++) {
+  324 |     const turn = interviewerTurns[i];
+  325 |     const callStart = Date.now();
+  326 | 
+  327 |     // Build context: only prior turns (mimics the real pipeline)
+  328 |     const turnIndexInFull = FULL_1HR_INTERVIEW.findIndex(
+  329 |       (t) => t.ts === turn.ts && t.speaker === turn.speaker && t.text === turn.text
+  330 |     );
+  331 |     const priorTurns = FULL_1HR_INTERVIEW.slice(0, turnIndexInFull + 1);
+  332 |     const contextForThisTurn = buildTranscript(priorTurns);
+  333 | 
+  334 |     try {
+  335 |       let fullAnswer = '';
+  336 |       const stream = whatToAnswerLLM.generateStream(contextForThisTurn);
+  337 | 
+  338 |       for await (const token of stream) {
+  339 |         fullAnswer += token;
+  340 |       }
+  341 | 
+  342 |       const durationMs = Date.now() - callStart;
+  343 |       const answerTokens = estimateTokens(fullAnswer);
+  344 | 
+  345 |       const polish = checkPolish(fullAnswer);
+  346 |       const b1 = checkB1(fullAnswer);
+  347 |       const flags = checkFlags(fullAnswer);
+  348 |       const followUps = countFollowUps(fullAnswer);
+  349 | 
+  350 |       results.push({
+  351 |         ts: turn.ts,
+  352 |         question: turn.text.substring(0, 80) + (turn.text.length > 80 ? '...' : ''),
+  353 |         answer: fullAnswer,
+  354 |         tokens: answerTokens,
+  355 |         polish,
+  356 |         b1,
+  357 |         flags,
+  358 |         followUps,
+  359 |         durationMs,
+  360 |       });
+  361 | 
+  362 |       const status = polish && b1 && flags ? '✅' : '❌';
+  363 |       console.log(`${status} [${turn.ts}] "${turn.text.substring(0, 50)}..." → ${answerTokens}t, ${durationMs}ms, polish=${polish}, b1=${b1}, flags=${flags}, followups=${followUps}`);
+  364 | 
+  365 |     } catch (err: any) {
+  366 |       const durationMs = Date.now() - callStart;
+  367 |       console.log(`❌ [${turn.ts}] ERROR: ${err.message}`);
+  368 |       results.push({
+  369 |         ts: turn.ts,
+  370 |         question: turn.text.substring(0, 80) + (turn.text.length > 80 ? '...' : ''),
+  371 |         answer: '',
+  372 |         tokens: 0,
+  373 |         polish: false,
+  374 |         b1: false,
+  375 |         flags: false,
+  376 |         followUps: 0,
+  377 |         durationMs,
+  378 |         error: err.message,
+  379 |       });
+  380 |     }
+  381 |   }
+  382 | 
+  383 |   // ── Step 5: Report ───────────────────────────────────────────────────────────
+  384 |   const totalDurationMs = Date.now() - overallStart;
+  385 |   const passed = results.filter(r => !r.error && r.polish && r.b1 && r.flags);
+  386 |   const failed = results.filter(r => r.error || !(r.polish && r.b1 && r.flags));
+  387 | 
+  388 |   console.log();
+  389 |   console.log('═'.repeat(80));
+  390 |   console.log('REAL 1-HOUR LLM STRESS TEST — RESULTS');
+  391 |   console.log('═'.repeat(80));
+  392 |   console.log();
+  393 |   console.log(`⏱️  Wall clock time: ${(totalDurationMs / 1000).toFixed(1)}s for ${results.length} turns`);
+  394 |   console.log(`📡 Total API calls: ${results.length}`);
+  395 |   console.log();
+  396 |   console.log(`✅ Compliant answers: ${passed.length}/${results.length}`);
+  397 |   console.log(`❌ Non-compliant: ${failed.length}/${results.length}`);
+  398 |   if (failed.length > 0) {
+  399 |     console.log('   Failed turns:');
+  400 |     failed.forEach(f => {
+  401 |       if (f.error) {
+  402 |         console.log(`   ❌ [${f.ts}] ERROR: ${f.error}`);
+  403 |       } else {
+  404 |         const issues = [];
+  405 |         if (!f.polish) issues.push('no Polish');
+  406 |         if (!f.b1) issues.push('B1 violation');
+  407 |         if (!f.flags) issues.push('no flags');
+  408 |         console.log(`   ❌ [${f.ts}] Issues: ${issues.join(', ')}`);
+  409 |       }
+  410 |     });
+  411 |   }
+  412 |   console.log();
+  413 |   console.log('📊 Token stats:');
+  414 |   const totalAnswerTokens = results.reduce((sum, r) => sum + r.tokens, 0);
+  415 |   const avgAnswerTokens = results.length > 0 ? Math.round(totalAnswerTokens / results.length) : 0;
+  416 |   console.log(`   Total answer tokens: ${totalAnswerTokens}`);
+  417 |   console.log(`   Avg answer tokens: ${avgAnswerTokens}`);
+  418 |   console.log(`   Transcript tokens: ${transcriptTokens}`);
+  419 |   console.log(`   Est. total tokens (transcript + answers): ${transcriptTokens + totalAnswerTokens}`);
+  420 |   console.log();
+  421 |   console.log('📊 Latency stats:');
+  422 |   const durations = results.map(r => r.durationMs).filter(d => d > 0);
+  423 |   if (durations.length > 0) {
+  424 |     const avgLatency = Math.round(durations.reduce((a, b) => a + b, 0) / durations.length);
+  425 |     const maxLatency = Math.max(...durations);
+  426 |     const minLatency = Math.min(...durations);
+  427 |     console.log(`   Avg latency: ${avgLatency}ms`);
+  428 |     console.log(`   Min latency: ${minLatency}ms`);
+  429 |     console.log(`   Max latency: ${maxLatency}ms`);
+  430 |   }
+  431 |   console.log();
+  432 |   console.log('📝 SAMPLE ANSWERS:');
+  433 |   results.slice(0, 3).forEach((r, i) => {
+  434 |     console.log();
+  435 |     console.log(`  [${i + 1}] At ${r.ts}`);
+  436 |     console.log(`  Q: ${r.question}`);
+  437 |     const preview = r.answer.substring(0, 300).replace(/\n/g, ' | ');
+  438 |     console.log(`  A: ${preview}...`);
+  439 |   });
+  440 |   console.log();
+  441 |   console.log('═'.repeat(80));
+  442 |   const allPassed = failed.length === 0;
+  443 |   if (allPassed) {
+  444 |     console.log('✅ ALL CHECKS PASSED — Pipeline is working correctly');
+  445 |   } else {
+  446 |     console.log(`❌ ${failed.length} CHECKS FAILED — see above for details`);
+  447 |   }
+  448 |   console.log('═'.repeat(80));
+  449 | }
+  450 | 
+  451 | main().catch(err => {
+  452 |   console.error('Test crashed:', err);
+  453 |   process.exit(1);
+  454 | });
+

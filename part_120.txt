@@ -1,0 +1,1442 @@
+===== FILE: electron_backup_safe/audio/whisper/inferenceConfig.ts | total lines: 92 =====
+    1 | /**
+    2 |  * Resolves the optimal ONNX Runtime execution providers and per-module
+    3 |  * quantization (dtype) strategy for the current platform at runtime.
+    4 |  *
+    5 |  * Per-module dtype is the documented Whisper-safe configuration: keep the
+    6 |  * encoder at fp32 (Whisper's encoder is extremely sensitive to quantization
+    7 |  * — known to degrade WER several percentage points when run at int8) while
+    8 |  * quantizing the decoder to q8 (decoder is token-level, much more robust to
+    9 |  * quantization and dominates inference time, so the speedup is large).
+   10 |  *
+   11 |  * Apple Silicon (CoreML) is the exception — the ONNX Runtime CoreML EP has
+   12 |  * limited operator coverage for pre-quantized ONNX ops; feeding it fp32
+   13 |  * keeps the entire encoder graph on Metal/ANE instead of falling back to
+   14 |  * CPU per-subgraph. Use uniform fp32 there.
+   15 |  */
+   16 | export interface InferenceConfig {
+   17 |     executionProviders: string[];
+   18 |     // String → single dtype for all ONNX files (e.g. 'fp32', 'q8', 'q4').
+   19 |     // Record  → per-file dtype keyed by ONNX basename without suffix:
+   20 |     //           'encoder_model', 'decoder_model_merged',
+   21 |     //           'decoder_model', 'decoder_with_past_model'.
+   22 |     dtype: string | Record<string, string>;
+   23 | }
+   24 | 
+   25 | /**
+   26 |  * Whisper-safe per-module dtype map. Applies to Whisper, Distil-Whisper, and
+   27 |  * Moonshine — all three use the same encoder/decoder ONNX file naming.
+   28 |  *
+   29 |  *   encoder_model            → fp32  (preserves acoustic encoder accuracy)
+   30 |  *   decoder_model            → q8    (token decoder; quantizing here is the
+   31 |  *   decoder_model_merged     → q8     standard speedup with negligible WER cost)
+   32 |  *   decoder_with_past_model  → q8
+   33 |  *
+   34 |  * The Record acts as a SUPERSET — keys that don't match any of the loaded
+   35 |  * model's actual ONNX files are silently ignored by the loader, so a single
+   36 |  * map can serve all three model families (Whisper uses merged decoder,
+   37 |  * Moonshine uses separate decoder + with_past, etc.).
+   38 |  */
+   39 | const WHISPER_SAFE_DTYPE: Record<string, string> = {
+   40 |     encoder_model: 'fp32',
+   41 |     decoder_model: 'q8',
+   42 |     decoder_model_merged: 'q8',
+   43 |     decoder_with_past_model: 'q8',
+   44 | };
+   45 | 
+   46 | /**
+   47 |  * Construct the worker `init` message for a given model. Single source of
+   48 |  * truth — three callers (LocalWhisperSTT.spawnWorker, modelPreloader.preload,
+   49 |  * local-whisper-start-download IPC) all use this so the message shape stays
+   50 |  * consistent. The cacheDir lookup is lazy (avoids importing electron from
+   51 |  * this leaf module).
+   52 |  */
+   53 | export function buildWorkerInitMessage(modelId: string): {
+   54 |     type: 'init';
+   55 |     modelId: string;
+   56 |     cacheDir: string;
+   57 |     executionProviders: string[];
+   58 |     dtype: string | Record<string, string>;
+   59 | } {
+   60 |     // Late require — modelManager imports electron, which isn't available
+   61 |     // when this module is first loaded in some contexts (test harnesses).
+   62 |     const { getModelsDir } = require('./modelManager');
+   63 |     const { executionProviders, dtype } = resolveInferenceConfig();
+   64 |     return {
+   65 |         type: 'init',
+   66 |         modelId,
+   67 |         cacheDir: getModelsDir(),
+   68 |         executionProviders,
+   69 |         dtype,
+   70 |     };
+   71 | }
+   72 | 
+   73 | export function resolveInferenceConfig(): InferenceConfig {
+   74 |     const { platform, arch } = process;
+   75 | 
+   76 |     if (platform === 'darwin' && arch === 'arm64') {
+   77 |         // Apple Silicon — CoreML uses Metal GPU + ANE. Feed it fp32 ONNX
+   78 |         // and let CoreML re-quantize internally; it's tuned for this path.
+   79 |         return { executionProviders: ['coreml', 'cpu'], dtype: 'fp32' };
+   80 |     }
+   81 | 
+   82 |     if (platform === 'win32') {
+   83 |         // Windows — DirectML over NVIDIA / AMD / Intel GPUs. Per-module dtype
+   84 |         // gives best accuracy/speed tradeoff for the larger Whisper/Distil
+   85 |         // checkpoints; DirectML handles mixed precision via session options.
+   86 |         return { executionProviders: ['dml', 'cpu'], dtype: WHISPER_SAFE_DTYPE };
+   87 |     }
+   88 | 
+   89 |     // Intel Mac, Linux, unknown — CPU. Per-module gives a real speedup on
+   90 |     // decoder-heavy inference without sacrificing encoder accuracy.
+   91 |     return { executionProviders: ['cpu'], dtype: WHISPER_SAFE_DTYPE };
+   92 | }
+
+===== FILE: electron_backup_safe/audio/whisper/modelManager.ts | total lines: 184 =====
+    1 | import path from 'path';
+    2 | import fs from 'fs';
+    3 | import type { WhisperModelId, WhisperModelInfo } from './types';
+    4 | 
+    5 | // env is configured lazily via configureTransformersCache()
+    6 | // We import the type only here; the actual require() happens at runtime.
+    7 | 
+    8 | const MODEL_CATALOG: WhisperModelInfo[] = [
+    9 |   // ── Moonshine — streaming-native ASR. ~100× lower latency than Whisper Large v3.
+   10 |   //     Encoder caching + decoder state reuse. English-only. Best choice for live use.
+   11 |   { id: 'onnx-community/moonshine-tiny-ONNX', name: 'Moonshine Tiny',  sizeMb: 26,   speed: 'very-fast', accuracy: 'good',      multilingual: false, status: 'missing', streaming: true },
+   12 |   { id: 'onnx-community/moonshine-base-ONNX', name: 'Moonshine Base',  sizeMb: 60,   speed: 'very-fast', accuracy: 'very-high', multilingual: false, status: 'missing', streaming: true },
+   13 | 
+   14 |   // ── Distil-Whisper — same architecture as Whisper, distilled to 1/2 layers,
+   15 |   //     ~6× faster CPU/GPU at near-equivalent WER. English-only.
+   16 |   { id: 'distil-whisper/distil-small.en',    name: 'Distil Small EN',  sizeMb: 164,  speed: 'very-fast', accuracy: 'high',      multilingual: false, status: 'missing', distilled: true },
+   17 |   { id: 'distil-whisper/distil-medium.en',   name: 'Distil Medium EN', sizeMb: 383,  speed: 'fast',      accuracy: 'very-high', multilingual: false, status: 'missing', distilled: true },
+   18 |   { id: 'distil-whisper/distil-large-v3',    name: 'Distil Large v3',  sizeMb: 731,  speed: 'medium',    accuracy: 'very-high', multilingual: false, status: 'missing', distilled: true },
+   19 |   { id: 'distil-whisper/distil-large-v2',    name: 'Distil Large v2',  sizeMb: 731,  speed: 'medium',    accuracy: 'very-high', multilingual: false, status: 'missing', distilled: true },
+   20 | 
+   21 |   // ── Whisper Large v3 Turbo — 6× faster than Large v3, multilingual.
+   22 |   { id: 'onnx-community/whisper-large-v3-turbo-ONNX', name: 'Whisper Large v3 Turbo', sizeMb: 1031, speed: 'medium', accuracy: 'very-high', multilingual: true, status: 'missing' },
+   23 | 
+   24 |   // ── Standard Whisper
+   25 |   { id: 'Xenova/whisper-tiny.en',    name: 'Tiny English',    sizeMb: 39,   speed: 'very-fast', accuracy: 'decent',   multilingual: false, status: 'missing' },
+   26 |   { id: 'Xenova/whisper-tiny',       name: 'Tiny Multilingual', sizeMb: 74, speed: 'very-fast', accuracy: 'decent',   multilingual: true,  status: 'missing' },
+   27 |   { id: 'Xenova/whisper-base.en',    name: 'Base English',    sizeMb: 142,  speed: 'fast',      accuracy: 'good',     multilingual: false, status: 'missing' },
+   28 |   { id: 'Xenova/whisper-base',       name: 'Base Multilingual', sizeMb: 145, speed: 'fast',     accuracy: 'good',     multilingual: true,  status: 'missing' },
+   29 |   { id: 'Xenova/whisper-small.en',   name: 'Small English',   sizeMb: 244,  speed: 'medium',    accuracy: 'high',     multilingual: false, status: 'missing' },
+   30 |   { id: 'Xenova/whisper-small',      name: 'Small Multilingual', sizeMb: 466, speed: 'medium',  accuracy: 'high',     multilingual: true,  status: 'missing' },
+   31 |   { id: 'Xenova/whisper-medium.en',  name: 'Medium English',  sizeMb: 1500, speed: 'slow',      accuracy: 'very-high', multilingual: false, status: 'missing', requiresAppleSilicon: true },
+   32 |   { id: 'Xenova/whisper-medium',     name: 'Medium Multilingual', sizeMb: 1530, speed: 'slow',  accuracy: 'very-high', multilingual: true,  status: 'missing', requiresAppleSilicon: true },
+   33 | ];
+   34 | 
+   35 | /**
+   36 |  * Returns the directory where Whisper models are stored.
+   37 |  * Uses electron app.getPath('userData') so models persist across updates.
+   38 |  */
+   39 | export function getModelsDir(): string {
+   40 |   // Use require to avoid issues with circular imports / early init
+   41 |   const { app } = require('electron');
+   42 |   return path.join(app.getPath('userData'), 'whisper-models');
+   43 | }
+   44 | 
+   45 | /**
+   46 |  * Configures @huggingface/transformers to use our custom cache directory
+   47 |  * so models are stored in the user's data directory, not node_modules.
+   48 |  */
+   49 | export function configureTransformersCache(): void {
+   50 |   // Workers configure env.cacheDir themselves via msg.cacheDir.
+   51 |   // This main-thread call is a fire-and-forget best-effort so any code that
+   52 |   // runs transformers directly (outside a worker) also picks up the right cache.
+   53 |   // @huggingface/transformers is ESM-only; use new Function to avoid TypeScript
+   54 |   // rewriting import() → require() in the CommonJS output.
+   55 |   (new Function('return import("@huggingface/transformers")')() as Promise<{ env: any }>)
+   56 |     .then(({ env }) => {
+   57 |       env.cacheDir = getModelsDir();
+   58 |       env.allowRemoteModels = true;
+   59 |       env.localFilesOnly = false;
+   60 |       if (env.backends?.onnx) {
+   61 |         env.backends.onnx.session_options = {
+   62 |           intraOpNumThreads: 2,
+   63 |           interOpNumThreads: 1,
+   64 |           config: {
+   65 |             "session.intra_op.allow_spinning": "0"
+   66 |           }
+   67 |         };
+   68 |       }
+   69 |     })
+   70 |     .catch(() => {});
+   71 | }
+   72 | 
+   73 | /**
+   74 |  * Converts a model ID like 'Xenova/whisper-tiny.en' to its directory under
+   75 |  * the local cache. @huggingface/transformers v3+ uses a FLAT layout when
+   76 |  * `env.cacheDir` is set: `<cacheDir>/<org>/<name>/...` — NOT the HF Hub v2
+   77 |  * convention `models--{org}--{name}/snapshots/{rev}/...`. Earlier code here
+   78 |  * assumed the v2 convention and silently returned isModelCached=false for
+   79 |  * every model, which masked the path bug because the loader doesn't depend
+   80 |  * on this check (it reads files directly via env.cacheDir).
+   81 |  */
+   82 | function modelIdToCacheDir(modelId: WhisperModelId): string {
+   83 |   return modelId; // already in `<org>/<name>` shape
+   84 | }
+   85 | 
+   86 | // Maps `dtype` keyword to the ONNX filename suffix the loader will look for.
+   87 | // Mirrors @huggingface/transformers' DEFAULT_DTYPE_SUFFIX_MAPPING.
+   88 | const DTYPE_SUFFIX: Record<string, string> = {
+   89 |   fp32: '',
+   90 |   fp16: '_fp16',
+   91 |   int8: '_int8',
+   92 |   uint8: '_uint8',
+   93 |   q8: '_quantized',
+   94 |   q4: '_q4',
+   95 |   q4f16: '_q4f16',
+   96 |   bnb4: '_bnb4',
+   97 | };
+   98 | 
+   99 | function dtypeForFile(file: string, dtype: string | Record<string, string>): string {
+  100 |   if (typeof dtype === 'string') return dtype;
+  101 |   return dtype[file] ?? 'fp32'; // matches loader default
+  102 | }
+  103 | 
+  104 | function onnxFilename(basename: string, dt: string): string {
+  105 |   return `${basename}${DTYPE_SUFFIX[dt] ?? ''}.onnx`;
+  106 | }
+  107 | 
+  108 | /**
+  109 |  * Computes the ONNX files that the active dtype will load. Whisper-family
+  110 |  * pipelines accept EITHER the merged decoder OR the (decoder + decoder_with_past)
+  111 |  * pair — so we list both decoder layouts and require either to be complete.
+  112 |  * Moonshine uses the same naming, so this works uniformly.
+  113 |  */
+  114 | function expectedOnnxFiles(dtype: string | Record<string, string>) {
+  115 |   const enc = onnxFilename('encoder_model', dtypeForFile('encoder_model', dtype));
+  116 |   const merged = onnxFilename('decoder_model_merged', dtypeForFile('decoder_model_merged', dtype));
+  117 |   const split = [
+  118 |     onnxFilename('decoder_model', dtypeForFile('decoder_model', dtype)),
+  119 |     onnxFilename('decoder_with_past_model', dtypeForFile('decoder_with_past_model', dtype)),
+  120 |   ];
+  121 |   return { encoder: enc, decoderOptions: [[merged], split] };
+  122 | }
+  123 | 
+  124 | /**
+  125 |  * Returns true when the cache contains the ONNX files the active dtype will
+  126 |  * actually load. When `dtype` is omitted (legacy callers), falls back to a
+  127 |  * directory-non-empty check — preserves the previous contract.
+  128 |  *
+  129 |  * This guards against the "available in panel but downloads mid-recording"
+  130 |  * regression: a v2-cached model has only `_quantized.onnx` files, while the
+  131 |  * new dtype config (Apple Silicon = fp32 encoder, mixed elsewhere) requires
+  132 |  * a different filename. Without this check the loader silently fetches the
+  133 |  * missing variant on first use, blocking start() for 30–90s.
+  134 |  */
+  135 | export function isModelCached(modelId: WhisperModelId, dtype?: string | Record<string, string>): boolean {
+  136 |   const cacheDir = getModelsDir();
+  137 |   const modelDir = path.join(cacheDir, modelIdToCacheDir(modelId));
+  138 |   if (!fs.existsSync(modelDir)) return false;
+  139 | 
+  140 |   if (!dtype) {
+  141 |     try { return fs.readdirSync(modelDir).length > 0; } catch { return false; }
+  142 |   }
+  143 | 
+  144 |   const onnxDir = path.join(modelDir, 'onnx');
+  145 |   if (!fs.existsSync(onnxDir)) return false;
+  146 | 
+  147 |   const { encoder, decoderOptions } = expectedOnnxFiles(dtype);
+  148 |   if (!fs.existsSync(path.join(onnxDir, encoder))) return false;
+  149 |   return decoderOptions.some(opt => opt.every(f => fs.existsSync(path.join(onnxDir, f))));
+  150 | }
+  151 | 
+  152 | /**
+  153 |  * Returns the full catalog with live status based on the filesystem.
+  154 |  * Status reflects whether the files for the platform's active dtype are
+  155 |  * cached — not just "any file in the directory".
+  156 |  */
+  157 | export function getAvailableModels(): WhisperModelInfo[] {
+  158 |   // Resolve the active dtype lazily — avoids importing inferenceConfig at
+  159 |   // module top (which would break the modelPreloader → modelManager require
+  160 |   // chain on platforms where process info isn't yet available).
+  161 |   let dtype: string | Record<string, string> | undefined;
+  162 |   try {
+  163 |     const { resolveInferenceConfig } = require('./inferenceConfig');
+  164 |     dtype = resolveInferenceConfig().dtype;
+  165 |   } catch {
+  166 |     dtype = undefined; // fall back to legacy directory-non-empty check
+  167 |   }
+  168 |   return MODEL_CATALOG.map(m => ({
+  169 |     ...m,
+  170 |     status: isModelCached(m.id, dtype) ? 'available' : 'missing',
+  171 |   }));
+  172 | }
+  173 | 
+  174 | /**
+  175 |  * Deletes a downloaded model from the cache directory.
+  176 |  */
+  177 | export function deleteModel(modelId: WhisperModelId): void {
+  178 |   const cacheDir = getModelsDir();
+  179 |   const modelDir = path.join(cacheDir, modelIdToCacheDir(modelId));
+  180 |   if (fs.existsSync(modelDir)) {
+  181 |     fs.rmSync(modelDir, { recursive: true, force: true });
+  182 |     console.log(`[modelManager] Deleted model: ${modelId}`);
+  183 |   }
+  184 | }
+
+===== FILE: electron_backup_safe/audio/whisper/modelPreloader.ts | total lines: 120 =====
+    1 | /**
+    2 |  * ModelPreloader — keeps one warm Whisper worker alive in the background
+    3 |  * so the first recording session starts instantly instead of waiting 2–5s
+    4 |  * for the model to load off disk into ONNX Runtime.
+    5 |  *
+    6 |  * Usage pattern:
+    7 |  *   1. Call preload(modelId) when the app launches or when local-whisper is selected.
+    8 |  *   2. When LocalWhisperSTT.start() fires, call takeWarmWorker(modelId).
+    9 |  *      If a warm worker exists it is handed off (no startup delay).
+   10 |  *      If not, LocalWhisperSTT falls back to spawning its own worker normally.
+   11 |  *
+   12 |  * Only one warm worker is kept alive at a time. The second audio channel
+   13 |  * (interviewer vs user) will spawn a fresh worker, which is acceptable because
+   14 |  * the ONNX model weights file is already in the OS disk-cache after the first
+   15 |  * worker loaded it, making the cold-start much faster than the first load.
+   16 |  */
+   17 | 
+   18 | import { Worker } from 'worker_threads';
+   19 | import path from 'path';
+   20 | import { buildWorkerInitMessage } from './inferenceConfig';
+   21 | import { app } from 'electron';
+   22 | 
+   23 | class ModelPreloader {
+   24 |     private warmWorker: Worker | null = null;
+   25 |     private warmModelId: string | null = null;
+   26 |     private loadingWorker: Worker | null = null;
+   27 |     private pendingModelId: string | null = null;
+   28 |     private loading = false;
+   29 | 
+   30 |     /**
+   31 |      * Warm up a worker for the given model ID.
+   32 |      * Safe to call multiple times — no-ops if already warm or loading for the same model.
+   33 |      * Cancels an in-progress load if a different model is requested.
+   34 |      */
+   35 |     preload(modelId: string): void {
+   36 |         if (this.warmModelId === modelId && this.warmWorker) return;
+   37 |         if (this.pendingModelId === modelId && this.loading) return;
+   38 | 
+   39 |         // Cancel any in-progress load for a different model
+   40 |         if (this.loadingWorker) {
+   41 |             this.loadingWorker.terminate();
+   42 |             this.loadingWorker = null;
+   43 |         }
+   44 |         // Tear down warm worker for a different model
+   45 |         if (this.warmWorker) {
+   46 |             this.warmWorker.terminate();
+   47 |             this.warmWorker = null;
+   48 |             this.warmModelId = null;
+   49 |         }
+   50 | 
+   51 |         this.loading = true;
+   52 |         this.pendingModelId = modelId;
+   53 | 
+   54 |         console.log(`[ModelPreloader] Warming worker for ${modelId}...`);
+   55 | 
+   56 |         // __dirname at runtime = dist-electron/electron/audio/whisper/
+   57 |         const workerPath = app.isPackaged
+   58 |     ? path.join(process.resourcesPath, 'electron', 'whisper', 'whisperWorker.mjs')
+   59 |     : path.join(__dirname, 'whisper', 'whisperWorker.mjs');
+   60 |         const w = new Worker(workerPath);
+   61 |         this.loadingWorker = w;
+   62 | 
+   63 |         w.on('message', (msg: any) => {
+   64 |             if (msg.type === 'ready') {
+   65 |                 console.log(`[ModelPreloader] Worker warm for ${modelId}`);
+   66 |                 this.warmWorker = w;
+   67 |                 this.loadingWorker = null;
+   68 |                 this.warmModelId = modelId;
+   69 |                 this.pendingModelId = null;
+   70 |                 this.loading = false;
+   71 |             } else if (msg.type === 'error') {
+   72 |                 console.warn(`[ModelPreloader] Worker init failed: ${msg.message}`);
+   73 |                 w.terminate();
+   74 |                 this.loadingWorker = null;
+   75 |                 this.pendingModelId = null;
+   76 |                 this.loading = false;
+   77 |             }
+   78 |         });
+   79 | 
+   80 |         w.on('error', (err) => {
+   81 |             console.warn('[ModelPreloader] Worker error:', err.message);
+   82 |             this.loadingWorker = null;
+   83 |             this.pendingModelId = null;
+   84 |             this.loading = false;
+   85 |         });
+   86 | 
+   87 |         w.postMessage(buildWorkerInitMessage(modelId));
+   88 |     }
+   89 | 
+   90 |     /**
+   91 |      * Hand off the warm worker to a caller and clear the cache.
+   92 |      * Returns null if no warm worker is available for that model ID.
+   93 |      */
+   94 |     takeWarmWorker(modelId: string): Worker | null {
+   95 |         if (this.warmModelId === modelId && this.warmWorker) {
+   96 |             const w = this.warmWorker;
+   97 |             this.warmWorker = null;
+   98 |             this.warmModelId = null;
+   99 |             console.log(`[ModelPreloader] Handing off warm worker for ${modelId}`);
+  100 |             return w;
+  101 |         }
+  102 |         return null;
+  103 |     }
+  104 | 
+  105 |     isWarm(modelId: string): boolean {
+  106 |         return this.warmModelId === modelId && this.warmWorker !== null;
+  107 |     }
+  108 | 
+  109 |     terminate(): void {
+  110 |         this.loadingWorker?.terminate();
+  111 |         this.loadingWorker = null;
+  112 |         this.warmWorker?.terminate();
+  113 |         this.warmWorker = null;
+  114 |         this.warmModelId = null;
+  115 |         this.pendingModelId = null;
+  116 |         this.loading = false;
+  117 |     }
+  118 | }
+  119 | 
+  120 | export const modelPreloader = new ModelPreloader();
+
+===== FILE: electron_backup_safe/audio/whisper/types.ts | total lines: 89 =====
+    1 | export type WhisperModelId =
+    2 |   | 'Xenova/whisper-tiny'
+    3 |   | 'Xenova/whisper-tiny.en'
+    4 |   | 'Xenova/whisper-base'
+    5 |   | 'Xenova/whisper-base.en'
+    6 |   | 'Xenova/whisper-small'
+    7 |   | 'Xenova/whisper-small.en'
+    8 |   | 'Xenova/whisper-medium'
+    9 |   | 'Xenova/whisper-medium.en'
+   10 |   // Whisper Large v3 Turbo — 6× faster than Large v3, ~equivalent WER,
+   11 |   // multilingual. ONNX-converted by the onnx-community.
+   12 |   | 'onnx-community/whisper-large-v3-turbo-ONNX'
+   13 |   // Distil-Whisper — same architecture, distilled to 1/2 layers, ~6× faster
+   14 |   // CPU/GPU inference at near-equivalent WER. English-only.
+   15 |   | 'distil-whisper/distil-small.en'
+   16 |   | 'distil-whisper/distil-medium.en'
+   17 |   | 'distil-whisper/distil-large-v2'
+   18 |   | 'distil-whisper/distil-large-v3'
+   19 |   // Moonshine — purpose-built streaming ASR. Encoder caching + decoder state
+   20 |   // reuse → ~100× lower latency than Whisper Large v3 at comparable WER.
+   21 |   // English-only. MIT licensed.
+   22 |   | 'onnx-community/moonshine-tiny-ONNX'
+   23 |   | 'onnx-community/moonshine-base-ONNX';
+   24 | 
+   25 | export type WhisperModelStatus = 'available' | 'missing' | 'downloading' | 'error';
+   26 | 
+   27 | export interface WhisperModelInfo {
+   28 |   id: WhisperModelId;
+   29 |   name: string;
+   30 |   sizeMb: number;
+   31 |   speed: 'very-fast' | 'fast' | 'medium' | 'slow';
+   32 |   accuracy: 'decent' | 'good' | 'high' | 'very-high';
+   33 |   multilingual: boolean;
+   34 |   status: WhisperModelStatus;
+   35 |   downloadProgress?: number;
+   36 |   errorMessage?: string;
+   37 |   requiresAppleSilicon?: boolean;
+   38 |   // Distil-Whisper variants — surface in the UI so users can prefer them
+   39 |   // when they want streaming-comparable latency.
+   40 |   distilled?: boolean;
+   41 |   // Moonshine: streaming-native architecture, ~100× lower perceived latency
+   42 |   // than Whisper. Highest priority recommendation for English live use.
+   43 |   streaming?: boolean;
+   44 | }
+   45 | 
+   46 | export interface WorkerInitMessage {
+   47 |   type: 'init';
+   48 |   modelId: string;
+   49 |   cacheDir: string;
+   50 |   executionProviders?: string[];
+   51 |   // Per-module dtype map (see inferenceConfig.ts). String applies to all
+   52 |   // ONNX files; Record keys are ONNX basenames without `.onnx`.
+   53 |   dtype?: string | Record<string, string>;
+   54 | }
+   55 | export interface WorkerTranscribeMessage {
+   56 |   type: 'transcribe';
+   57 |   taskId: string;
+   58 |   audio: Float32Array;
+   59 |   language: string;
+   60 |   // streaming=true → partial pass on in-progress audio, worker emits 'partial'
+   61 |   //                  with deterministic params (no condition_on_previous_text).
+   62 |   // streaming=false (default) → final pass, emits 'result'.
+   63 |   streaming?: boolean;
+   64 | }
+   65 | /**
+   66 |  * Out-of-band prompt update. Sent only when the host's context string
+   67 |  * actually changes (not on every transcribe), so the prompt text — which
+   68 |  * can be up to ~8KB of chars — doesn't get copied through worker IPC on
+   69 |  * every 1.5s streaming tick. Worker tokenizes once and reuses the IDs for
+   70 |  * all subsequent transcribes until the next setPrompt arrives. Ignored by
+   71 |  * Moonshine (no equivalent decoder mechanism).
+   72 |  */
+   73 | export interface WorkerSetPromptMessage {
+   74 |   type: 'setPrompt';
+   75 |   prompt: string;
+   76 | }
+   77 | export type WorkerInMessage = WorkerInitMessage | WorkerTranscribeMessage | WorkerSetPromptMessage;
+   78 | 
+   79 | export interface WorkerReadyResponse { type: 'ready'; }
+   80 | export interface WorkerResultResponse { type: 'result'; taskId: string; text: string; }
+   81 | export interface WorkerPartialResponse { type: 'partial'; taskId: string; text: string; }
+   82 | export interface WorkerErrorResponse { type: 'error'; taskId?: string; message: string; }
+   83 | export interface WorkerProgressResponse { type: 'progress'; modelId: string; progress: number; }
+   84 | export type WorkerOutMessage =
+   85 |   | WorkerReadyResponse
+   86 |   | WorkerResultResponse
+   87 |   | WorkerPartialResponse
+   88 |   | WorkerErrorResponse
+   89 |   | WorkerProgressResponse;
+
+===== FILE: electron_backup_safe/audio/whisper/vadProcessor.ts | total lines: 214 =====
+    1 | /**
+    2 |  * Energy-based Voice Activity Detection (VAD) at 16 kHz.
+    3 |  *
+    4 |  * Uses 30ms windows (480 samples), RMS threshold 0.008,
+    5 |  * 700ms hangover (~23 frames), 250ms min speech duration (~8 frames),
+    6 |  * and 15000ms max segment duration (force-flush).
+    7 |  */
+    8 | 
+    9 | export interface SpeechSegment {
+   10 |   samples: Float32Array;
+   11 |   durationMs: number;
+   12 | }
+   13 | 
+   14 | const WINDOW_SIZE = 480;       // 30ms at 16kHz
+   15 | const RMS_THRESHOLD = 0.008;
+   16 | const HANGOVER_FRAMES = 10;    // ~300ms — must be shorter than Rust SilenceSuppressor hangover (500ms)
+   17 | const MIN_SPEECH_FRAMES = 4;   // ~120ms minimum to avoid transcribing tiny noise bursts
+   18 | const MAX_SPEECH_MS = 15000;
+   19 | 
+   20 | function rms(samples: Float32Array, start: number, end: number): number {
+   21 |   let sum = 0;
+   22 |   for (let i = start; i < end; i++) {
+   23 |     sum += samples[i] * samples[i];
+   24 |   }
+   25 |   return Math.sqrt(sum / (end - start));
+   26 | }
+   27 | 
+   28 | export class VadProcessor {
+   29 |   private buffer: Float32Array[] = [];
+   30 |   private speechBuffer: Float32Array[] = [];
+   31 |   private hangoverCount = 0;
+   32 |   private inSpeech = false;
+   33 |   private speechFrameCount = 0;
+   34 |   private speechDurationMs = 0;
+   35 |   // Monotonic counter incremented every time a new speech segment opens.
+   36 |   // Allows callers to detect segment transitions even when push() opens-and-
+   37 |   // closes (or closes-and-reopens) within a single buffer — boolean
+   38 |   // edge-detection on isInSpeech() can miss those cases.
+   39 |   private segmentIdCounter = 0;
+   40 | 
+   41 |   push(samples: Float32Array): SpeechSegment[] {
+   42 |     const segments: SpeechSegment[] = [];
+   43 | 
+   44 |     // Prepend any sub-window remainder carried from the previous call
+   45 |     let input = samples;
+   46 |     if (this.buffer.length > 0) {
+   47 |       const totalLen = this.buffer.reduce((acc, f) => acc + f.length, 0) + samples.length;
+   48 |       const merged = new Float32Array(totalLen);
+   49 |       let pos = 0;
+   50 |       for (const f of this.buffer) { merged.set(f, pos); pos += f.length; }
+   51 |       merged.set(samples, pos);
+   52 |       input = merged;
+   53 |       this.buffer = [];
+   54 |     }
+   55 | 
+   56 |     // Process in WINDOW_SIZE chunks
+   57 |     let offset = 0;
+   58 |     while (offset + WINDOW_SIZE <= input.length) {
+   59 |       const window = input.subarray(offset, offset + WINDOW_SIZE);
+   60 |       offset += WINDOW_SIZE;
+   61 | 
+   62 |       const energy = rms(window, 0, window.length);
+   63 |       const isSpeech = energy >= RMS_THRESHOLD;
+   64 | 
+   65 |       if (isSpeech) {
+   66 |         this.hangoverCount = HANGOVER_FRAMES;
+   67 |         if (!this.inSpeech) {
+   68 |           this.inSpeech = true;
+   69 |           this.speechFrameCount = 0;
+   70 |           this.speechDurationMs = 0;
+   71 |           this.speechBuffer = [];
+   72 |           this.segmentIdCounter++;
+   73 |         }
+   74 |       }
+   75 | 
+   76 |       if (this.inSpeech) {
+   77 |         this.speechBuffer.push(window.slice());
+   78 |         this.speechFrameCount++;
+   79 |         this.speechDurationMs += 30;
+   80 | 
+   81 |         if (!isSpeech) {
+   82 |           this.hangoverCount--;
+   83 |         }
+   84 | 
+   85 |         // Force-flush on max duration
+   86 |         if (this.speechDurationMs >= MAX_SPEECH_MS) {
+   87 |           const seg = this.buildSegment();
+   88 |           if (seg) segments.push(seg);
+   89 |           this.resetSpeech();
+   90 |         } else if (this.hangoverCount <= 0) {
+   91 |           // End of speech
+   92 |           if (this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+   93 |             const seg = this.buildSegment();
+   94 |             if (seg) segments.push(seg);
+   95 |           }
+   96 |           this.resetSpeech();
+   97 |         }
+   98 |       }
+   99 |     }
+  100 | 
+  101 |     // Remainder goes into the carry buffer for next call
+  102 |     if (offset < input.length) {
+  103 |       this.buffer.push(input.subarray(offset).slice());
+  104 |     }
+  105 | 
+  106 |     return segments;
+  107 |   }
+  108 | 
+  109 |   /**
+  110 |    * Returns the audio accumulated in the currently-open speech segment
+  111 |    * WITHOUT closing it. Used by the streaming inference loop to run
+  112 |    * partial Whisper passes while the user is still speaking.
+  113 |    * Returns null when no segment is open or the buffer is empty.
+  114 |    *
+  115 |    * IMPORTANT: the returned `samples` Float32Array is freshly allocated
+  116 |    * and OWNED by the caller — they may transfer / mutate it freely. (No
+  117 |    * caching today; if a cache is reintroduced, callers must `.slice()`
+  118 |    * before any postMessage transfer to avoid detaching the cached buffer.)
+  119 |    */
+  120 |   peekOpenSegment(): { samples: Float32Array; durationMs: number } | null {
+  121 |     if (!this.inSpeech || this.speechBuffer.length === 0) return null;
+  122 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  123 |     if (totalLen === 0) return null;
+  124 |     const combined = new Float32Array(totalLen);
+  125 |     let pos = 0;
+  126 |     for (const frame of this.speechBuffer) {
+  127 |       combined.set(frame, pos);
+  128 |       pos += frame.length;
+  129 |     }
+  130 |     return { samples: combined, durationMs: this.speechDurationMs };
+  131 |   }
+  132 | 
+  133 |   /**
+  134 |    * Soft-commit: emits the currently-open segment as a closed segment AND
+  135 |    * carries the last ~SOFT_COMMIT_TAIL_FRAMES (300ms) of audio forward so
+  136 |    * the next segment has acoustic context across the cut. Without the tail
+  137 |    * keep, Whisper's first words on the post-commit segment frequently miss
+  138 |    * because there's no audio overlap and no decoder conditioning.
+  139 |    */
+  140 |   softCommit(): SpeechSegment | null {
+  141 |     if (!this.inSpeech) return null;
+  142 |     const seg = this.buildSegment();
+  143 | 
+  144 |     // Carry forward up to ~300ms of trailing audio (10 frames) into a fresh
+  145 |     // open segment so the post-commit transcript starts with continuity.
+  146 |     const TAIL_FRAMES = Math.min(10, this.speechBuffer.length);
+  147 |     const tail = TAIL_FRAMES > 0 ? this.speechBuffer.slice(-TAIL_FRAMES) : [];
+  148 | 
+  149 |     this.resetSpeech();
+  150 | 
+  151 |     if (tail.length > 0) {
+  152 |       this.inSpeech = true;
+  153 |       this.speechBuffer = tail;
+  154 |       this.speechFrameCount = tail.length;
+  155 |       this.speechDurationMs = tail.length * 30;
+  156 |       this.hangoverCount = HANGOVER_FRAMES;
+  157 |       // Tail-keep starts a NEW logical segment (caller should re-stamp any
+  158 |       // per-segment timers) — bump the id so callers detect the boundary.
+  159 |       this.segmentIdCounter++;
+  160 |     }
+  161 |     return seg;
+  162 |   }
+  163 | 
+  164 |   isInSpeech(): boolean {
+  165 |     return this.inSpeech;
+  166 |   }
+  167 | 
+  168 |   /**
+  169 |    * Monotonic id of the currently-open speech segment. Increments each time
+  170 |    * a new segment opens. Stable while a segment is open; equals the most
+  171 |    * recent open's id immediately after that segment closes (until the next
+  172 |    * one opens). Use this to detect "the open segment is no longer the same
+  173 |    * one we were tracking" without relying on isInSpeech() boolean edges.
+  174 |    */
+  175 |   currentSegmentId(): number {
+  176 |     return this.segmentIdCounter;
+  177 |   }
+  178 | 
+  179 |   flush(): SpeechSegment[] {
+  180 |     const segments: SpeechSegment[] = [];
+  181 |     if (this.inSpeech && this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+  182 |       const seg = this.buildSegment();
+  183 |       if (seg) segments.push(seg);
+  184 |     }
+  185 |     this.resetSpeech();
+  186 |     this.buffer = [];
+  187 |     return segments;
+  188 |   }
+  189 | 
+  190 |   reset(): void {
+  191 |     this.resetSpeech();
+  192 |     this.buffer = [];
+  193 |   }
+  194 | 
+  195 |   private buildSegment(): SpeechSegment | null {
+  196 |     if (this.speechBuffer.length === 0) return null;
+  197 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  198 |     const combined = new Float32Array(totalLen);
+  199 |     let pos = 0;
+  200 |     for (const frame of this.speechBuffer) {
+  201 |       combined.set(frame, pos);
+  202 |       pos += frame.length;
+  203 |     }
+  204 |     return { samples: combined, durationMs: this.speechDurationMs };
+  205 |   }
+  206 | 
+  207 |   private resetSpeech(): void {
+  208 |     this.inSpeech = false;
+  209 |     this.hangoverCount = 0;
+  210 |     this.speechFrameCount = 0;
+  211 |     this.speechDurationMs = 0;
+  212 |     this.speechBuffer = [];
+  213 |   }
+  214 | }
+
+===== FILE: electron_backup_safe/audio/whisper/whisperWorker - Backup.ts | total lines: 302 =====
+    1 | /**
+    2 |  * Node.js Worker Thread for ASR inference via @huggingface/transformers v3+.
+    3 |  *
+    4 |  * Supports two model families:
+    5 |  *   - Whisper (and Distil-Whisper): batch-architected, 30s windows, slow but
+    6 |  *     widely supported and multilingual.
+    7 |  *   - Moonshine: streaming-architected with encoder caching + decoder state
+    8 |  *     reuse, ~100× lower latency than Whisper Large v3 at comparable WER.
+    9 |  *     English-only. Models load in 26–60MB quantized.
+   10 |  *
+   11 |  * @huggingface/transformers is ESM-only. The electron tsconfig compiles to
+   12 |  * CommonJS, which means TypeScript rewrites `import()` to `require()`.
+   13 |  * We bypass this by loading the package through `new Function(...)` so
+   14 |  * the compiler never sees the import expression and Node.js handles it
+   15 |  * natively as a true dynamic ESM import at runtime.
+   16 |  */
+   17 | import { parentPort } from 'worker_threads';
+   18 | 
+   19 | const LANG_MAP: Record<string, string | null> = {
+   20 |   'auto': null,
+   21 |   'en-US': 'english',
+   22 |   'en-GB': 'english',
+   23 |   'fr-FR': 'french',
+   24 |   'de-DE': 'german',
+   25 |   'es-ES': 'spanish',
+   26 |   'ja-JP': 'japanese',
+   27 |   'ko-KR': 'korean',
+   28 |   'zh-CN': 'chinese',
+   29 |   'zh-TW': 'chinese',
+   30 |   'pt-BR': 'portuguese',
+   31 |   'it-IT': 'italian',
+   32 |   'ru-RU': 'russian',
+   33 |   'ar': 'arabic',
+   34 |   'hi-IN': 'hindi',
+   35 | };
+   36 | 
+   37 | let pipe: any = null;
+   38 | let loadedModelId = '';
+   39 | 
+   40 | // Tokenized prompt cache — populated by `setPrompt` messages, reused by
+   41 | // every subsequent transcribe. Cleared on model swap.
+   42 | //
+   43 | // The transcribe message handler must remain serial w.r.t. setPrompt so we
+   44 | // don't read a half-updated cache; the host-side caller (LocalWhisperSTT)
+   45 | // posts setPrompt via the same MessagePort which Node guarantees orders
+   46 | // strictly with transcribe messages. As long as no two transcribe messages
+   47 | // are in flight concurrently (the streamingTaskInFlight guard ensures this),
+   48 | // the cache is consistent.
+   49 | let cachedPromptText = '';
+   50 | let cachedPromptIds: number[] | null = null;
+   51 | 
+   52 | // Moonshine doesn't have Whisper's prompt_ids mechanism. Detect by model id
+   53 | // so we silently skip the prompt parameter for Moonshine variants.
+   54 | const isMoonshineModel = (id: string) => /\/moonshine-/i.test(id);
+   55 | 
+   56 | const PROMPT_TOKEN_CAP = 224; // Whisper's prompt window per generation_whisper.js
+   57 | 
+   58 | async function updatePromptCache(promptText: string): Promise<void> {
+   59 |   const trimmed = (promptText ?? '').trim();
+   60 |   if (!trimmed) {
+   61 |     cachedPromptText = '';
+   62 |     cachedPromptIds = null;
+   63 |     return;
+   64 |   }
+   65 |   if (trimmed === cachedPromptText && cachedPromptIds !== null) return;
+   66 |   if (!pipe?.tokenizer) return; // model not yet loaded
+   67 |   if (isMoonshineModel(loadedModelId)) {
+   68 |     // Skip tokenization entirely for Moonshine — no prompt mechanism.
+   69 |     cachedPromptText = trimmed;
+   70 |     cachedPromptIds = null;
+   71 |     return;
+   72 |   }
+   73 |   try {
+   74 |     // add_special_tokens=false: Whisper inserts <|startofprev|> itself.
+   75 |     const encoded = await pipe.tokenizer(trimmed, { add_special_tokens: false });
+   76 |     const raw = encoded?.input_ids?.tolist?.()?.[0] ?? [];
+   77 |     // Truncate from the END (keep first 224). Session-static biasing prompts
+   78 |     // typically front-load the most important vocabulary (attendee names,
+   79 |     // company/project names, glossary terms), so dropping the tail of less
+   80 |     // important tokens preserves the user's priority order.
+   81 |     cachedPromptIds = raw.slice(0, PROMPT_TOKEN_CAP).map((n: bigint | number) => {
+   82 |       const v = Number(n);
+   83 |       // Whisper vocab is ~50k tokens — well under 2^53 — but if a future
+   84 |       // model ships sentinel ids with high bits set, fail loud rather than
+   85 |       // silently bias on a precision-lost token id.
+   86 |       if (!Number.isSafeInteger(v)) {
+   87 |         throw new Error(`Token id ${n} exceeds Number.MAX_SAFE_INTEGER — cannot use as prompt_id`);
+   88 |       }
+   89 |       return v;
+   90 |     });
+   91 |     cachedPromptText = trimmed;
+   92 |     if (cachedPromptIds.length === 0) {
+   93 |       console.debug('[WhisperWorker] Prompt tokenized to 0 ids — biasing disabled');
+   94 |     }
+   95 |   } catch (e: any) {
+   96 |     console.warn('[WhisperWorker] Prompt tokenization failed:', e.message);
+   97 |     cachedPromptText = '';
+   98 |     cachedPromptIds = null;
+   99 |   }
+  100 | }
+  101 | 
+  102 | // Distil-Whisper checkpoints have NO multilingual decoder. If the user picks
+  103 | // 'auto' or any non-English language, the worker will silently transcribe
+  104 | // non-English audio as phonetic English. Force language='english' so the
+  105 | // behaviour is at least documented and consistent.
+  106 | const ENGLISH_ONLY_MODELS = new Set([
+  107 |   // Moonshine — English-only by design
+  108 |   'onnx-community/moonshine-tiny-ONNX',
+  109 |   'onnx-community/moonshine-base-ONNX',
+  110 |   // Distil-Whisper — English-only checkpoints
+  111 |   'distil-whisper/distil-small.en',
+  112 |   'distil-whisper/distil-medium.en',
+  113 |   'distil-whisper/distil-large-v2',
+  114 |   'distil-whisper/distil-large-v3',
+  115 |   // Whisper .en variants
+  116 |   'Xenova/whisper-tiny.en',
+  117 |   'Xenova/whisper-base.en',
+  118 |   'Xenova/whisper-small.en',
+  119 |   'Xenova/whisper-medium.en',
+  120 | ]);
+  121 | 
+  122 | if (!parentPort) throw new Error('whisperWorker must be run as a Worker thread');
+  123 | 
+  124 | // Loads @huggingface/transformers via a real dynamic import() at runtime.
+  125 | // Using new Function prevents TypeScript from rewriting import() → require()
+  126 | // in the CommonJS output, which would fail because the package is ESM-only.
+  127 | async function loadTransformers(): Promise<{ pipeline: any; env: any }> {
+  128 |   return (new Function('return import("@huggingface/transformers")')()) as any;
+  129 | }
+  130 | 
+  131 | parentPort.on('message', async (msg: any) => {
+  132 |   if (msg.type === 'init') {
+  133 |     // Validate required fields BEFORE entering the try/catch so the error
+  134 |     // surfaces as a structured `error` postMessage rather than an unhandled
+  135 |     // worker throw (which would leave the host's workerReady stuck false).
+  136 |     if (msg.dtype === undefined || msg.dtype === null) {
+  137 |       parentPort!.postMessage({
+  138 |         type: 'error',
+  139 |         message: 'init.dtype is required (use resolveInferenceConfig().dtype)',
+  140 |       });
+  141 |       return;
+  142 |     }
+  143 |     try {
+  144 |       const { pipeline, env } = await loadTransformers();
+  145 | 
+  146 |       env.cacheDir = msg.cacheDir;
+  147 |       env.allowRemoteModels = true;
+  148 | 
+  149 |       // Apply hardware-specific execution providers (CoreML, DirectML, CUDA, CPU)
+  150 |       const providers: string[] = msg.executionProviders ?? ['cpu'];
+  151 |       if (env.backends?.onnx) {
+  152 |         env.backends.onnx.executionProviders = providers;
+  153 |       }
+  154 |       // Per-module dtype: required. @huggingface/transformers v3 no longer
+  155 |       // honors the v2 `quantized: true` flag — must use `dtype` explicitly.
+  156 |       const dtype: string | Record<string, string> = msg.dtype;
+  157 |       // Sort entries for deterministic log output across runs.
+  158 |       const dtypeDesc = typeof dtype === 'string'
+  159 |         ? dtype
+  160 |         : 'mixed:' + Object.entries(dtype).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join(',');
+  161 | 
+  162 |       console.log(`[WhisperWorker] Loading ${msg.modelId} | providers=${providers.join(',')} | dtype=${dtypeDesc}`);
+  163 | 
+  164 |       // HF Transformers fires progress_callback per *file* (encoder, decoder,
+  165 |       // tokenizer, config…). The raw `data.progress` is per-file 0..100, which
+  166 |       // makes a model-level bar bounce around (3 → 2 → 100 → 5 → …) as files
+  167 |       // start, complete, and new ones enter the stream.
+  168 |       //
+  169 |       // Strategy: register every file we ever see in a Map, keep its value
+  170 |       // monotonic per file (0 on initiate, latest pct on progress, 100 on done),
+  171 |       // and report the AVERAGE across the map. Capped at 99 so the bar never
+  172 |       // hits 100 before the IPC 'complete' signal — that boundary is owned by
+  173 |       // the 'ready' message below.
+  174 |       const fileProgress = new Map<string, number>();
+  175 |       let lastPostedPct = 0;
+  176 |       pipe = await pipeline('automatic-speech-recognition', msg.modelId, {
+  177 |         dtype,
+  178 |         progress_callback: (data: any) => {
+  179 |           const key: string | undefined = data.file ?? data.name;
+  180 |           if (!key) return;
+  181 |           let val: number | null = null;
+  182 |           if (data.status === 'initiate' || data.status === 'download' || data.status === 'downloading') {
+  183 |             if (!fileProgress.has(key)) val = 0;
+  184 |           } else if (data.status === 'progress') {
+  185 |             const p = Number(data.progress);
+  186 |             if (!Number.isNaN(p)) val = Math.min(100, Math.max(0, p));
+  187 |           } else if (data.status === 'done') {
+  188 |             val = 100;
+  189 |           } else {
+  190 |             return;
+  191 |           }
+  192 |           if (val !== null) {
+  193 |             const prev = fileProgress.get(key) ?? 0;
+  194 |             // Per-file monotonic: each file's progress only goes up.
+  195 |             fileProgress.set(key, Math.max(prev, val));
+  196 |           }
+  197 |           if (fileProgress.size === 0) return;
+  198 |           let sum = 0;
+  199 |           for (const v of fileProgress.values()) sum += v;
+  200 |           const avg = sum / fileProgress.size;
+  201 |           // Cap at 99 — only the 'ready' completion event sets 100. Floor so
+  202 |           // we don't post 0.7 → 1 → 1 → 1.4 → 2 churn.
+  203 |           const rounded = Math.min(99, Math.floor(avg));
+  204 |           // Cross-file safety net: don't decrease (e.g. when a brand-new file
+  205 |           // joins the map at 0% it shouldn't drag the bar backwards).
+  206 |           const next = Math.max(lastPostedPct, rounded);
+  207 |           if (next === lastPostedPct) return;
+  208 |           lastPostedPct = next;
+  209 |           parentPort!.postMessage({
+  210 |             type: 'progress',
+  211 |             modelId: msg.modelId,
+  212 |             progress: next,
+  213 |           });
+  214 |         },
+  215 |       });
+  216 |       loadedModelId = msg.modelId;
+  217 |       // New model = stale prompt cache (different tokenizer vocab)
+  218 |       cachedPromptText = '';
+  219 |       cachedPromptIds = null;
+  220 | 
+  221 |       parentPort!.postMessage({ type: 'ready' });
+  222 |     } catch (e: any) {
+  223 |       parentPort!.postMessage({
+  224 |         type: 'error',
+  225 |         message: `Failed to load model: ${e.message}`,
+  226 |       });
+  227 |     }
+  228 |   } else if (msg.type === 'setPrompt') {
+  229 |     await updatePromptCache(msg.prompt);
+  230 |   } else if (msg.type === 'transcribe') {
+  231 |     if (!pipe) {
+  232 |       parentPort!.postMessage({ type: 'error', message: 'Model not loaded' });
+  233 |       return;
+  234 |     }
+  235 |     try {
+  236 |       let language: string | null = LANG_MAP[msg.language] ?? null;
+  237 |       const streaming: boolean = !!msg.streaming;
+  238 | 
+  239 |       // English-only checkpoints (Distil-Whisper + .en variants) have no
+  240 |       // multilingual decoder. Force language='english' regardless of the
+  241 |       // user's auto/non-English setting so the model isn't asked to
+  242 |       // transcribe phonetically into the wrong language.
+  243 |       if (ENGLISH_ONLY_MODELS.has(loadedModelId)) {
+  244 |         language = 'english';
+  245 |       }
+  246 | 
+  247 |       // Streaming partial passes use deterministic settings so consecutive
+  248 |       // overlapping windows are stable enough for LocalAgreement-2 to
+  249 |       // converge on a committed prefix. Final passes also disable
+  250 |       // condition_on_previous_text + add Whisper's standard fallback
+  251 |       // thresholds to suppress repetition loops on long segments.
+  252 |       const opts: any = streaming
+  253 |         ? {
+  254 |             sampling_rate: 16000,
+  255 |             task: 'transcribe',
+  256 |             temperature: 0,
+  257 |             // Beam search improves transcription accuracy by exploring multiple
+  258 |             // candidate sequences before committing. beam_size=5 gives a good
+  259 |             // accuracy/speed trade-off for local Whisper inference.
+  260 |             beam_size: 5,
+  261 |             no_speech_threshold: 0.6,
+  262 |             // Whisper's anti-loop check — drops outputs whose token gzip
+  263 |             // ratio exceeds 2.4 (typical of "thank you. thank you. thank
+  264 |             // you..." hallucinations on near-silent windows). Final pass
+  265 |             // uses the same threshold; streaming should match for
+  266 |             // consistency in what reaches the user.
+  267 |             compression_ratio_threshold: 2.4,
+  268 |             condition_on_previous_text: false,
+  269 |             return_timestamps: false,
+  270 |           }
+  271 |         : {
+  272 |             sampling_rate: 16000,
+  273 |             task: 'transcribe',
+  274 |             condition_on_previous_text: false,
+  275 |             beam_size: 5,
+  276 |             compression_ratio_threshold: 2.4,
+  277 |             logprob_threshold: -1.0,
+  278 |             no_speech_threshold: 0.6,
+  279 |           };
+  280 |       if (language) opts.language = language;
+  281 | 
+  282 |       // Use the pre-tokenized prompt cache populated by setPrompt messages.
+  283 |       // Skip for Moonshine (cached IDs are null in that case anyway).
+  284 |       if (cachedPromptIds && cachedPromptIds.length > 0 && !isMoonshineModel(loadedModelId)) {
+  285 |         opts.prompt_ids = cachedPromptIds;
+  286 |       }
+  287 | 
+  288 |       const result = await pipe(msg.audio, opts);
+  289 |       parentPort!.postMessage({
+  290 |         type: streaming ? 'partial' : 'result',
+  291 |         taskId: msg.taskId,
+  292 |         text: result.text ?? '',
+  293 |       });
+  294 |     } catch (e: any) {
+  295 |       parentPort!.postMessage({
+  296 |         type: 'error',
+  297 |         taskId: msg.taskId,
+  298 |         message: `Transcription failed: ${e.message}`,
+  299 |       });
+  300 |     }
+  301 |   }
+  302 | });
+
+===== FILE: electron_backup_safe/audio/whisper/whisperWorker.ts | total lines: 313 =====
+    1 | /**
+    2 |  * Node.js Worker Thread for ASR inference via @huggingface/transformers v3+.
+    3 |  *
+    4 |  * Supports two model families:
+    5 |  *   - Whisper (and Distil-Whisper): batch-architected, 30s windows, slow but
+    6 |  *     widely supported and multilingual.
+    7 |  *   - Moonshine: streaming-architected with encoder caching + decoder state
+    8 |  *     reuse, ~100× lower latency than Whisper Large v3 at comparable WER.
+    9 |  *     English-only. Models load in 26–60MB quantized.
+   10 |  *
+   11 |  * @huggingface/transformers is ESM-only. The electron tsconfig compiles to
+   12 |  * CommonJS, which means TypeScript rewrites `import()` to `require()`.
+   13 |  * We bypass this by loading the package through `new Function(...)` so
+   14 |  * the compiler never sees the import expression and Node.js handles it
+   15 |  * natively as a true dynamic ESM import at runtime.
+   16 |  */
+   17 | import { parentPort } from 'worker_threads';
+   18 | 
+   19 | const LANG_MAP: Record<string, string | null> = {
+   20 |   'auto': null,
+   21 |   'en-US': 'english',
+   22 |   'en-GB': 'english',
+   23 |   'fr-FR': 'french',
+   24 |   'de-DE': 'german',
+   25 |   'es-ES': 'spanish',
+   26 |   'ja-JP': 'japanese',
+   27 |   'ko-KR': 'korean',
+   28 |   'zh-CN': 'chinese',
+   29 |   'zh-TW': 'chinese',
+   30 |   'pt-BR': 'portuguese',
+   31 |   'it-IT': 'italian',
+   32 |   'ru-RU': 'russian',
+   33 |   'ar': 'arabic',
+   34 |   'hi-IN': 'hindi',
+   35 | };
+   36 | 
+   37 | let pipe: any = null;
+   38 | let loadedModelId = '';
+   39 | 
+   40 | // Tokenized prompt cache — populated by `setPrompt` messages, reused by
+   41 | // every subsequent transcribe. Cleared on model swap.
+   42 | //
+   43 | // The transcribe message handler must remain serial w.r.t. setPrompt so we
+   44 | // don't read a half-updated cache; the host-side caller (LocalWhisperSTT)
+   45 | // posts setPrompt via the same MessagePort which Node guarantees orders
+   46 | // strictly with transcribe messages. As long as no two transcribe messages
+   47 | // are in flight concurrently (the streamingTaskInFlight guard ensures this),
+   48 | // the cache is consistent.
+   49 | let cachedPromptText = '';
+   50 | let cachedPromptIds: number[] | null = null;
+   51 | 
+   52 | // Moonshine doesn't have Whisper's prompt_ids mechanism. Detect by model id
+   53 | // so we silently skip the prompt parameter for Moonshine variants.
+   54 | const isMoonshineModel = (id: string) => /\/moonshine-/i.test(id);
+   55 | 
+   56 | const PROMPT_TOKEN_CAP = 224; // Whisper's prompt window per generation_whisper.js
+   57 | 
+   58 | async function updatePromptCache(promptText: string): Promise<void> {
+   59 |   const trimmed = (promptText ?? '').trim();
+   60 |   if (!trimmed) {
+   61 |     cachedPromptText = '';
+   62 |     cachedPromptIds = null;
+   63 |     return;
+   64 |   }
+   65 |   if (trimmed === cachedPromptText && cachedPromptIds !== null) return;
+   66 |   if (!pipe?.tokenizer) return; // model not yet loaded
+   67 |   if (isMoonshineModel(loadedModelId)) {
+   68 |     // Skip tokenization entirely for Moonshine — no prompt mechanism.
+   69 |     cachedPromptText = trimmed;
+   70 |     cachedPromptIds = null;
+   71 |     return;
+   72 |   }
+   73 |   try {
+   74 |     // add_special_tokens=false: Whisper inserts <|startofprev|> itself.
+   75 |     const encoded = await pipe.tokenizer(trimmed, { add_special_tokens: false });
+   76 |     const raw = encoded?.input_ids?.tolist?.()?.[0] ?? [];
+   77 |     // Truncate from the END (keep first 224). Session-static biasing prompts
+   78 |     // typically front-load the most important vocabulary (attendee names,
+   79 |     // company/project names, glossary terms), so dropping the tail of less
+   80 |     // important tokens preserves the user's priority order.
+   81 |     cachedPromptIds = raw.slice(0, PROMPT_TOKEN_CAP).map((n: bigint | number) => {
+   82 |       const v = Number(n);
+   83 |       // Whisper vocab is ~50k tokens — well under 2^53 — but if a future
+   84 |       // model ships sentinel ids with high bits set, fail loud rather than
+   85 |       // silently bias on a precision-lost token id.
+   86 |       if (!Number.isSafeInteger(v)) {
+   87 |         throw new Error(`Token id ${n} exceeds Number.MAX_SAFE_INTEGER — cannot use as prompt_id`);
+   88 |       }
+   89 |       return v;
+   90 |     });
+   91 |     cachedPromptText = trimmed;
+   92 |     if (cachedPromptIds.length === 0) {
+   93 |       console.debug('[WhisperWorker] Prompt tokenized to 0 ids — biasing disabled');
+   94 |     }
+   95 |   } catch (e: any) {
+   96 |     console.warn('[WhisperWorker] Prompt tokenization failed:', e.message);
+   97 |     cachedPromptText = '';
+   98 |     cachedPromptIds = null;
+   99 |   }
+  100 | }
+  101 | 
+  102 | // Distil-Whisper checkpoints have NO multilingual decoder. If the user picks
+  103 | // 'auto' or any non-English language, the worker will silently transcribe
+  104 | // non-English audio as phonetic English. Force language='english' so the
+  105 | // behaviour is at least documented and consistent.
+  106 | const ENGLISH_ONLY_MODELS = new Set([
+  107 |   // Moonshine — English-only by design
+  108 |   'onnx-community/moonshine-tiny-ONNX',
+  109 |   'onnx-community/moonshine-base-ONNX',
+  110 |   // Distil-Whisper — English-only checkpoints
+  111 |   'distil-whisper/distil-small.en',
+  112 |   'distil-whisper/distil-medium.en',
+  113 |   'distil-whisper/distil-large-v2',
+  114 |   'distil-whisper/distil-large-v3',
+  115 |   // Whisper .en variants
+  116 |   'Xenova/whisper-tiny.en',
+  117 |   'Xenova/whisper-base.en',
+  118 |   'Xenova/whisper-small.en',
+  119 |   'Xenova/whisper-medium.en',
+  120 | ]);
+  121 | 
+  122 | if (!parentPort) throw new Error('whisperWorker must be run as a Worker thread');
+  123 | 
+  124 | // Loads @huggingface/transformers via a real dynamic import() at runtime.
+  125 | // Using new Function prevents TypeScript from rewriting import() → require()
+  126 | // in the CommonJS output, which would fail because the package is ESM-only.
+  127 | async function loadTransformers(): Promise<{ pipeline: any; env: any }> {
+  128 |   return (new Function('return import("@huggingface/transformers")')()) as any;
+  129 | }
+  130 | 
+  131 | parentPort.on('message', async (msg: any) => {
+  132 |   if (msg.type === 'init') {
+  133 |     // Validate required fields BEFORE entering the try/catch so the error
+  134 |     // surfaces as a structured `error` postMessage rather than an unhandled
+  135 |     // worker throw (which would leave the host's workerReady stuck false).
+  136 |     if (msg.dtype === undefined || msg.dtype === null) {
+  137 |       parentPort!.postMessage({
+  138 |         type: 'error',
+  139 |         message: 'init.dtype is required (use resolveInferenceConfig().dtype)',
+  140 |       });
+  141 |       return;
+  142 |     }
+  143 |     try {
+  144 |       const { pipeline, env } = await loadTransformers();
+  145 | 
+  146 |       env.cacheDir = msg.cacheDir;
+  147 |       env.allowRemoteModels = true;
+  148 | 
+  149 |       // Apply hardware-specific execution providers (CoreML, DirectML, CUDA, CPU)
+  150 |       const providers: string[] = msg.executionProviders ?? ['cpu'];
+  151 |       if (env.backends?.onnx) {
+  152 |         env.backends.onnx.executionProviders = providers;
+  153 |       }
+  154 |       // Per-module dtype: required. @huggingface/transformers v3 no longer
+  155 |       // honors the v2 `quantized: true` flag — must use `dtype` explicitly.
+  156 |       const dtype: string | Record<string, string> = msg.dtype;
+  157 |       // Sort entries for deterministic log output across runs.
+  158 |       const dtypeDesc = typeof dtype === 'string'
+  159 |         ? dtype
+  160 |         : 'mixed:' + Object.entries(dtype).sort(([a], [b]) => a.localeCompare(b)).map(([k, v]) => `${k}=${v}`).join(',');
+  161 | 
+  162 |       console.log(`[WhisperWorker] Loading ${msg.modelId} | providers=${providers.join(',')} | dtype=${dtypeDesc}`);
+  163 | 
+  164 |       // HF Transformers fires progress_callback per *file* (encoder, decoder,
+  165 |       // tokenizer, config…). The raw `data.progress` is per-file 0..100, which
+  166 |       // makes a model-level bar bounce around (3 → 2 → 100 → 5 → …) as files
+  167 |       // start, complete, and new ones enter the stream.
+  168 |       //
+  169 |       // Strategy: register every file we ever see in a Map, keep its value
+  170 |       // monotonic per file (0 on initiate, latest pct on progress, 100 on done),
+  171 |       // and report the AVERAGE across the map. Capped at 99 so the bar never
+  172 |       // hits 100 before the IPC 'complete' signal — that boundary is owned by
+  173 |       // the 'ready' message below.
+  174 |       const fileProgress = new Map<string, number>();
+  175 |       let lastPostedPct = 0;
+  176 |       pipe = await pipeline('automatic-speech-recognition', msg.modelId, {
+  177 |         dtype,
+  178 |         progress_callback: (data: any) => {
+  179 |           const key: string | undefined = data.file ?? data.name;
+  180 |           if (!key) return;
+  181 |           let val: number | null = null;
+  182 |           if (data.status === 'initiate' || data.status === 'download' || data.status === 'downloading') {
+  183 |             if (!fileProgress.has(key)) val = 0;
+  184 |           } else if (data.status === 'progress') {
+  185 |             const p = Number(data.progress);
+  186 |             if (!Number.isNaN(p)) val = Math.min(100, Math.max(0, p));
+  187 |           } else if (data.status === 'done') {
+  188 |             val = 100;
+  189 |           } else {
+  190 |             return;
+  191 |           }
+  192 |           if (val !== null) {
+  193 |             const prev = fileProgress.get(key) ?? 0;
+  194 |             // Per-file monotonic: each file's progress only goes up.
+  195 |             fileProgress.set(key, Math.max(prev, val));
+  196 |           }
+  197 |           if (fileProgress.size === 0) return;
+  198 |           let sum = 0;
+  199 |           for (const v of fileProgress.values()) sum += v;
+  200 |           const avg = sum / fileProgress.size;
+  201 |           // Cap at 99 — only the 'ready' completion event sets 100. Floor so
+  202 |           // we don't post 0.7 → 1 → 1 → 1.4 → 2 churn.
+  203 |           const rounded = Math.min(99, Math.floor(avg));
+  204 |           // Cross-file safety net: don't decrease (e.g. when a brand-new file
+  205 |           // joins the map at 0% it shouldn't drag the bar backwards).
+  206 |           const next = Math.max(lastPostedPct, rounded);
+  207 |           if (next === lastPostedPct) return;
+  208 |           lastPostedPct = next;
+  209 |           parentPort!.postMessage({
+  210 |             type: 'progress',
+  211 |             modelId: msg.modelId,
+  212 |             progress: next,
+  213 |           });
+  214 |         },
+  215 |       });
+  216 |       loadedModelId = msg.modelId;
+  217 |       // New model = stale prompt cache (different tokenizer vocab)
+  218 |       cachedPromptText = '';
+  219 |       cachedPromptIds = null;
+  220 | 
+  221 |       parentPort!.postMessage({ type: 'ready' });
+  222 |     } catch (e: any) {
+  223 |       parentPort!.postMessage({
+  224 |         type: 'error',
+  225 |         message: `Failed to load model: ${e.message}`,
+  226 |       });
+  227 |     }
+  228 |   } else if (msg.type === 'setPrompt') {
+  229 |     await updatePromptCache(msg.prompt);
+  230 |   } else if (msg.type === 'transcribe') {
+  231 |     if (!pipe) {
+  232 |       parentPort!.postMessage({ type: 'error', message: 'Model not loaded' });
+  233 |       return;
+  234 |     }
+  235 |     try {
+  236 |             // Normalize language input (strip regional variants and map to allowed keys)
+  237 |       let cleanLanguage = typeof msg.language === 'string' ? msg.language.toLowerCase().trim() : 'auto';
+  238 | 
+  239 |       if (cleanLanguage.startsWith('english') || cleanLanguage === 'en-in' || cleanLanguage === 'en-us') {
+  240 |         cleanLanguage = 'english';
+  241 |       } else if (cleanLanguage.startsWith('hindi')) {
+  242 |         cleanLanguage = 'hindi';
+  243 |       } else if (cleanLanguage.startsWith('marathi')) {
+  244 |         cleanLanguage = 'marathi';
+  245 |       }
+  246 | 
+  247 |       // For the Whisper pipeline, `null` means auto-detect. Otherwise pass the language code.
+  248 |       let language: string | null = cleanLanguage === 'auto' ? null : cleanLanguage;
+  249 |       const streaming: boolean = !!msg.streaming;
+  250 | 
+  251 |       // English‑only checkpoints (Distil‑Whisper + .en variants) have no multilingual decoder.
+  252 |       // Force English for those models, regardless of the requested language.
+  253 |       if (ENGLISH_ONLY_MODELS.has(loadedModelId)) {
+  254 |         // The pipeline expects the literal string 'english' for these models.
+  255 |         // Setting `language` to null would trigger an English‑only validation error.
+  256 |         // Hence we directly assign the required value.
+  257 |         (language as any) = 'english';
+  258 |       }
+  259 | 
+  260 |       // Build the options object. `is_multilingual: true` signals the pipeline that
+  261 |       // the model may accept multiple languages, avoiding the default English‑only
+  262 |       // validation path when `language` is null.
+  263 |       const opts: any = streaming
+  264 |         ? {
+  265 |             sampling_rate: 16000,
+  266 |             task: 'transcribe',
+  267 |             temperature: 0,
+  268 |             is_multilingual: true,
+  269 |             language,
+  270 |             beam_size: 5,
+  271 |             no_speech_threshold: 0.6,
+  272 |             compression_ratio_threshold: 2.4,
+  273 |             condition_on_previous_text: false,
+  274 |             return_timestamps: false,
+  275 |           }
+  276 |         : {
+  277 |             sampling_rate: 16000,
+  278 |             task: 'transcribe',
+  279 |             is_multilingual: true,
+  280 |             language,
+  281 |             condition_on_previous_text: false,
+  282 |             beam_size: 5,
+  283 |             compression_ratio_threshold: 2.4,
+  284 |             logprob_threshold: -1.0,
+  285 |             no_speech_threshold: 0.6,
+  286 |           };
+  287 |       // For English‑only models, the pipeline does not accept a task argument.
+  288 |       if (ENGLISH_ONLY_MODELS.has(loadedModelId)) {
+  289 |         delete opts.task;
+  290 |       }
+  291 | 
+  292 |       // Use the pre-tokenized prompt cache populated by setPrompt messages.
+  293 |       // Skip for Moonshine (cached IDs are null in that case anyway).
+  294 |       if (cachedPromptIds && cachedPromptIds.length > 0 && !isMoonshineModel(loadedModelId)) {
+  295 |         opts.prompt_ids = cachedPromptIds;
+  296 |       }
+  297 | 
+  298 |       const result = await pipe(msg.audio, opts);
+  299 |       console.log(`[WhisperWorker Output] Parsed Raw Text Segment: "${result?.text || ''}"`);
+  300 |       parentPort!.postMessage({
+  301 |         type: streaming ? 'partial' : 'result',
+  302 |         taskId: msg.taskId,
+  303 |         text: result.text ?? '',
+  304 |       });
+  305 |     } catch (e: any) {
+  306 |       parentPort!.postMessage({
+  307 |         type: 'error',
+  308 |         taskId: msg.taskId,
+  309 |         message: `Transcription failed: ${e.message}`,
+  310 |       });
+  311 |     }
+  312 |   }
+  313 | });
+
+===== FILE: electron_backup_safe/config/constants.ts | total lines: 15 =====
+    1 | /**
+    2 |  * Sentinel value stored in `nativelyApiKey` while a free trial is active.
+    3 |  *
+    4 |  * The trial token (`natively_trial_…`) is *not* a valid API key, but the
+    5 |  * downstream code (LLMHelper, NativelyProSTT, ipcHandlers) needs to treat
+    6 |  * "trial mode" identically to "key mode" for routing/auto-promotion. We store
+    7 |  * this sentinel in CredentialsManager so the existing `if (nativelyApiKey)`
+    8 |  * branches all light up, then swap the auth header to `x-trial-token` at the
+    9 |  * actual network boundary.
+   10 |  *
+   11 |  * Any place that reads `nativelyApiKey` and forwards it to the network MUST
+   12 |  * compare against TRIAL_SENTINEL_KEY (not the literal '__trial__') so a single
+   13 |  * rename here updates every call site.
+   14 |  */
+   15 | export const TRIAL_SENTINEL_KEY = '__trial__' as const;
+
+===== FILE: electron_backup_safe/config/languages.ts | total lines: 95 =====
+    1 | 
+    2 | export type LanguageOption = {
+    3 |     label: string;
+    4 |     code: string; // Internal key (e.g. 'russian')
+    5 |     bcp47: string; // For Google, Azure (e.g. 'ru-RU')
+    6 |     iso639: string; // For OpenAI, Groq (e.g. 'ru')
+    7 |     group: string; // For UI grouping
+    8 | };
+    9 | 
+   10 | export type EnglishVariant = LanguageOption & {
+   11 |     primary: string;
+   12 |     alternates: string[];
+   13 | };
+   14 | 
+   15 | export const ENGLISH_VARIANTS: Record<string, EnglishVariant> = {
+   16 |     'english-us': {
+   17 |         label: 'United States',
+   18 |         code: 'english-us',
+   19 |         bcp47: 'en-US',
+   20 |         iso639: 'en',
+   21 |         group: 'English',
+   22 |         primary: 'en-US',
+   23 |         alternates: ['en-GB', 'en-IN', 'en-AU', 'en-CA'],
+   24 |     },
+   25 |     'english-uk': {
+   26 |         label: 'United Kingdom',
+   27 |         code: 'english-uk',
+   28 |         bcp47: 'en-GB',
+   29 |         iso639: 'en',
+   30 |         group: 'English',
+   31 |         primary: 'en-GB',
+   32 |         alternates: ['en-US', 'en-IN', 'en-AU', 'en-CA'],
+   33 |     },
+   34 |     'english-in': {
+   35 |         label: 'India',
+   36 |         code: 'english-in',
+   37 |         bcp47: 'en-IN',
+   38 |         iso639: 'en',
+   39 |         group: 'English',
+   40 |         primary: 'en-IN',
+   41 |         alternates: ['en-US', 'en-GB', 'en-AU', 'en-CA'],
+   42 |     },
+   43 |     'english-au': {
+   44 |         label: 'Australia',
+   45 |         code: 'english-au',
+   46 |         bcp47: 'en-AU',
+   47 |         iso639: 'en',
+   48 |         group: 'English',
+   49 |         primary: 'en-AU',
+   50 |         alternates: ['en-US', 'en-GB', 'en-IN', 'en-CA'],
+   51 |     },
+   52 |     'english-ca': {
+   53 |         label: 'Canada',
+   54 |         code: 'english-ca',
+   55 |         bcp47: 'en-CA',
+   56 |         iso639: 'en',
+   57 |         group: 'English',
+   58 |         primary: 'en-CA',
+   59 |         alternates: ['en-US', 'en-GB', 'en-IN', 'en-AU'],
+   60 |     },
+   61 | };
+   62 | 
+   63 | export const RECOGNITION_LANGUAGES: Record<string, LanguageOption> = {
+   64 |     'auto': { label: 'Auto Detect', code: 'auto', bcp47: 'auto', iso639: 'auto', group: 'Auto' },
+   65 |     ...ENGLISH_VARIANTS,
+   66 |     'indonesian': { label: 'Indonesian', code: 'indonesian', bcp47: 'id-ID', iso639: 'id', group: 'Indonesian' },
+   67 |     'russian': { label: 'Russian', code: 'russian', bcp47: 'ru-RU', iso639: 'ru', group: 'Russian' },
+   68 |     'spanish': { label: 'Spanish', code: 'spanish', bcp47: 'es-ES', iso639: 'es', group: 'Spanish' },
+   69 |     'french': { label: 'French', code: 'french', bcp47: 'fr-FR', iso639: 'fr', group: 'French' },
+   70 |     'german': { label: 'German', code: 'german', bcp47: 'de-DE', iso639: 'de', group: 'German' },
+   71 |     'italian': { label: 'Italian', code: 'italian', bcp47: 'it-IT', iso639: 'it', group: 'Italian' },
+   72 |     'portuguese': { label: 'Portuguese', code: 'portuguese', bcp47: 'pt-PT', iso639: 'pt', group: 'Portuguese' },
+   73 |     'japanese': { label: 'Japanese', code: 'japanese', bcp47: 'ja-JP', iso639: 'ja', group: 'Japanese' },
+   74 |     'korean': { label: 'Korean', code: 'korean', bcp47: 'ko-KR', iso639: 'ko', group: 'Korean' },
+   75 |     'chinese': { label: 'Chinese (Simplified)', code: 'chinese', bcp47: 'zh-CN', iso639: 'zh', group: 'Chinese' },
+   76 |     'turkish': { label: 'Turkish', code: 'turkish', bcp47: 'tr-TR', iso639: 'tr', group: 'Turkish' },
+   77 |     'ukrainian': { label: 'Ukrainian', code: 'ukrainian', bcp47: 'uk-UA', iso639: 'uk', group: 'Ukrainian' },
+   78 | };
+   79 | 
+   80 | export const AI_RESPONSE_LANGUAGES = [
+   81 |     { label: 'Auto (Detect)', code: 'auto' },
+   82 |     { label: 'English', code: 'English' },
+   83 |     { label: 'Indonesian', code: 'Indonesian' },
+   84 |     { label: 'Russian', code: 'Russian' },
+   85 |     { label: 'Spanish', code: 'Spanish' },
+   86 |     { label: 'French', code: 'French' },
+   87 |     { label: 'German', code: 'German' },
+   88 |     { label: 'Italian', code: 'Italian' },
+   89 |     { label: 'Portuguese', code: 'Portuguese' },
+   90 |     { label: 'Japanese', code: 'Japanese' },
+   91 |     { label: 'Korean', code: 'Korean' },
+   92 |     { label: 'Chinese', code: 'Chinese' },
+   93 |     { label: 'Turkish', code: 'Turkish' },
+   94 |     { label: 'Ukrainian', code: 'Ukrainian' },
+   95 | ];
+

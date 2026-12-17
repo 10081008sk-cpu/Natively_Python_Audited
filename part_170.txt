@@ -1,0 +1,1803 @@
+===== FILE: src/components/NativelyInterface.tsx | total lines: 1801 =====
+    1 | import React, { useState, useEffect, useRef, useLayoutEffect, useMemo, useCallback, startTransition as reactStartTransition } from 'react';
+    2 | import {
+    3 |     Pencil, MessageSquare, RefreshCw, ArrowRight, HelpCircle, ChevronDown, Lightbulb, Mic, Image, Camera, X, Zap,
+    4 |     SlidersHorizontal, LayoutGrid, Code, Copy, Check, AlertCircle, Trash2, ShieldCheck, Monitor,
+    5 | } from 'lucide-react';
+    6 | import { motion, AnimatePresence, useMotionValue, useTransform, animate } from 'framer-motion';
+    7 | import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+    8 | import { oneLight, vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+    9 | import ReactMarkdown from 'react-markdown';
+   10 | import remarkGfm from 'remark-gfm';
+   11 | import remarkMath from 'remark-math';
+   12 | // @ts-ignore
+   13 | import rehypeKatex from 'rehype-katex';
+   14 | import 'katex/dist/katex.min.css';
+   15 | import TopPill from './ui/TopPill';
+   16 | import WindowControls from './WindowControls';
+   17 | import RollingTranscript from './ui/RollingTranscript';
+   18 | import GlassEffectLayer from './ui/GlassEffectLayer';
+   19 | import ErrorBoundary from './ErrorBoundary';
+   20 | import { NegotiationCoachingCard } from '../premium';
+   21 | import { analytics, detectProviderType } from '../lib/analytics/analytics.service';
+   22 | import { useShortcuts } from '../hooks/useShortcuts';
+   23 | import { useResolvedTheme } from '../hooks/useResolvedTheme';
+   24 | import { getOverlayAppearance, OVERLAY_OPACITY_DEFAULT, getGlassOverlayAppearance } from '../lib/overlayAppearance';
+   25 | import type { MeetingInterfaceTheme } from '../lib/meetingInterfaceTheme';
+   26 | import { getCodexCliModelDisplayName } from '../utils/modelUtils';
+   27 | import { DynamicActionBar } from './dynamic-actions/DynamicActionBar';
+   28 | import type { DynamicActionPayload } from '../types/electron';
+   29 | 
+   30 | /* ───────────────────────── constants & types ───────────────────────── */
+   31 | 
+   32 | const REMARK_PLUGINS = [remarkGfm, remarkMath];
+   33 | const REHYPE_PLUGINS = [rehypeKatex];
+   34 | const W_COLLAPSED = 600;
+   35 | const W_EXPANDED = 780;
+   36 | const SEP = '  ·  ';
+   37 | const SUBTLE = 'overlay-subtle-surface';
+   38 | const SCREENSHOT_ANALYSIS_MODES = ['auto', 'code-review', 'dsa', 'general', 'error'] as const;
+   39 | type ScreenshotAnalysisMode = typeof SCREENSHOT_ANALYSIS_MODES[number];
+   40 | const MODE_LABELS: Record<ScreenshotAnalysisMode, string> = { auto: 'Auto', 'code-review': 'Code Review', dsa: 'DSA', general: 'General', error: 'Error' };
+   41 | const DSA_LANGUAGES = ['Python', 'Java', 'C++', 'JavaScript', 'Go', 'Rust', 'TypeScript', 'C', 'Swift', 'Kotlin'] as const;
+   42 | 
+   43 | type Tone = 'ok' | 'warn' | 'error';
+   44 | type SttState = 'connected' | 'reconnecting' | 'failed';
+   45 | type Shot = { path: string; preview: string };
+   46 | 
+   47 | interface Message {
+   48 |     id: string;
+   49 |     role: 'user' | 'system' | 'interviewer';
+   50 |     text: string;
+   51 |     isStreaming?: boolean;
+   52 |     hasScreenshot?: boolean;
+   53 |     screenshotPreview?: string;
+   54 |     screenshotPath?: string;
+   55 |     isCode?: boolean;
+   56 |     intent?: string;
+   57 |     isNegotiationCoaching?: boolean;
+   58 |     negotiationCoachingData?: {
+   59 |         tacticalNote: string; exactScript: string; showSilenceTimer: boolean; phase: string;
+   60 |         theirOffer: number | null; yourTarget: number | null; currency: string;
+   61 |     };
+   62 |     visionPipelineResult?: any;
+   63 | }
+   64 | 
+   65 | interface NativelyInterfaceProps {
+   66 |     onEndMeeting?: () => void;
+   67 |     overlayOpacity?: number;
+   68 |     interfaceTheme?: MeetingInterfaceTheme;
+   69 | }
+   70 | 
+   71 | const HC_CUSTOM_STYLE = {
+   72 |     margin: 0, borderRadius: 0, fontSize: '13px', lineHeight: '1.6', background: 'transparent', padding: '16px',
+   73 |     fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
+   74 | } as const;
+   75 | 
+   76 | const MODE_PROMPTS: Record<string, (lang: string) => string> = {
+   77 |     'code-review': () => 'Review this code for bugs, performance issues, security vulnerabilities, style improvements, and adherence to best practices. Identify the programming language, explain what the code does, and suggest concrete improvements with code examples.',
+   78 |     dsa: (lang) => `Analyze this DSA (Data Structures & Algorithms) problem. Identify the problem type, input/output format, constraints, edge cases, and the optimal algorithmic approach. Provide a solution in ${lang} with time and space complexity analysis. Walk through the algorithm step by step with a small example.`,
+   79 |     error: () => 'Analyze this error message or debugging screenshot. Identify the error type, root cause, affected components, and provide step-by-step debugging instructions and a concrete fix. Include prevention tips for the future.',
+   80 |     general: () => 'Analyze the attached image comprehensively. If it contains code, identify the language/libraries, describe what the program does, what output it produces, and provide a detailed code analysis covering structure, logic, algorithms, and improvements. If it shows a natural scene, photograph, diagram, UI, text, or any other content, describe everything visible in detail including objects, people, text, colors, layout, and context. Provide a complete, thorough analysis of the image content.',
+   81 | };
+   82 | 
+   83 | const CODING_PROMPT = `You are a coding interview and visual analysis expert. The attached screenshot shows a user's screen.
+   84 | Your job is to analyze the entire screen, intelligently detect the requested programming language or framework, and then process the contents according to the matching scenario.
+   85 | 
+   86 | Perform these steps:
+   87 | 
+   88 | 1. LANGUAGE & FRAMEWORK DETECTION LOGIC:
+   89 |    Analyze the screen layout, text, and code to dynamically classify the target execution language/framework into one of the following:
+   90 |    - Java: Explicitly mentioned in the text (e.g. "Write a solution in Java"), visible in a compiler/IDE dropdown menu, or detected via syntax signatures in code stubs (e.g. 'class', 'public static void main', standard types like 'int[]', 'String', or Java 'import' statements).
+   91 |    - JavaScript: Explicitly mentioned in the text (e.g. "using JavaScript"), visible in a dropdown, or detected via syntax signatures in stubs (e.g. 'let', 'const', 'function', 'module.exports', vanilla DOM methods).
+   92 |    - ReactJS: Explicitly mentioned in the text (e.g. "build a React component"), visible in a dropdown, or detected via syntax signatures in stubs (e.g. 'import React', functional components, JSX syntax like '<div>', hooks like 'useState'/'useEffect', component exports).
+   93 |    - Default: If no coding cues are found, determine if it represents a static graphic or standard image.
+   94 | 
+   95 | 2. EVALUATE SCENARIOS (Based on detected Language/Framework):
+   96 |    Execute the analysis based on which of the following 5 scenarios matches the screen content:
+   97 |    - Scenario 1 (Static Image): If the screen displays a standalone image, graphic, UI design, or non-code visual, describe its contents in detail or explain what the image represents.
+   98 |    - Scenario 2 (Legacy Problem Statement): If a short, standalone coding problem statement is detected, extract the requirements, and generate a complete, optimized solution in the detected language (Java or JavaScript).
+   99 |    - Scenario 3 (Modern Incomplete Functions): If the screen reveals a coding problem statement alongside an interactive IDE layout showing an incomplete function stub or React component structure, parse the required signature exactly, and generate ONLY the missing code logic or JSX needed to complete the function or React component. Do not rewrite the entire pre-existing boilerplate unless necessary to fill in the missing block.
+  100 |    - Scenario 4 (Full-Screen Contextual Scanning): Scan all peripheral sections of the screen (e.g. sidebar constraints, visible test cases, edge cases, input/output limits, console output) to infer hidden constraints or rules specific to the detected language/framework before finalizing.
+  101 |    - Scenario 5 (Dense/Long Context Handling): For complex, dense layouts with long descriptions and large pre-existing code blocks, scan the entire visual viewport context carefully to prevent omitting any constraints or stubs.
+  102 | 
+  103 | 3. OUTPUT REDIRECTION:
+  104 |    Generate the resulting code or descriptive text cleanly. Start your answer by clearly stating the detected language/framework (e.g. "Detected Language: Java") and a brief reasoning for the classification. Then, output the solution or analysis. Use proper markdown syntax highlighting for code blocks (e.g. \`\`\`java or \`\`\`javascript). Ensure the layout matches the existing chat overlay structure without any extra formatting wrappers.`;
+  105 | 
+  106 | const interviewContext = (q: string): string => {
+  107 |     const head = `You are an executive technical interview copilot assisting a candidate live.\n`;
+  108 |     if (/\b(vs|difference|compare|versus|between)\b/i.test(q)) {
+  109 |         return `${head}Question: "${q}"
+  110 | 
+  111 | Format strictly for an interview setting:
+  112 | 1. Core Difference: 1 crisp punchy sentence highlighting the fundamental distinction.
+  113 | 2. Comparison Table or 3-4 Direct Contrast Bullets:
+  114 |    - Feature / Aspect | Option A | Option B
+  115 | 3. When to Use Which: 1 sentence on the practical decision trade-off.
+  116 | 
+  117 | Rules: No introductory fluff, no academic history. Be concise, technically precise, and scannable in 5 seconds.`;
+  118 |     }
+  119 |     if (/^(what is|what are|explain|define|tell me about)\b/i.test(q)) {
+  120 |         return `${head}Question: "${q}"
+  121 | 
+  122 | Format strictly for an interview setting:
+  123 | 1. Executive Definition: Exactly 1-2 punchy sentences defining what it is and what core problem it solves.
+  124 | 2. Key Pillars / Architecture: 3-4 bullet points highlighting internal mechanics, memory/runtime behavior, or primary components.
+  125 | 3. Industry Use-Case: 1 bullet with a realistic enterprise example.
+  126 | 
+  127 | Rules: Keep it brief, technically sharp, and immediately speakable to an interviewer.`;
+  128 |     }
+  129 |     return `${head}Topic / Keyword: "${q}"
+  130 | 
+  131 | Format strictly for an interview setting:
+  132 | 1. Definition & Expansion: 1 sentence explaining the acronym/concept and its fundamental purpose.
+  133 | 2. How It Works (Core Mechanics): 3-4 succinct bullet points (e.g. structure, lifecycle, workflow).
+  134 | 3. Pros & Trade-offs: 2 short bullets (1 major advantage, 1 common gotcha/edge case).
+  135 | 4. One-liner Interview Tip: 1 sentence on what interviewers look for when asking this.
+  136 | 
+  137 | Rules: Avoid walls of text. Use bold headers, bullet points, and high-signal terminology. Total length under 150 words.`;
+  138 | };
+  139 | 
+  140 | const VISION_FAIL_LABELS: Record<string, string> = {
+  141 |     no_vision_provider: 'No vision provider', all_vision_failed: 'Vision failed', privacy_blocked: 'Private mode blocked vision',
+  142 |     scope_blocked: 'Screenshots disabled', provider_timeout: 'Vision timed out',
+  143 | };
+  144 | const VISION_FAIL_TITLES: Record<string, string> = {
+  145 |     no_vision_provider: 'No vision-capable provider is configured. Add a Natively, OpenAI, Claude, Gemini, or Groq key — or configure a local Ollama vision model.',
+  146 |     all_vision_failed: 'All configured vision providers failed for this turn. Check provider quotas and try again.',
+  147 |     privacy_blocked: 'Private vision mode blocked cloud vision providers; no local vision provider is configured.',
+  148 |     scope_blocked: 'Screenshots are disabled for the current provider. Enable the screenshots scope in Settings.',
+  149 |     provider_timeout: 'Vision provider exceeded its per-call timeout; the chain moved on to the next provider.',
+  150 | };
+  151 | 
+  152 | const MODEL_NAMES: Record<string, string> = {
+  153 |     'gemini-2.5-flash': 'Gemini 2.5 Flash', 'gemini-2.5-pro': 'Gemini 2.5 Pro', 'llama-3.3-70b-versatile': 'Groq Llama 3.3',
+  154 |     'gpt-5.4': 'GPT 5.4', 'claude-sonnet-4-6': 'Sonnet 4.6',
+  155 | };
+  156 | const modelLabel = (m: string) =>
+  157 |     getCodexCliModelDisplayName(m) || (m.startsWith('ollama-') ? m.replace('ollama-', '') : MODEL_NAMES[m] ?? m);
+  158 | 
+  159 | const INTENT_CARDS: Record<string, { icon: React.ReactNode; label: string; light: string; dark: string }> = {
+  160 |     shorten: { icon: <MessageSquare className="w-3.5 h-3.5" />, label: 'Shortened', light: 'text-cyan-700', dark: 'text-cyan-300' },
+  161 |     recap: { icon: <RefreshCw className="w-3.5 h-3.5" />, label: 'Recap', light: 'text-indigo-700', dark: 'text-indigo-300' },
+  162 |     follow_up_questions: { icon: <HelpCircle className="w-3.5 h-3.5" />, label: 'Follow-Up Questions', light: 'text-amber-700', dark: 'text-[#FFD60A]' },
+  163 | };
+  164 | 
+  165 | const BANNER = {
+  166 |     yellow: {
+  167 |         box: 'bg-yellow-500/10 border-yellow-500/20', title: 'text-yellow-600 dark:text-yellow-400/90', iconBg: 'bg-yellow-500/20',
+  168 |         icon: 'text-yellow-600 dark:text-yellow-400', body: 'text-yellow-600/70 dark:text-yellow-400/60',
+  169 |         btn: 'bg-yellow-500/15 hover:bg-yellow-500/25 text-yellow-700 dark:text-yellow-500 border-yellow-500/20',
+  170 |         x: 'text-yellow-600/50 hover:text-yellow-700 dark:text-yellow-500/50 dark:hover:text-yellow-400',
+  171 |     },
+  172 |     orange: {
+  173 |         box: 'bg-orange-500/10 border-orange-500/20', title: 'text-orange-600 dark:text-orange-400/90', iconBg: 'bg-orange-500/20',
+  174 |         icon: 'text-orange-600 dark:text-orange-400', body: 'text-orange-600/70 dark:text-orange-400/60',
+  175 |         btn: 'bg-orange-500/15 hover:bg-orange-500/25 text-orange-700 dark:text-orange-500 border-orange-500/20',
+  176 |         x: 'text-orange-600/50 hover:text-orange-700 dark:text-orange-500/50 dark:hover:text-orange-400',
+  177 |     },
+  178 | };
+  179 | const WARN_PATH = 'M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z';
+  180 | const MIC_PATH = 'M19 11a7 7 0 01-7 7m0 0a7 7 0 01-7-7m7 7v4m0 0H8m4 0h4m-4-8a3 3 0 01-3-3V5a3 3 0 116 0v6a3 3 0 01-3 3z';
+  181 | 
+  182 | /* ───────────────────────── pure helpers ───────────────────────── */
+  183 | 
+  184 | const sanitizeInput = (t: string) => t.trim().replace(/<[^>]*>/g, '').replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
+  185 | const stripSystemInstructions = (t: string) =>
+  186 |     t.replace(/\[system\][\s\S]*?\[\/system\]/gi, '').replace(/<!--[\s\S]*?-->/g, '').replace(/^(System|Assistant):\s*/i, '').trim();
+  187 | 
+  188 | const formatProviderLabel = (p?: string | null) =>
+  189 |     p ? p.split(/[-_\s]+/).filter(Boolean).map(s => s.charAt(0).toUpperCase() + s.slice(1)).join(' ') : 'not set';
+  190 | 
+  191 | const getSttSummary = (u: SttState, i: SttState, up: string, ip: string, notConfigured: boolean): { label: string; tone: Tone; detail: string } => {
+  192 |     const detail = `${formatProviderLabel(up)} mic · ${formatProviderLabel(ip)} system`;
+  193 |     if (notConfigured) return { label: 'STT not configured', tone: 'error', detail: 'Open Audio settings to select a provider' };
+  194 |     if (u === 'failed' || i === 'failed') return { label: 'STT needs attention', tone: 'error', detail };
+  195 |     if (u === 'reconnecting' || i === 'reconnecting') return { label: 'STT reconnecting', tone: 'warn', detail };
+  196 |     return { label: 'STT healthy', tone: 'ok', detail };
+  197 | };
+  198 | 
+  199 | const getStatusToneClass = (tone: Tone) =>
+  200 |     tone === 'error' ? 'text-rose-600 dark:text-rose-300 border-rose-500/20 bg-rose-500/10'
+  201 |         : tone === 'warn' ? 'text-amber-600 dark:text-amber-300 border-amber-500/20 bg-amber-500/10'
+  202 |             : 'text-emerald-600 dark:text-emerald-300 border-emerald-500/20 bg-emerald-500/10';
+  203 | 
+  204 | const detectMode = (t: string): ScreenshotAnalysisMode | null => {
+  205 |     t = t.toLowerCase();
+  206 |     if (/code|review/.test(t)) return 'code-review';
+  207 |     if (/dsa|problem|algorithm|leetcode|coding/.test(t)) return 'dsa';
+  208 |     if (/error|terminal|stack|log|exception|crash|debug/.test(t)) return 'error';
+  209 |     return null;
+  210 | };
+  211 | 
+  212 | let idCounter = 0;
+  213 | const mk = (text: string, extra: Partial<Message> = {}): Message => ({ id: `${Date.now()}-${idCounter++}`, role: 'system', text, ...extra });
+  214 | const stopStreaming = (p: Message[]) => p.map(m => (m.isStreaming ? { ...m, isStreaming: false } : m));
+  215 | 
+  216 | /** Append streamed text to the last streaming message of `intent`, or start a new one. */
+  217 | const appendTo = (p: Message[], intent: string | undefined, text: string): Message[] => {
+  218 |     const last = p[p.length - 1];
+  219 |     if (last?.isStreaming && last.intent === intent) return [...p.slice(0, -1), { ...last, text: last.text + text }];
+  220 |     return [...p, mk(text, { intent, isStreaming: true })];
+  221 | };
+  222 | /** Finish the last streaming message of `intent` with `patch`, or append a finished one. */
+  223 | const settle = (p: Message[], intent: string | undefined, patch: Partial<Message>): Message[] => {
+  224 |     const last = p[p.length - 1];
+  225 |     if (last?.isStreaming && last.intent === intent) return [...p.slice(0, -1), { ...last, ...patch, isStreaming: false }];
+  226 |     return [...p, mk('', { intent, ...patch })];
+  227 | };
+  228 | const toContext = (list: Message[], n: number) =>
+  229 |     list.filter(m => m.role !== 'user' || !m.hasScreenshot)
+  230 |         .map(m => `${m.role === 'interviewer' ? 'Interviewer' : m.role === 'user' ? 'User' : 'Assistant'}: ${m.text}`)
+  231 |         .slice(-n).join('\n');
+  232 | const withPending = (list: Shot[], pending: Shot | null) =>
+  233 |     (pending && !list.some(s => s.path === pending.path) ? [...list, pending].slice(-5) : list)
+  234 |         .filter(s => s.path && typeof s.path === 'string' && s.path.trim().length > 0);
+  235 | const jumpBottom = (ref: { current: HTMLElement | null }) =>
+  236 |     requestAnimationFrame(() => { const c = ref.current; if (c) c.scrollTop = c.scrollHeight; });
+  237 | const readFlag = (k: string) => localStorage.getItem(k) !== 'false';
+  238 | 
+  239 | /** Subscribe to a map of electronAPI event hooks once; every handler must only use refs/setters. */
+  240 | function useIpc(api: any, map: Record<string, (d: any) => void>) {
+  241 |     useEffect(() => {
+  242 |         const offs = Object.entries(map).map(([k, cb]) => api[k]?.(cb));
+  243 |         return () => offs.forEach(o => typeof o === 'function' && o());
+  244 |         // eslint-disable-next-line react-hooks/exhaustive-deps
+  245 |     }, []);
+  246 | }
+  247 | 
+  248 | /* ───────────────────────── small components ───────────────────────── */
+  249 | 
+  250 | const HighlightedCode = React.memo(function HighlightedCode({ code, lang, theme, lineColor, appearance }: { code: string; lang: string; theme: any; lineColor: string; appearance: any }) {
+  251 |     return (
+  252 |         <div className="my-3 rounded-xl overflow-hidden border shadow-lg overlay-code-block-surface" style={appearance.codeBlockStyle}>
+  253 |             <div className="px-3 py-1.5 border-b overlay-code-header-surface" style={appearance.codeHeaderStyle}>
+  254 |                 <span className="text-[10px] uppercase tracking-widest font-semibold font-mono overlay-text-muted">{lang || 'CODE'}</span>
+  255 |             </div>
+  256 |             <div className="bg-transparent overflow-x-auto">
+  257 |                 <SyntaxHighlighter
+  258 |                     language={lang} style={theme} customStyle={HC_CUSTOM_STYLE} wrapLongLines={false} showLineNumbers
+  259 |                     lineNumberStyle={{ minWidth: '2.5em', paddingRight: '1.2em', color: lineColor, textAlign: 'right', fontSize: '11px' }}
+  260 |                 >
+  261 |                     {code}
+  262 |                 </SyntaxHighlighter>
+  263 |             </div>
+  264 |         </div>
+  265 |     );
+  266 | }, (a, b) => a.code === b.code && a.lang === b.lang && a.appearance === b.appearance);
+  267 | 
+  268 | const MessageRow = React.memo(function MessageRow({ msg, isLightTheme, appearance, onCopy, renderMessageText }: {
+  269 |     msg: Message; isLightTheme: boolean; appearance: any; onCopy: (t: string) => void; renderMessageText: (m: Message) => React.ReactNode;
+  270 | }) {
+  271 |     const isCodeMsg = msg.role === 'system' && (msg.isCode || (msg.text ?? '').includes('```'));
+  272 |     const bubbleMax = msg.role === 'user' ? 'max-w-[72%] px-[13.6px] py-[10.2px]' : 'max-w-[85%] px-4 py-3';
+  273 |     const roleCls = msg.role === 'user'
+  274 |         ? (isLightTheme
+  275 |             ? 'bg-blue-500/10 backdrop-blur-md border border-blue-500/20 text-blue-900 rounded-[20px] rounded-tr-[4px] shadow-sm font-medium'
+  276 |             : 'bg-blue-600/20 backdrop-blur-md border border-blue-500/30 text-blue-100 rounded-[20px] rounded-tr-[4px] shadow-sm font-medium')
+  277 |         : msg.role === 'system' ? 'overlay-text-primary font-normal' : 'overlay-text-muted italic pl-0 text-[13px]';
+  278 |     return (
+  279 |         <div className="w-full" {...(isCodeMsg ? { 'data-code-msg': 'true' } : {})}>
+  280 |             <div className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'} animate-fade-in-up`}>
+  281 |                 <div className={`${bubbleMax} text-[14px] leading-relaxed relative group whitespace-pre-wrap ${roleCls}`}>
+  282 |                     {msg.role === 'interviewer' && (
+  283 |                         <div className="flex items-center gap-1.5 mb-1 text-[10px] font-medium uppercase tracking-wider overlay-text-muted">
+  284 |                             Interviewer
+  285 |                             {msg.isStreaming && <span className="w-1 h-1 bg-green-500 rounded-full animate-pulse" />}
+  286 |                         </div>
+  287 |                     )}
+  288 |                     {msg.role === 'user' && msg.hasScreenshot && (
+  289 |                         <div className={`flex items-center gap-1 text-[10px] opacity-70 mb-1 border-b pb-1 ${isLightTheme ? 'border-black/10' : 'border-white/10'}`}>
+  290 |                             <Image className="w-2.5 h-2.5"/><span>Screenshot attached</span>
+  291 |                         </div>
+  292 |                     )}
+  293 |                     {msg.role === 'system' && !msg.isStreaming && (
+  294 |                         <button
+  295 |                             onClick={() => onCopy(msg.text)} title="Copy to clipboard" style={appearance.iconStyle}
+  296 |                             className="absolute top-2 right-2 p-1.5 rounded-md opacity-0 group-hover:opacity-100 transition-opacity overlay-icon-surface overlay-icon-surface-hover overlay-text-interactive"
+  297 |                         >
+  298 |                             <Copy className="w-3.5 h-3.5"/>
+  299 |                         </button>
+  300 |                     )}
+  301 |                     {renderMessageText(msg)}
+  302 |                 </div>
+  303 |             </div>
+  304 |         </div>
+  305 |     );
+  306 | }, (a, b) => a.msg === b.msg && a.isLightTheme === b.isLightTheme && a.appearance === b.appearance && a.renderMessageText === b.renderMessageText && a.onCopy === b.onCopy);
+  307 | 
+  308 | const Banner = ({ c, title, body, path, onBtn, onClose }: { c: typeof BANNER.yellow; title: string; body: string; path: string; onBtn: () => void; onClose: () => void }) => (
+  309 |     <div className={`flex items-center justify-between mx-4 mt-3 mb-1 px-3.5 py-2.5 border rounded-[12px] shadow-sm relative no-drag group/banner ${c.box}`}>
+  310 |         <div className="flex flex-col gap-1 pr-3">
+  311 |             <div className={`flex items-center gap-2 text-[12.5px] font-medium leading-tight ${c.title}`}>
+  312 |                 <div className={`shrink-0 p-1 rounded-full ${c.iconBg}`}>
+  313 |                     <svg className={`w-3.5 h-3.5 ${c.icon}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+  314 |                         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2.5} d={path} />
+  315 |                     </svg>
+  316 |                 </div>
+  317 |                 <span>{title}</span>
+  318 |             </div>
+  319 |             <p className={`text-[11px] leading-snug pl-[26px] ${c.body}`}>{body}</p>
+  320 |         </div>
+  321 |         <div className="flex items-center gap-2 shrink-0">
+  322 |             <button onClick={onBtn} className={`px-3 py-1.5 rounded-lg text-[11px] font-semibold transition-all active:scale-95 border shadow-sm ${c.btn}`}>Open Settings</button>
+  323 |             <button onClick={onClose} title="Dismiss" className={`p-1.5 rounded-full hover:bg-black/5 dark:hover:bg-white/10 transition-colors absolute top-1 right-1 opacity-0 group-hover/banner:opacity-100 ${c.x}`}>
+  324 |                 <X className="w-3 h-3"/>
+  325 |             </button>
+  326 |         </div>
+  327 |     </div>
+  328 | );
+  329 | 
+  330 | const Notice = ({ box, btn, btnLabel, onBtn, onClose, children }: { box: string; btn: string; btnLabel: string; onBtn: () => void; onClose: () => void; children: React.ReactNode }) => (
+  331 |     <div data-stealth-ignore="true" className={`mb-2 px-3 py-2 rounded-xl border text-[11px] flex items-center gap-2 ${box}`}>
+  332 |         <span className="overlay-text-primary flex-1">{children}</span>
+  333 |         <button data-stealth-ignore="true" onClick={onBtn} className={`px-2 py-1 rounded-md transition-colors text-[11px] font-medium overlay-text-primary whitespace-nowrap ${btn}`}>{btnLabel}</button>
+  334 |         <button data-stealth-ignore="true" aria-label="Dismiss" onClick={onClose} className="px-1.5 py-1 rounded-md hover:bg-white/10 transition-colors text-[11px] overlay-text-muted">×</button>
+  335 |     </div>
+  336 | );
+  337 | 
+  338 | const DismissibleAlert = ({ cls, children, onClose }: { cls: string; children: React.ReactNode; onClose: () => void }) => (
+  339 |     <div className={`mx-3 mt-2 px-3 py-2 rounded-lg border text-[11px] flex items-center gap-2 ${cls}`}>
+  340 |         {children}
+  341 |         <button onClick={onClose} className="shrink-0 hover:opacity-70"><X className="w-3 h-3"/></button>
+  342 |     </div>
+  343 | );
+  344 | 
+  345 | /* ───────────────────────── main component ───────────────────────── */
+  346 | 
+  347 | const NativelyInterface: React.FC<NativelyInterfaceProps> = ({ onEndMeeting, overlayOpacity = OVERLAY_OPACITY_DEFAULT, interfaceTheme = 'default' }) => {
+  348 |     const isLightTheme = useResolvedTheme() === 'light';
+  349 |     const isGlassTheme = interfaceTheme === 'liquid-glass';
+  350 |     const api: any = (window as any).electronAPI ?? {};
+  351 |     const { isShortcutPressed } = useShortcuts();
+  352 | 
+  353 |     // ── state
+  354 |     const [isExpanded, setIsExpanded] = useState(true);
+  355 |     const [inputValue, setInputValue] = useState('');
+  356 |     const [messages, setMessages] = useState<Message[]>([]);
+  357 |     const [screenshotMessages, setScreenshotMessages] = useState<Message[]>([]);
+  358 |     const [activeThread, setActiveThread] = useState<'chat' | 'screenshot'>('chat');
+  359 |     const [attachedContext, setAttachedContext] = useState<Shot[]>([]);
+  360 |     const [isProcessing, _setIsProcessing] = useState(false);
+  361 |     const [stt, setStt] = useState<Record<'user' | 'interviewer', { status: SttState; error: string; provider: string }>>({
+  362 |         user: { status: 'connected', error: '', provider: '' },
+  363 |         interviewer: { status: 'connected', error: '', provider: '' },
+  364 |     });
+  365 |     const [sttNotConfigured, setSttNotConfigured] = useState(false);
+  366 |     const [showTranscript, setShowTranscript] = useState(() => readFlag('natively_interviewer_transcript'));
+  367 |     const [autoScroll, setAutoScroll] = useState(() => readFlag('natively_auto_scroll'));
+  368 |     const [rollingTranscript, setRollingTranscript] = useState('');
+  369 |     const [isInterviewerSpeaking, setIsInterviewerSpeaking] = useState(false);
+  370 |     const [isUndetectable, setIsUndetectable] = useState(false);
+  371 |     // Main clamps the overlay to 90% of the display work area. Report content
+  372 |     // that can actually fit, otherwise the input row is clipped off-screen on
+  373 |     // shorter displays (the "textbox disappears" bug).
+  374 |     const computeMaxOverlayHeight = () => Math.max(360, Math.min(window.screen.availHeight - 80, Math.floor(window.screen.availHeight * 0.86)));
+  375 |     const [maxAllowedHeight, setMaxAllowedHeight] = useState(computeMaxOverlayHeight);
+  376 |     const [activeModeLabel, setActiveModeLabel] = useState<string | null>(null);
+  377 |     const [llmProviderLabel, setLlmProviderLabel] = useState('unknown');
+  378 |     const [llmPrivacyLabel, setLlmPrivacyLabel] = useState('Checking privacy route');
+  379 |     const [screenContextStatus, setScreenContextStatus] = useState<'not_available' | 'available' | 'failed'>('not_available');
+  380 |     const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  381 |     const [onlyInterviewerMode, setOnlyInterviewerMode] = useState(false);
+  382 |     const [mockInterviewMode, setMockInterviewMode] = useState(false);
+  383 |     const [noiseCancellationEnabled, setNoiseCancellationEnabled] = useState(false);
+  384 |     const [latestUsedImageInput, setLatestUsedImageInput] = useState(false);
+  385 |     const [latestVisionProviderUsed, setLatestVisionProviderUsed] = useState<string | undefined>();
+  386 |     const [latestVisionModelUsed, setLatestVisionModelUsed] = useState<string | undefined>();
+  387 |     const [latestVisionFailureReason, setLatestVisionFailureReason] = useState<string | undefined>();
+  388 |     const [screenshotAnalysisMode, setScreenshotAnalysisMode] = useState<ScreenshotAnalysisMode>('auto');
+  389 |     const [dsaLanguage, setDsaLanguage] = useState('Python');
+  390 |     const [visionStatus, setVisionStatus] = useState<{ status: string; detail?: string } | null>(null);
+  391 |     const [currentModel, setCurrentModel] = useState('gemini-3-flash-preview');
+  392 |     const [actionButtonMode, setActionButtonMode] = useState<'recap' | 'brainstorm'>('recap');
+  393 |     const [systemAudioWarning, setSystemAudioWarning] = useState<string | null>(null);
+  394 |     const [stealthPermissionMissing, setStealthPermissionMissing] = useState(false);
+  395 |     const [stealthHotkeyConflict, setStealthHotkeyConflict] = useState<string | null>(null);
+  396 | 
+  397 |     const [liveInterviewActive, setLiveInterviewActive] = useState(false);
+  398 |     const [liveTranscripts, setLiveTranscripts] = useState<Array<{ speaker: string; text: string; timestamp: number }>>([]);
+  399 |     const [liveTechnicalQA, setLiveTechnicalQA] = useState<Array<{ question: string; answer: string; isTechnical: boolean; timestamp: number }>>([]);
+  400 |     const [liveCodeAnalysis, setLiveCodeAnalysis] = useState<any[]>([]);
+  401 |     const [liveError, setLiveError] = useState<string | null>(null);
+  402 |     const [livePerformanceAlert, setLivePerformanceAlert] = useState<{ type: string; message: string; timestamp: number } | null>(null);
+  403 |     const [performanceAlertVisible, setPerformanceAlertVisible] = useState(false);
+  404 | 
+  405 |     // ── refs
+  406 |     const H = useRef<any>({});
+  407 |     const isProcessingRef = useRef(false);
+  408 |     const shellRef = useRef<HTMLDivElement>(null);
+  409 |     const contentRef = useRef<HTMLDivElement>(null);
+  410 |     const scrollContainerRef = useRef<HTMLDivElement>(null);
+  411 |     const messagesEndRef = useRef<HTMLDivElement>(null);
+  412 |     const liveTranscriptsEndRef = useRef<HTMLDivElement>(null);
+  413 |     const textInputRef = useRef<HTMLInputElement>(null);
+  414 |     const userScrolledAwayRef = useRef(false);
+  415 |     const requestStartTimeRef = useRef<number | null>(null);
+  416 |     const isStealthRef = useRef(false);
+  417 |     const stealthTapActiveRef = useRef(false);
+  418 |     const stealthAutoEngageOkRef = useRef(true);
+  419 |     const escSuppressRef = useRef(false);
+  420 |     const handleManualSubmitRef = useRef<() => void>(() => { });
+  421 |     const pendingCaptureRef = useRef<Shot | null>(null);
+  422 |     const isScreenshotAnalysisRef = useRef(false);
+  423 |     const isExpandedRef = useRef(true);
+  424 |     const codeExpandedRef = useRef(false);
+  425 |     const wasAtBottomRef = useRef(true);
+  426 |     const rafDimRef = useRef<number | null>(null);
+  427 |     const animRef = useRef<ReturnType<typeof animate> | null>(null);
+  428 |     const visTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  429 |     const pendingVisRef = useRef<boolean | null>(null);
+  430 |     const perfTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  431 |     const inertialRef = useRef<{ kick: (axis: 'vert' | 'horiz', dir: -1 | 1) => void } | null>(null);
+  432 |     const actionModeRef = useRef(actionButtonMode);
+  433 |     const currentModelRef = useRef(currentModel);
+  434 |     const isPressedRef = useRef(isShortcutPressed);
+  435 |     const tokenBufRef = useRef<{ intent: string; text: string; raf: number | null }>({ intent: '', text: '', raf: null });
+  436 |     actionModeRef.current = actionButtonMode;
+  437 |     currentModelRef.current = currentModel;
+  438 |     isPressedRef.current = isShortcutPressed;
+  439 | 
+  440 |     const setIsProcessing = useCallback((v: boolean) => { isProcessingRef.current = v; _setIsProcessing(v); }, []);
+  441 |     const addSys = useCallback((text: string) => setMessages(p => [...p, mk(text)]), []);
+  442 | 
+  443 |     // ── streaming token batching
+  444 |     const commitTokens = useCallback((sync: boolean) => {
+  445 |         const b = tokenBufRef.current;
+  446 |         if (b.raf !== null) { cancelAnimationFrame(b.raf); b.raf = null; }
+  447 |         if (!b.text) return;
+  448 |         const { intent, text } = b;
+  449 |         b.text = '';
+  450 |         const apply = () => setMessages(p => appendTo(p, intent, text));
+  451 |         if (sync) apply();
+  452 |         else reactStartTransition(apply);
+  453 |     }, []);
+  454 |     const queueToken = useCallback((intent: string, token: string) => {
+  455 |         const b = tokenBufRef.current;
+  456 |         if (b.text && b.intent !== intent) commitTokens(false);
+  457 |         b.intent = intent;
+  458 |         b.text += token;
+  459 |         if (b.raf === null) b.raf = requestAnimationFrame(() => { b.raf = null; commitTokens(false); });
+  460 |     }, [commitTokens]);
+  461 |     const flushToken = useCallback(() => commitTokens(true), [commitTokens]);
+  462 | 
+  463 |     const scrollToBottom = useCallback(() => {
+  464 |         if (!autoScroll || userScrolledAwayRef.current) return;
+  465 |         const c = scrollContainerRef.current ?? (messagesEndRef.current?.closest('[class*="overflow-y"]') as HTMLElement | null);
+  466 |         if (c) c.scrollTo({ top: c.scrollHeight, behavior: 'auto' });
+  467 |         else messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+  468 |     }, [autoScroll]);
+  469 | 
+  470 |     const handleScroll = useCallback(() => {
+  471 |         const c = scrollContainerRef.current;
+  472 |         if (c) userScrolledAwayRef.current = c.scrollHeight - c.scrollTop - c.clientHeight >= 100;
+  473 |     }, []);
+  474 | 
+  475 |     const loadLlmRoute = useCallback(async () => {
+  476 |         const c = await api.getCurrentLlmConfig?.().catch(() => null);
+  477 |         if (!c) return;
+  478 |         setLlmProviderLabel(formatProviderLabel(c.provider));
+  479 |         setLlmPrivacyLabel(c.provider === 'ollama' || c.provider === 'codex-cli' ? 'Local/private route'
+  480 |             : c.provider === 'custom' ? 'Custom endpoint route' : 'Cloud LLM route');
+  481 |     }, [api]);
+  482 | 
+  483 |     // ── derived
+  484 |     const codeTheme = isLightTheme ? oneLight : vscDarkPlus;
+  485 |     const codeLineNumberColor = isLightTheme ? 'rgba(15,23,42,0.35)' : 'rgba(255,255,255,0.2)';
+  486 |     const appearance = useMemo(
+  487 |         () => isGlassTheme ? getGlassOverlayAppearance() : getOverlayAppearance(overlayOpacity, isLightTheme ? 'light' : 'dark'),
+  488 |         [overlayOpacity, isLightTheme, isGlassTheme],
+  489 |     );
+  490 |     const conversationContext = useMemo(() => toContext(messages, 20), [messages]);
+  491 |     const sttSummary = getSttSummary(stt.user.status, stt.interviewer.status, stt.user.provider, stt.interviewer.provider, sttNotConfigured);
+  492 |     const interviewerErr = stt.interviewer.error?.replace(/\s*\(\d+ consecutive errors\):?/gi, '');
+  493 |     const statusPill = `flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-medium shadow-sm backdrop-blur-xl ${isLightTheme ? 'bg-white/55 border-black/10' : 'bg-black/20 border-white/10'}`;
+  494 |     const inputClass = `${isLightTheme ? 'focus:ring-black/10' : 'focus:ring-white/10'} overlay-input-surface overlay-input-text`;
+  495 |     const chip = 'flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[11px] font-medium border transition-all active:scale-95 duration-200 interaction-base interaction-press whitespace-nowrap shrink-0 overlay-chip-surface overlay-text-interactive';
+  496 |     const slate = isLightTheme ? 'text-slate-800' : 'text-slate-200';
+  497 | 
+  498 |     const md = useMemo(() => {
+  499 |         const c = (l: string, d: string) => (isLightTheme ? l : d);
+  500 |         const tag = (T: any, cls: string, extra: any = {}) => ({ node: _n, ...p }: any) => <T className={cls} {...extra} {...p}/>;
+  501 |         const lists = { ul: tag('ul', 'list-disc ml-4 mb-2 space-y-1'), ol: tag('ol', 'list-decimal ml-4 mb-2 space-y-1'), li: tag('li', 'pl-1') };
+  502 |         const simple = (strong: string) => ({ p: tag('p', 'mb-2 last:mb-0'), strong: tag('strong', `font-bold ${strong}`), ul: tag('ul', 'list-disc ml-4 mb-2'), li: tag('li', 'pl-1') });
+  503 |         const link = { target: '_blank', rel: 'noopener noreferrer' };
+  504 |         return {
+  505 |             standard: {
+  506 |                 p: tag('p', 'mb-2 last:mb-0 whitespace-pre-wrap'),
+  507 |                 strong: tag('strong', 'font-bold opacity-100 overlay-text-strong'),
+  508 |                 em: tag('em', 'italic opacity-90 overlay-text-secondary'),
+  509 |                 ...lists,
+  510 |                 code: tag('code', `overlay-inline-code-surface rounded px-1.5 py-0.5 text-xs font-mono ${c('text-slate-800', '')}`),
+  511 |                 a: tag('a', 'underline hover:opacity-80', link),
+  512 |                 table: ({ node: _n, ...p }: any) => (
+  513 |                     <div className="my-2.5 overflow-x-auto rounded-lg border border-white/10 dark:border-white/10">
+  514 |                         <table className="w-full text-left text-xs border-collapse" {...p} />
+  515 |                     </div>
+  516 |                 ),
+  517 |                 thead: tag('thead', `${c('bg-black/5 text-slate-900', 'bg-white/5 text-slate-100')} border-b border-white/10 font-semibold`),
+  518 |                 tbody: tag('tbody', 'divide-y divide-white/5'),
+  519 |                 tr: tag('tr', 'transition-colors hover:bg-white/[0.02]'),
+  520 |                 th: tag('th', 'px-3 py-1.5 font-medium tracking-wide uppercase text-[10px] opacity-75'),
+  521 |                 td: tag('td', 'px-3 py-1.5 align-top leading-relaxed'),
+  522 |             },
+  523 |             codeText: {
+  524 |                 p: tag('p', 'mb-2 last:mb-0 whitespace-pre-wrap'),
+  525 |                 strong: tag('strong', 'font-bold overlay-text-strong'),
+  526 |                 em: tag('em', 'italic overlay-text-secondary'),
+  527 |                 ...lists,
+  528 |                 h1: tag('h1', 'text-lg font-bold mb-2 mt-3 overlay-text-strong'),
+  529 |                 h2: tag('h2', 'text-base font-bold mb-2 mt-3 overlay-text-strong'),
+  530 |                 h3: tag('h3', 'text-sm font-bold mb-1 mt-2 overlay-text-primary'),
+  531 |                 code: tag('code', `overlay-inline-code-surface rounded px-1 py-0.5 text-xs font-mono whitespace-pre-wrap ${c('text-violet-700', 'text-purple-200')}`),
+  532 |                 blockquote: tag('blockquote', `border-l-2 pl-3 italic my-2 ${c('border-violet-500/30 text-slate-600', 'border-purple-500/50 text-slate-400')}`),
+  533 |                 a: tag('a', `hover:underline ${c('text-blue-600 hover:text-blue-700', 'text-blue-400 hover:text-blue-300')}`, link),
+  534 |             },
+  535 |             what_to_answer: {
+  536 |                 p: tag('p', 'mb-2 last:mb-0'),
+  537 |                 strong: tag('strong', `font-bold ${c('text-emerald-700', 'text-emerald-100')}`),
+  538 |                 em: tag('em', `italic ${c('text-emerald-700/80', 'text-emerald-200/80')}`),
+  539 |                 ...lists,
+  540 |             },
+  541 |             shorten: simple(c('text-cyan-800', 'text-cyan-100')),
+  542 |             recap: simple(c('text-indigo-800', 'text-indigo-100')),
+  543 |             follow_up_questions: simple(c('text-amber-800', 'text-[#FFF9C4]')),
+  544 |         } as Record<string, any>;
+  545 |     }, [isLightTheme]);
+  546 | 
+  547 |     const shellWidth = useMotionValue(W_COLLAPSED);
+  548 |     const shellMaxH = useTransform(shellWidth, [W_COLLAPSED, W_EXPANDED], [320, 560]);
+  549 | 
+  550 |     /* ───────────── layout / animation ───────────── */
+  551 | 
+  552 |     const animateWidth = useCallback((target: number) => {
+  553 |         codeExpandedRef.current = target === W_EXPANDED;
+  554 |         animRef.current?.stop();
+  555 |         const c = scrollContainerRef.current;
+  556 |         if (c) wasAtBottomRef.current = c.scrollHeight - (c.scrollTop + c.clientHeight) <= 8;
+  557 |         animRef.current = animate(shellWidth, target, {
+  558 |             type: 'tween' as const, ease: [0.65, 0, 0.35, 1] as [number, number, number, number], duration: 0.7,
+  559 |             onUpdate: () => {
+  560 |                 const el = scrollContainerRef.current;
+  561 |                 if (wasAtBottomRef.current && el) el.scrollTop = el.scrollHeight - el.clientHeight;
+  562 |             },
+  563 |             onComplete: () => { animRef.current = null; },
+  564 |         });
+  565 |     }, [shellWidth]);
+  566 | 
+  567 |     const checkCodeVisibility = useCallback(() => {
+  568 |         const c = scrollContainerRef.current;
+  569 |         const clearTimer = () => { if (visTimerRef.current) { clearTimeout(visTimerRef.current); visTimerRef.current = null; } };
+  570 |         if (!c) {
+  571 |             clearTimer(); pendingVisRef.current = null;
+  572 |             if (codeExpandedRef.current) animateWidth(W_COLLAPSED);
+  573 |             return;
+  574 |         }
+  575 |         const cr = c.getBoundingClientRect();
+  576 |         const visible = Array.from(c.querySelectorAll('[data-code-msg]')).some(el => {
+  577 |             const r = el.getBoundingClientRect();
+  578 |             return r.bottom > cr.top && r.top < cr.bottom;
+  579 |         });
+  580 |         if (visible === codeExpandedRef.current) { pendingVisRef.current = null; clearTimer(); return; }
+  581 |         if (pendingVisRef.current === visible) return;
+  582 |         pendingVisRef.current = visible;
+  583 |         clearTimer();
+  584 |         visTimerRef.current = setTimeout(() => {
+  585 |             visTimerRef.current = null;
+  586 |             const t = pendingVisRef.current;
+  587 |             pendingVisRef.current = null;
+  588 |             if (t !== null && t !== codeExpandedRef.current) animateWidth(t ? W_EXPANDED : W_COLLAPSED);
+  589 |         }, 120);
+  590 |     }, [animateWidth]);
+  591 | 
+  592 |     const reportShellSize = useCallback(() => {
+  593 |         if (!contentRef.current) return;
+  594 |         const rect = contentRef.current.getBoundingClientRect();
+  595 |         const size = { width: isExpandedRef.current ? W_EXPANDED : Math.ceil(rect.width), height: Math.ceil(rect.height) };
+  596 |         (api.updateContentDimensionsCentered ?? api.updateContentDimensions)?.call(api, size);
+  597 |     }, [api]);
+  598 | 
+  599 |     useLayoutEffect(() => {
+  600 |         if (!contentRef.current) return;
+  601 |         const ro = new ResizeObserver(() => {
+  602 |             if (rafDimRef.current) cancelAnimationFrame(rafDimRef.current);
+  603 |             rafDimRef.current = requestAnimationFrame(() => { rafDimRef.current = null; reportShellSize(); });
+  604 |         });
+  605 |         ro.observe(contentRef.current);
+  606 |         return () => { ro.disconnect(); if (rafDimRef.current) cancelAnimationFrame(rafDimRef.current); rafDimRef.current = null; };
+  607 |     }, [reportShellSize]);
+  608 | 
+  609 |     useEffect(() => { const id = requestAnimationFrame(reportShellSize); return () => cancelAnimationFrame(id); }, [attachedContext, reportShellSize]);
+  610 |     useEffect(() => { const t = setTimeout(reportShellSize, 600); return () => clearTimeout(t); }, [reportShellSize]);
+  611 |     useEffect(() => { isExpandedRef.current = isExpanded; }, [isExpanded]);
+  612 | 
+  613 |     useEffect(() => { const id = requestAnimationFrame(checkCodeVisibility); return () => cancelAnimationFrame(id); }, [messages, checkCodeVisibility]);
+  614 | 
+  615 |     useEffect(() => {
+  616 |         const c = scrollContainerRef.current;
+  617 |         if (!c) return;
+  618 |         let id: number | null = null;
+  619 |         const onScroll = () => {
+  620 |             if (id !== null) return;
+  621 |             id = requestAnimationFrame(() => { id = null; checkCodeVisibility(); });
+  622 |         };
+  623 |         c.addEventListener('scroll', onScroll, { passive: true });
+  624 |         return () => { c.removeEventListener('scroll', onScroll); if (id !== null) cancelAnimationFrame(id); };
+  625 |     }, [messages, isExpanded, checkCodeVisibility]);
+  626 | 
+  627 |     useEffect(() => { scrollToBottom(); }, [messages, screenshotMessages, scrollToBottom]);
+  628 | 
+  629 |     useEffect(() => {
+  630 |         if (messages.some(m => m.isStreaming) || screenshotMessages.some(m => m.isStreaming)) {
+  631 |             const c = scrollContainerRef.current;
+  632 |             if (c) c.scrollTop = c.scrollHeight;
+  633 |         }
+  634 |     }, [messages, screenshotMessages]);
+  635 | 
+  636 |     useEffect(() => {
+  637 |         const c = liveTranscriptsEndRef.current?.closest('[class*="overflow-y"]') as HTMLElement | null;
+  638 |         c?.scrollTo({ top: c.scrollHeight, behavior: 'smooth' });
+  639 |     }, [liveTranscripts]);
+  640 | 
+  641 |     useEffect(() => () => {
+  642 |         animRef.current?.stop();
+  643 |         if (rafDimRef.current) cancelAnimationFrame(rafDimRef.current);
+  644 |         if (visTimerRef.current) clearTimeout(visTimerRef.current);
+  645 |         if (perfTimerRef.current) clearTimeout(perfTimerRef.current);
+  646 |         const b = tokenBufRef.current;
+  647 |         if (b.raf !== null) { cancelAnimationFrame(b.raf); b.raf = null; b.text = ''; }
+  648 |     }, []);
+  649 | 
+  650 |     /* ───────────── settings / bootstrap ───────────── */
+  651 | 
+  652 |     useEffect(() => {
+  653 |         const onStorage = () => { setShowTranscript(readFlag('natively_interviewer_transcript')); setAutoScroll(readFlag('natively_auto_scroll')); };
+  654 |         const onResize = () => setMaxAllowedHeight(computeMaxOverlayHeight());
+  655 |         window.addEventListener('storage', onStorage);
+  656 |         window.addEventListener('resize', onResize);
+  657 |         return () => { window.removeEventListener('storage', onStorage); window.removeEventListener('resize', onResize); };
+  658 |     }, []);
+  659 | 
+  660 |     useEffect(() => {
+  661 |         localStorage.setItem('natively_undetectable', String(isUndetectable));
+  662 |         localStorage.setItem('natively_hideChatHidesWidget', localStorage.getItem('natively_hideChatHidesWidget') ?? 'true');
+  663 |     }, [isUndetectable]);
+  664 | 
+  665 |     useEffect(() => {
+  666 |         api.modesGetActive?.()?.then((m: any) => setActiveModeLabel(m?.name ?? null)).catch(() => { });
+  667 |         api.getDefaultModel?.()?.then((r: any) => {
+  668 |             if (r?.model) { setCurrentModel(r.model); api.setModel?.(r.model)?.catch(() => { }); }
+  669 |         }).catch((e: any) => console.error('Failed to fetch default model:', e));
+  670 |         api.getUndetectable?.()?.then(setIsUndetectable);
+  671 |         api.getSttProvider?.()?.then((p: string) => setSttNotConfigured(p === 'none')).catch(() => { });
+  672 |         api.getActionButtonMode?.()?.then((m: any) => m && setActionButtonMode(m)).catch(() => { });
+  673 |         loadLlmRoute();
+  674 |         (async () => {
+  675 |             try {
+  676 |                 const get = async (n: string) => (await api[n]?.()) ?? { enabled: false };
+  677 |                 const [o, m, n] = await Promise.all([get('getOnlyInterviewerMode'), get('getMockInterviewMode'), get('getNoiseCancellationEnabled')]);
+  678 |                 if (o?.enabled !== undefined) setOnlyInterviewerMode(o.enabled);
+  679 |                 if (m?.enabled !== undefined) setMockInterviewMode(m.enabled);
+  680 |                 if (n?.enabled !== undefined) setNoiseCancellationEnabled(n.enabled);
+  681 |             } catch { /* ignore */ }
+  682 |         })();
+  683 |         // eslint-disable-next-line react-hooks/exhaustive-deps
+  684 |     }, []);
+  685 | 
+  686 |     // Skip the first render: mounting the overlay must never call showWindow()
+  687 |     // (Start Natively keeps the overlay hidden until Ctrl+B). Only user-driven
+  688 |     // expand/collapse changes may show or hide the window.
+  689 |     const didMountExpandRef = useRef(false);
+  690 |     const isOverlayWindow = new URLSearchParams(window.location.search).get('window') === 'overlay';
+  691 |     useEffect(() => {
+  692 |         if (!didMountExpandRef.current) { didMountExpandRef.current = true; return; }
+  693 |         if (isExpanded) {
+  694 |             // In the assistant overlay window, the Show/Hide (expand/collapse) toggle
+  695 |             // is the assistant's own window, not the launcher. Use the overlay-aware
+  696 |             // IPC methods for that; keep showWindow/hideWindow only for launcher mode.
+  697 |             if (isOverlayWindow) {
+  698 |                 api.showOverlay?.();
+  699 |             } else {
+  700 |                 api.showWindow?.(isStealthRef.current);
+  701 |                 isStealthRef.current = false;
+  702 |             }
+  703 |             return;
+  704 |         }
+  705 |         if (isOverlayWindow) {
+  706 |             const t = setTimeout(() => api.hideOverlay?.(), 400);
+  707 |             return () => clearTimeout(t);
+  708 |         }
+  709 |         const t = setTimeout(() => api.hideWindow?.(), 400);
+  710 |         return () => clearTimeout(t);
+  711 |     }, [isExpanded, api, isOverlayWindow]);
+  712 | 
+  713 |     /* ───────────── message-level helpers ───────────── */
+  714 | 
+  715 |     const handleCopy = useCallback((text: string) => { navigator.clipboard.writeText(text); analytics.trackCopyAnswer(); }, []);
+  716 | 
+  717 |     /** End a stream: stop spinner, close streaming bubble, optionally add a suffix / fallback message. */
+  718 |     const endStream = (suffix = '', fallback = '') => {
+  719 |         setIsProcessing(false);
+  720 |         requestStartTimeRef.current = null;
+  721 |         const set = isScreenshotAnalysisRef.current ? setScreenshotMessages : setMessages;
+  722 |         isScreenshotAnalysisRef.current = false;
+  723 |         set(p => {
+  724 |             const l = p[p.length - 1];
+  725 |             if (l?.isStreaming) return [...p.slice(0, -1), { ...l, isStreaming: false, text: l.text + suffix }];
+  726 |             return fallback ? [...p, mk(fallback)] : p;
+  727 |         });
+  728 |     };
+  729 |     const streamChunk = (chunk: string, codeTest: (t: string) => boolean) => {
+  730 |         (isScreenshotAnalysisRef.current ? setScreenshotMessages : setMessages)(p => {
+  731 |             const l = p[p.length - 1];
+  732 |             if (l?.isStreaming && l.role === 'system') {
+  733 |                 const text = l.text + chunk;
+  734 |                 return [...p.slice(0, -1), { ...l, text, isCode: codeTest(text) }];
+  735 |             }
+  736 |             return p;
+  737 |         });
+  738 |     };
+  739 |     const finalize = (intent: string | ((d: any) => string), pick: (d: any) => string) => (d: any) => {
+  740 |         flushToken();
+  741 |         setIsProcessing(false);
+  742 |         setMessages(p => settle(p, typeof intent === 'function' ? intent(d) : intent, { text: pick(d) }));
+  743 |     };
+  744 |     const fail = (text: string) => { setIsProcessing(false); addSys(text); };
+  745 | 
+  746 |     /* ───────────── actions ───────────── */
+  747 | 
+  748 |     const attach = (d: any) => {
+  749 |         if (!d?.path || typeof d.path !== 'string' || !d.path.trim()) { console.warn('[NativelyInterface] invalid screenshot data rejected', d); return; }
+  750 |         setIsExpanded(true);
+  751 |         setActiveThread('screenshot');
+  752 |         setScreenshotMessages(p => [...p, mk('What is on this screen?', { role: 'user', hasScreenshot: true, screenshotPreview: d.preview, screenshotPath: d.path })]);
+  753 |         pendingCaptureRef.current = d;
+  754 |         setAttachedContext(p => (p.some(s => s.path === d.path) ? p : [...p, d].slice(-5)));
+  755 |         isScreenshotAnalysisRef.current = true;
+  756 |         H.current.handleWhatToSay();
+  757 |     };
+  758 | 
+  759 |     const handleWhatToSay = async (instr?: string | React.MouseEvent) => {
+  760 |         if (isProcessingRef.current) { pendingCaptureRef.current = null; return; }
+  761 |         const custom = typeof instr === 'string' ? instr : undefined;
+  762 |         const inShot = activeThread === 'screenshot' || isScreenshotAnalysisRef.current;
+  763 |         setIsExpanded(true);
+  764 |         setIsProcessing(true);
+  765 |         analytics.trackCommandExecuted('what_to_say');
+  766 | 
+  767 |         const atts = withPending(attachedContext, pendingCaptureRef.current);
+  768 |         pendingCaptureRef.current = null;
+  769 | 
+  770 |         if (atts.length) {
+  771 |             setAttachedContext([]);
+  772 |             if (inShot) {
+  773 |                 isScreenshotAnalysisRef.current = true;
+  774 |                 setScreenshotMessages(p => [...p, mk('', { intent: 'what_to_answer', isStreaming: true })]);
+  775 |             } else {
+  776 |                 setMessages(p => [...p, mk('What should I say about this?', { role: 'user', hasScreenshot: true, screenshotPreview: atts[0].preview })]);
+  777 |             }
+  778 |             jumpBottom(scrollContainerRef);
+  779 |         }
+  780 | 
+  781 |         const mode = screenshotAnalysisMode === 'auto' ? 'general' : screenshotAnalysisMode;
+  782 |         const analysis = `[Analysis mode: ${mode === 'dsa' ? `${mode} (language: ${dsaLanguage})` : mode}]\n${MODE_PROMPTS[mode](dsaLanguage)}`;
+  783 |         const instruction = custom || (atts.length ? analysis : undefined);
+  784 | 
+  785 |         let answer: string | null = null;
+  786 |         try {
+  787 |             const r = await api.generateWhatToSay(undefined, atts.length ? atts.map(s => s.path) : undefined, instruction ? { promptInstruction: instruction } : undefined);
+  788 |             setScreenContextStatus(r.screenContextStatus || 'not_available');
+  789 |             setLatestUsedImageInput(Boolean(r.usedImageInput));
+  790 |             setLatestVisionProviderUsed(r.visionProviderUsed);
+  791 |             setLatestVisionModelUsed(r.visionModelUsed);
+  792 |             setLatestVisionFailureReason(r.visionFailureReason);
+  793 |             answer = r.answer;
+  794 |             if (r.detectedScreenType) {
+  795 |                 setVisionStatus({ status: 'classified', detail: `Detected: ${r.detectedScreenType}` });
+  796 |                 const dm = detectMode(r.detectedScreenType);
+  797 |                 if (dm && screenshotAnalysisMode === 'auto') setScreenshotAnalysisMode(dm);
+  798 |             }
+  799 |         } catch (err) {
+  800 |             const msg = `Error: ${err}`;
+  801 |             if (inShot) setScreenshotMessages(p => p.map(m => (m.isStreaming ? { ...m, text: msg, isStreaming: false } : m)));
+  802 |             else addSys(msg);
+  803 |         } finally {
+  804 |             setIsProcessing(false);
+  805 |             const text = answer || '';
+  806 |             (inShot ? setScreenshotMessages : setMessages)(p => {
+  807 |                 const streaming = p.some(m => m.isStreaming);
+  808 |                 if (!answer) return streaming ? stopStreaming(p) : p;
+  809 |                 if (inShot) {
+  810 |                     const l = p[p.length - 1];
+  811 |                     if (l?.isStreaming && !l.text?.trim()) return [...p.slice(0, -1), { ...l, text, isStreaming: false }];
+  812 |                     if (streaming) return stopStreaming(p);
+  813 |                     return l?.text === text ? p : [...p, mk(text, { intent: 'what_to_answer' })];
+  814 |                 }
+  815 |                 if (streaming) return p.map(m => (m.isStreaming ? { ...m, text, isStreaming: false } : m));
+  816 |                 return p[p.length - 1]?.text === text ? p : [...p, mk(text)];
+  817 |             });
+  818 |             isScreenshotAnalysisRef.current = false;
+  819 |             setVisionStatus(null);
+  820 |         }
+  821 |     };
+  822 | 
+  823 |     /** Shared wrapper for one-shot AI commands. */
+  824 |     const runCmd = async (track: string, fn: () => Promise<any>) => {
+  825 |         if (isProcessingRef.current) return;
+  826 |         setIsExpanded(true);
+  827 |         setIsProcessing(true);
+  828 |         analytics.trackCommandExecuted(track);
+  829 |         try { await fn(); } catch (err) { addSys(`Error: ${err}`); } finally { setIsProcessing(false); }
+  830 |     };
+  831 |     const runWithShots = (track: string, userText: string, call: (paths?: string[]) => Promise<any>) =>
+  832 |         runCmd(track, async () => {
+  833 |             const atts = attachedContext;
+  834 |             if (atts.length) {
+  835 |                 setAttachedContext([]);
+  836 |                 setMessages(p => [...p, mk(userText, { role: 'user', hasScreenshot: true, screenshotPreview: atts[0].preview })]);
+  837 |                 jumpBottom(scrollContainerRef);
+  838 |             }
+  839 |             await call(atts.length ? atts.map(s => s.path) : undefined);
+  840 |         });
+  841 | 
+  842 |     const handleFollowUp = (intent = 'rephrase') => runCmd('follow_up_' + intent, () => api.generateFollowUp(intent));
+  843 |     const handleRecap = () => runCmd('recap', () => api.generateRecap());
+  844 |     const handleFollowUpQuestions = () => runCmd('suggest_questions', () => api.generateFollowUpQuestions());
+  845 |     const handleClarify = () => runCmd('clarify', () => api.generateClarify());
+  846 |     const handleCodeHint = () => runWithShots('code_hint', 'Give me a code hint for this', p => api.generateCodeHint(p));
+  847 |     const handleBrainstorm = () => runWithShots('brainstorm', 'Brainstorm with this context', p => api.generateBrainstorm(p));
+  848 | 
+  849 |     const handleCodingHelp = () => runCmd('coding_help', async () => {
+  850 |         setActiveThread('chat');
+  851 |         let atts = attachedContext;
+  852 |         if (!atts.length) {
+  853 |             try {
+  854 |                 const s = await api.captureAndProcessScreenshot?.();
+  855 |                 if (!s?.path) {
+  856 |                     addSys('Failed to capture screenshot: No screenshot path was returned. Please make sure Natively has Screen Recording permissions in your System Settings, or take a screenshot manually using Ctrl+Shift+Enter.');
+  857 |                     return;
+  858 |                 }
+  859 |                 atts = [{ path: s.path, preview: s.preview || (await api.getImagePreview?.(s.path)) || '' }];
+  860 |             } catch (err) {
+  861 |                 addSys(`Failed to capture screenshot: ${err}. Take a screenshot manually first (Ctrl+Shift+Enter).`);
+  862 |                 return;
+  863 |             }
+  864 |         }
+  865 |         setAttachedContext([]);
+  866 |         setMessages(p => [...p,
+  867 |             mk('Solve this coding problem with explanation', { role: 'user', hasScreenshot: true, screenshotPreview: atts[0].preview }),
+  868 |             mk('', { isStreaming: true })]);
+  869 |         jumpBottom(scrollContainerRef);
+  870 |         try {
+  871 |             requestStartTimeRef.current = Date.now();
+  872 |             await api.streamGeminiChat(CODING_PROMPT, atts.map(s => s.path), 'Coding interview question from screenshot', { skipSystemPrompt: true });
+  873 |         } catch (err) {
+  874 |             setMessages(p => {
+  875 |                 const l = p[p.length - 1];
+  876 |                 return l?.isStreaming && l.text === '' ? [...p.slice(0, -1), mk(`Error starting analysis: ${err}`)] : [...p, mk(`Error: ${err}`)];
+  877 |             });
+  878 |         }
+  879 |     });
+  880 | 
+  881 |     const handleManualSubmit = async () => {
+  882 |         if (!inputValue.trim() && attachedContext.length === 0) return;
+  883 |         const userText = sanitizeInput(inputValue);
+  884 |         const atts = withPending(attachedContext, pendingCaptureRef.current);
+  885 |         pendingCaptureRef.current = null;
+  886 |         setInputValue('');
+  887 |         setAttachedContext([]);
+  888 |         flushToken();
+  889 |         tokenBufRef.current.intent = '';
+  890 | 
+  891 |         const isShot = activeThread === 'screenshot';
+  892 |         const set = isShot ? setScreenshotMessages : setMessages;
+  893 |         if (isShot) isScreenshotAnalysisRef.current = true;
+  894 |         set(p => [...stopStreaming(p),
+  895 |             mk(userText || (atts.length ? 'Analyze this screenshot' : ''), {
+  896 |                 role: 'user', hasScreenshot: atts.length > 0, screenshotPreview: atts[0]?.preview, screenshotPath: atts[0]?.path,
+  897 |             }),
+  898 |             mk('', { isStreaming: true })]);
+  899 |         jumpBottom(scrollContainerRef);
+  900 |         setIsExpanded(true);
+  901 |         setIsProcessing(true);
+  902 | 
+  903 |         try {
+  904 |             let paths: string[] | undefined = atts.length ? atts.map(s => s.path) : undefined;
+  905 |             if (isShot && !paths) {
+  906 |                 const last = [...screenshotMessages].reverse().find(m => m.hasScreenshot && m.screenshotPath);
+  907 |                 if (last?.screenshotPath) paths = [last.screenshotPath];
+  908 |             }
+  909 |             let ctx = conversationContext;
+  910 |             if (isShot) ctx = toContext(screenshotMessages, 10);
+  911 |             else if (!atts.length) ctx = interviewContext(userText.trim());
+  912 | 
+  913 |             requestStartTimeRef.current = Date.now();
+  914 |             await api.streamGeminiChat(userText || 'Analyze this screenshot', paths, ctx);
+  915 |         } catch (err) {
+  916 |             setIsProcessing(false);
+  917 |             set(p => {
+  918 |                 const l = p[p.length - 1];
+  919 |                 return l?.isStreaming && l.text === '' ? [...p.slice(0, -1), mk(`❌ Error starting stream: ${err}`)] : [...p, mk(`❌ Error: ${err}`)];
+  920 |             });
+  921 |         }
+  922 |     };
+  923 |     handleManualSubmitRef.current = handleManualSubmit;
+  924 | 
+  925 |     const handleClear = async () => {
+  926 |         await api.resetIntelligence?.()?.catch(() => { });
+  927 |         setMessages([]); setScreenshotMessages([]); setAttachedContext([]); setInputValue(''); setIsProcessing(false);
+  928 |     };
+  929 | 
+  930 |     const shot = (fn: string) => async () => {
+  931 |         try { const d = await api[fn]?.(); if (d?.path && !d.cancelled) attach(d); }
+  932 |         catch (err) { console.error(`Error triggering ${fn}:`, err); }
+  933 |     };
+  934 | 
+  935 |     H.current = {
+  936 |         handleWhatToSay, handleFollowUp, handleFollowUpQuestions, handleRecap, handleClarify, handleCodeHint, handleBrainstorm, handleCodingHelp, attach,
+  937 |         resetCancel: async () => {
+  938 |             if (isProcessingRef.current) setIsProcessing(false);
+  939 |             else { await api.resetIntelligence?.(); setMessages([]); setAttachedContext([]); setInputValue(''); }
+  940 |         },
+  941 |         takeScreenshot: shot('takeScreenshot'),
+  942 |         selectiveScreenshot: shot('takeSelectiveScreenshot'),
+  943 |         captureAndProcess: shot('captureAndProcessScreenshot'),
+  944 |     };
+  945 | 
+  946 |     const copyDiagnostics = async () => {
+  947 |         const [arch, osVersion] = await Promise.all([api.getArch?.().catch(() => 'unknown'), api.getOsVersion?.().catch(() => 'unknown')]);
+  948 |         const { categorizeSttError } = await import('../lib/sttErrorMapper');
+  949 |         const part = (label: string, c: { status: string; error: string; provider: string }) => {
+  950 |             const cat = c.error ? categorizeSttError(c.error) : null;
+  951 |             return [`${label} Provider: ${c.provider}`, `${label} Status: ${c.status}`, cat ? `${label} Category: ${cat.title} [${cat.category}]` : '', `${label} Error: ${c.error || 'N/A'}`];
+  952 |         };
+  953 |         const report = [
+  954 |             '## STT Diagnostic Report',
+  955 |             `App Version: ${import.meta.env.VITE_APP_VERSION || 'unknown'}`,
+  956 |             `Platform: ${osVersion} (${arch})`, '---',
+  957 |             ...part('Microphone', stt.user), '---',
+  958 |             ...part('System Audio', stt.interviewer),
+  959 |             `Timestamp: ${new Date().toISOString()}`,
+  960 |         ].filter(Boolean).join('\n');
+  961 |         try { await navigator.clipboard.writeText(report); }
+  962 |         catch {
+  963 |             const ta = document.createElement('textarea');
+  964 |             ta.value = report;
+  965 |             document.body.appendChild(ta); ta.select(); document.execCommand('copy'); document.body.removeChild(ta);
+  966 |         }
+  967 |     };
+  968 | 
+  969 |     /* ───────────── IPC subscriptions (one-time) ───────────── */
+  970 | 
+  971 |     useIpc(api, {
+  972 |         onToggleExpand: () => setIsExpanded(p => !p),
+  973 |         onEnsureExpanded: () => { isStealthRef.current = true; setIsExpanded(true); },
+  974 |         onSessionReset: () => {
+  975 |             setMessages([]); setInputValue(''); setAttachedContext([]); setRollingTranscript(''); setIsProcessing(false);
+  976 |             analytics.trackConversationStarted();
+  977 |         },
+  978 |         onSettingsVisibilityChange: setIsSettingsOpen,
+  979 |         onUndetectableChanged: setIsUndetectable,
+  980 |         onActionButtonModeChanged: setActionButtonMode,
+  981 |         onModeChanged: (d) => setActiveModeLabel(d.name),
+  982 |         onModelChanged: (id: string) => { loadLlmRoute(); setCurrentModel(p => (p === id ? p : id)); },
+  983 |         onSystemAudioPermissionDenied: (msg: string) => { setSystemAudioWarning(msg); setIsExpanded(true); },
+  984 |         onAudioCaptureFailed: (p) => { if (p.channel === 'system' && (p.terminal || p.stuck)) { setSystemAudioWarning(p.message); setIsExpanded(true); } },
+  985 |         onSttConfigChanged: (d) => setSttNotConfigured(!d.configured),
+  986 |         onSttStatusChanged: (d) => {
+  987 |             const ch = d.channel as 'user' | 'interviewer';
+  988 |             if (ch !== 'user' && ch !== 'interviewer') return;
+  989 |             setStt(s => ({ ...s, [ch]: { status: d.state, provider: d.provider, error: d.state === 'connected' ? '' : d.error ?? s[ch].error } }));
+  990 |         },
+  991 | 
+  992 |         onNativeAudioTranscript: (t) => {
+  993 |             if (t.speaker !== 'interviewer') return;
+  994 |             setIsInterviewerSpeaking(!t.final);
+  995 |             if (t.final) {
+  996 |                 setRollingTranscript(p => p + (p ? SEP : '') + t.text);
+  997 |                 setTimeout(() => setIsInterviewerSpeaking(false), 3000);
+  998 |             } else {
+  999 |                 setRollingTranscript(p => { const i = p.lastIndexOf(SEP); return (i >= 0 ? p.substring(0, i + SEP.length) : '') + t.text; });
+ 1000 |             }
+ 1001 |         },
+ 1002 | 
+ 1003 |         onSuggestionProcessingStart: () => { setIsProcessing(true); setIsExpanded(true); },
+ 1004 |         onSuggestionGenerated: (d) => { setIsProcessing(false); addSys(d.suggestion); },
+ 1005 |         onSuggestionError: (e) => fail(`Error: ${e.error}`),
+ 1006 |         onIntelligenceManualResult: (d) => fail(`🎯 **Answer:**\n\n${d.answer}`),
+ 1007 |         onIntelligenceError: (d) => fail(`❌ Error (${d.mode}): ${d.error}`),
+ 1008 | 
+ 1009 |         onIntelligenceSuggestedAnswerToken: (d) =>
+ 1010 |             isScreenshotAnalysisRef.current ? setScreenshotMessages(p => appendTo(p, 'what_to_answer', d.token)) : queueToken('what_to_answer', d.token),
+ 1011 |         onIntelligenceSuggestedAnswer: (d) => {
+ 1012 |             flushToken();
+ 1013 |             setIsProcessing(false);
+ 1014 |             const wasShot = isScreenshotAnalysisRef.current;
+ 1015 |             isScreenshotAnalysisRef.current = false;
+ 1016 |             (wasShot ? setScreenshotMessages : setMessages)(p => settle(p, 'what_to_answer', { text: d.answer }));
+ 1017 |         },
+ 1018 |         onIntelligenceNegotiationCoaching: (d) => {
+ 1019 |             flushToken();
+ 1020 |             setIsProcessing(false);
+ 1021 |             setMessages(p => settle(p, 'what_to_answer', { text: '', isNegotiationCoaching: true, negotiationCoachingData: d.payload }));
+ 1022 |         },
+ 1023 |         onIntelligenceRefinedAnswerToken: (d) => queueToken(d.intent, d.token),
+ 1024 |         onIntelligenceRefinedAnswer: finalize((d) => d.intent, (d) => d.answer),
+ 1025 |         onIntelligenceRecapToken: (d) => queueToken('recap', d.token),
+ 1026 |         onIntelligenceRecap: finalize('recap', (d) => d.summary),
+ 1027 |         onIntelligenceFollowUpQuestionsToken: (d) => queueToken('follow_up_questions', d.token),
+ 1028 |         onIntelligenceFollowUpQuestionsUpdate: finalize('follow_up_questions', (d) => d.questions),
+ 1029 |         onIntelligenceClarifyToken: (d) => queueToken('clarify', d.token),
+ 1030 |         onIntelligenceClarify: finalize('clarify', (d) => d.clarification),
+ 1031 | 
+ 1032 |         onGeminiStreamToken: (t: string) => streamChunk(t, x => x.includes('```') || x.includes('def ') || x.includes('function ')),
+ 1033 |         onGeminiStreamDone: () => {
+ 1034 |             const latency = requestStartTimeRef.current ? Date.now() - requestStartTimeRef.current : 0;
+ 1035 |             analytics.trackModelUsed({ model_name: currentModelRef.current, provider_type: detectProviderType(currentModelRef.current), latency_ms: latency });
+ 1036 |             endStream();
+ 1037 |         },
+ 1038 |         onGeminiStreamError: (e: any) => endStream(`\n\n[Error: ${e}]`, `❌ Error: ${e}`),
+ 1039 |         onRAGStreamChunk: (d) => streamChunk(d.chunk, x => x.includes('```')),
+ 1040 |         onRAGStreamComplete: () => endStream(),
+ 1041 |         onRAGStreamError: (d) => endStream(`\n\n[RAG Error: ${d.error}]`),
+ 1042 | 
+ 1043 |         onVisionAnalysisStatus: (d) => {
+ 1044 |             setVisionStatus(d);
+ 1045 |             if (d.status === 'error' || d.status === 'complete') setTimeout(() => setVisionStatus(null), 3000);
+ 1046 |         },
+ 1047 |         onVisionPipelineResult: (d) => {
+ 1048 |             setVisionStatus(null);
+ 1049 |             setActiveThread('screenshot');
+ 1050 |             if (d.error) { setScreenshotMessages(p => [...p, mk(`Vision pipeline error: ${d.error}`)]); return; }
+ 1051 |             const r = d.router;
+ 1052 |             let t = `**${r.summary}**\n\n`;
+ 1053 |             if (r.explanation) t += `${r.explanation}\n\n`;
+ 1054 |             if (r.approach?.length) t += `**Approach:**\n${r.approach.map((a: string, i: number) => `${i + 1}. ${a}`).join('\n')}\n\n`;
+ 1055 |             if (r.edgeCases?.length) t += `**Edge Cases:**\n${r.edgeCases.map((e: string) => `- ${e}`).join('\n')}\n\n`;
+ 1056 |             for (const [k, lang] of [['java', 'java'], ['javascript', 'javascript'], ['reactjs', 'jsx'], ['html', 'html'], ['css', 'css'], ['mysql', 'sql']])
+ 1057 |                 if (r.code?.[k]) t += `\`\`\`${lang}\n${r.code[k]}\n\`\`\`\n\n`;
+ 1058 |             if (d.screenshotPath && d.preview) {
+ 1059 |                 const a = { path: d.screenshotPath, preview: d.preview };
+ 1060 |                 setAttachedContext(p => (p.some(s => s.path === a.path) ? p : [...p, a].slice(-5)));
+ 1061 |                 pendingCaptureRef.current = a;
+ 1062 |             }
+ 1063 |             setScreenshotMessages(p => [...p,
+ 1064 |                 mk(`🔍 Screenshot analyzed (${d.pipeline?.semanticContext?.contextType || 'unknown'})`, { role: 'user', hasScreenshot: true, screenshotPreview: d.preview }),
+ 1065 |                 mk(t, {
+ 1066 |                     isCode: t.includes('```'),
+ 1067 |                     visionPipelineResult: { type: r.type, summary: r.summary, explanation: r.explanation, approach: r.approach, edgeCases: r.edgeCases, code: r.code },
+ 1068 |                 })]);
+ 1069 |         },
+ 1070 |         onScreenshotTaken: (d) => H.current.attach(d),
+ 1071 |         onScreenshotAttached: (d) => H.current.attach(d),
+ 1072 |         onCaptureAndProcess: (d) => H.current.attach(d),
+ 1073 | 
+ 1074 |         onLiveInterviewStarted: () => { setLiveInterviewActive(true); setLiveTranscripts([]); setLiveTechnicalQA([]); setLiveCodeAnalysis([]); setLiveError(null); },
+ 1075 |         onLiveInterviewStopped: () => setLiveInterviewActive(false),
+ 1076 |         onLiveInterviewTranscript: (d) => setLiveTranscripts(p => [...p, { speaker: d.speaker, text: d.text, timestamp: Date.now() }]),
+ 1077 |         onLiveInterviewCodeAnalysis: (d) => setLiveCodeAnalysis(p => [...p, { ...d, timestamp: Date.now() }]),
+ 1078 |         onLiveInterviewPerformanceAlert: (d) => {
+ 1079 |             if (/Python not found|not installed|not found|Failed to start|sounddevice|numpy/i.test(d.message)) setLiveError(d.message);
+ 1080 |             setLivePerformanceAlert({ type: d.cpuPercent > 80 ? 'critical' : d.cpuPercent > 50 ? 'warning' : 'info', message: d.message, timestamp: Date.now() });
+ 1081 |             setPerformanceAlertVisible(true);
+ 1082 |             if (perfTimerRef.current) clearTimeout(perfTimerRef.current);
+ 1083 |             perfTimerRef.current = setTimeout(() => setPerformanceAlertVisible(false), 5000);
+ 1084 |         },
+ 1085 |         onLiveInterviewTechnicalQuestion: (d) => setLiveTechnicalQA(p => {
+ 1086 |             const ex = p.find(q => q.question === d.text);
+ 1087 |             if (!ex) return [...p, { question: d.text, answer: d.answer, isTechnical: d.isTechnical, timestamp: d.timestamp }];
+ 1088 |             return d.answer && d.answer !== ex.answer ? p.map(q => (q.question === d.text ? { ...q, answer: d.answer } : q)) : p;
+ 1089 |         }),
+ 1090 | 
+ 1091 |         onGlobalShortcut: ({ action }) => {
+ 1092 |             const h = H.current;
+ 1093 |             isStealthRef.current = true;
+ 1094 |             const acts: Record<string, () => void> = {
+ 1095 |                 whatToAnswer: () => h.handleWhatToSay(), processScreenshots: () => h.handleWhatToSay(),
+ 1096 |                 shorten: () => h.handleFollowUp('shorten'), followUp: () => h.handleFollowUpQuestions(), recap: () => h.handleRecap(),
+ 1097 |                 dynamicAction4: () => (actionModeRef.current === 'brainstorm' ? h.handleBrainstorm() : h.handleRecap()),
+ 1098 |                 clarify: () => h.handleClarify(), codeHint: () => h.handleCodeHint(), brainstorm: () => h.handleBrainstorm(),
+ 1099 |                 scrollUp: () => inertialRef.current?.kick('vert', -1), scrollDown: () => inertialRef.current?.kick('vert', 1),
+ 1100 |                 scrollLeft: () => inertialRef.current?.kick('horiz', -1), scrollRight: () => inertialRef.current?.kick('horiz', 1),
+ 1101 |                 focusInput: () => { setIsExpanded(true); requestAnimationFrame(() => requestAnimationFrame(() => textInputRef.current?.focus())); },
+ 1102 |                 resetCancel: () => h.resetCancel(), takeScreenshot: () => h.takeScreenshot(), selectiveScreenshot: () => h.selectiveScreenshot(),
+ 1103 |             };
+ 1104 |             acts[action]?.();
+ 1105 |             setTimeout(() => { isStealthRef.current = false; }, 500);
+ 1106 |         },
+ 1107 | 
+ 1108 |         onStealthTapState: ({ active, reason }) => {
+ 1109 |             stealthTapActiveRef.current = active;
+ 1110 |             if (active) { isStealthRef.current = true; setIsExpanded(true); setStealthPermissionMissing(false); escSuppressRef.current = false; }
+ 1111 |             if (!active && reason === 'permission') setStealthPermissionMissing(true);
+ 1112 |         },
+ 1113 |         onStealthKeyCaptured: (ev) => {
+ 1114 |             if (ev.isKeyDown && ev.keyCode === 53) { setInputValue(''); escSuppressRef.current = true; return; }
+ 1115 |             if (escSuppressRef.current && stealthTapActiveRef.current) {
+ 1116 |                 console.warn('[stealth] cross-channel race resolved by ref check — captured-key arrived before state event');
+ 1117 |                 escSuppressRef.current = false;
+ 1118 |             }
+ 1119 |             if (escSuppressRef.current || !stealthTapActiveRef.current || !ev.isKeyDown) return;
+ 1120 |             if (ev.keyCode === 36 || ev.keyCode === 76) { handleManualSubmitRef.current(); api.stealthTapStop?.()?.catch(() => { }); return; }
+ 1121 |             if (ev.keyCode === 51) { setInputValue(p => p.slice(0, -1)); return; }
+ 1122 |             if (ev.chars && !['\r', '\n', '\t'].includes(ev.chars)) setInputValue(p => p + ev.chars);
+ 1123 |         },
+ 1124 |         onKeybindRegistrationFailed: ({ id, accelerator }) => { if (id === 'chat:focusInput') setStealthHotkeyConflict(accelerator); },
+ 1125 |     });
+ 1126 | 
+ 1127 |     /* ───────────── mouse / keyboard / inertial scroll ───────────── */
+ 1128 | 
+ 1129 |     useEffect(() => {
+ 1130 |         api.stealthTapShouldAutoEngage?.()?.then((ok: boolean) => { stealthAutoEngageOkRef.current = !!ok; }).catch(() => { });
+ 1131 |         const onMouseDown = (e: MouseEvent) => {
+ 1132 |             const t = e.target as HTMLElement | null;
+ 1133 |             if (!t?.closest?.('[data-model-selector-toggle="true"]')) api.modelSelectorCloseIfOpen?.()?.catch(() => { });
+ 1134 |             if (api.stealthTapStart && !stealthTapActiveRef.current && stealthAutoEngageOkRef.current && t?.closest?.('[data-stealth-engage="true"]'))
+ 1135 |                 api.stealthTapStart().catch(() => { });
+ 1136 |         };
+ 1137 |         document.addEventListener('mousedown', onMouseDown, true);
+ 1138 |         return () => document.removeEventListener('mousedown', onMouseDown, true);
+ 1139 |     }, [api]);
+ 1140 | 
+ 1141 |     useEffect(() => {
+ 1142 |         const TERM = 1400, ACC = 0.18, DECAY_K = Math.LN2 / 0.09, MIN = 6, MAX_DT = 0.05;
+ 1143 |         let up = false, down = false, vel = 0, frac = 0, last = 0;
+ 1144 |         let raf: number | null = null;
+ 1145 |         const dir = () => (up === down ? 0 : up ? -1 : 1);
+ 1146 | 
+ 1147 |         const tick = (ts: number) => {
+ 1148 |             const c = scrollContainerRef.current;
+ 1149 |             if (!c) { raf = null; last = 0; return; }
+ 1150 |             if (!last) last = ts;
+ 1151 |             const dt = Math.min((ts - last) / 1000, MAX_DT);
+ 1152 |             last = ts;
+ 1153 |             const d = dir();
+ 1154 |             if (d) {
+ 1155 |                 const target = d * TERM, step = (TERM / ACC) * dt;
+ 1156 |                 vel = Math.abs(target - vel) <= step ? target : vel + Math.sign(target - vel) * step;
+ 1157 |             } else {
+ 1158 |                 vel *= Math.exp(-DECAY_K * dt);
+ 1159 |                 if (Math.abs(vel) < MIN) vel = 0;
+ 1160 |             }
+ 1161 |             const max = c.scrollHeight - c.clientHeight, cur = c.scrollTop;
+ 1162 |             const move = vel * dt + frac, im = Math.trunc(move);
+ 1163 |             frac = move - im;
+ 1164 |             if (im) {
+ 1165 |                 let n = cur + im;
+ 1166 |                 if (n <= 0) { n = 0; if (vel < 0) { vel = 0; frac = 0; } }
+ 1167 |                 else if (n >= max) { n = max; if (vel > 0) { vel = 0; frac = 0; } }
+ 1168 |                 if (n !== cur) c.scrollTop = n;
+ 1169 |             }
+ 1170 |             if (d || vel) raf = requestAnimationFrame(tick);
+ 1171 |             else { raf = null; last = 0; frac = 0; }
+ 1172 |         };
+ 1173 |         const start = () => { if (raf === null) raf = requestAnimationFrame(tick); };
+ 1174 | 
+ 1175 |         const onKeyDown = (e: KeyboardEvent) => {
+ 1176 |             const p = (n: string) => (isPressedRef.current as any)(e, n);
+ 1177 |             const h = H.current;
+ 1178 |             const run = (f: () => void) => { e.preventDefault(); f(); };
+ 1179 |             if (p('whatToAnswer')) run(() => h.handleWhatToSay());
+ 1180 |             else if (p('clarify')) run(() => h.handleClarify());
+ 1181 |             else if (p('followUp')) run(() => h.handleFollowUpQuestions());
+ 1182 |             else if (p('dynamicAction4')) run(() => (actionModeRef.current === 'brainstorm' ? h.handleBrainstorm() : h.handleRecap()));
+ 1183 |             else if (p('codeHint')) run(() => h.handleCodeHint());
+ 1184 |             else if (p('brainstorm')) run(() => h.handleBrainstorm());
+ 1185 |             else if (p('scrollUp')) run(() => { up = true; start(); });
+ 1186 |             else if (p('scrollDown')) run(() => { down = true; start(); });
+ 1187 |             else if (p('moveWindowUp') || p('moveWindowDown')) e.preventDefault();
+ 1188 | 
+ 1189 |             const t = e.target as HTMLElement;
+ 1190 |             const isInput = t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable;
+ 1191 |             if (p('toggleVisibility')) run(() => api.toggleWindow?.());
+ 1192 |             else if (p('processScreenshots')) { if (!isInput) run(() => h.handleWhatToSay()); }
+ 1193 |             else if (p('resetCancel')) run(() => h.resetCancel());
+ 1194 |             else if (p('takeScreenshot')) run(() => h.takeScreenshot());
+ 1195 |             else if (p('selectiveScreenshot')) run(() => h.selectiveScreenshot());
+ 1196 |             else if (p('captureAndProcess')) run(() => h.captureAndProcess());
+ 1197 |         };
+ 1198 |         const onKeyUp = (e: KeyboardEvent) => {
+ 1199 |             if (e.key === 'ArrowUp') up = false;
+ 1200 |             else if (e.key === 'ArrowDown') down = false;
+ 1201 |             else if (e.key === 'Meta' || e.key === 'Control') up = down = false;
+ 1202 |         };
+ 1203 |         const onBlur = () => { up = down = false; };
+ 1204 |         const onCodingKey = (e: KeyboardEvent) => {
+ 1205 |             if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); H.current.handleCodingHelp(); }
+ 1206 |         };
+ 1207 | 
+ 1208 |         window.addEventListener('keydown', onKeyDown);
+ 1209 |         window.addEventListener('keyup', onKeyUp);
+ 1210 |         window.addEventListener('blur', onBlur);
+ 1211 |         document.addEventListener('keydown', onCodingKey, true);
+ 1212 |         return () => {
+ 1213 |             window.removeEventListener('keydown', onKeyDown);
+ 1214 |             window.removeEventListener('keyup', onKeyUp);
+ 1215 |             window.removeEventListener('blur', onBlur);
+ 1216 |             document.removeEventListener('keydown', onCodingKey, true);
+ 1217 |             if (raf !== null) cancelAnimationFrame(raf);
+ 1218 |         };
+ 1219 |     }, [api]);
+ 1220 | 
+ 1221 |     useEffect(() => {
+ 1222 |         const KICK = 900, TERM = 3200, HALF = 0.16, MIN = 8, MAX_DT = 0.05;
+ 1223 |         type Axis = { vel: number; target: HTMLElement | null; frac: number };
+ 1224 |         const st = { raf: null as number | null, last: 0, vert: { vel: 0, target: null, frac: 0 } as Axis, horiz: { vel: 0, target: null, frac: 0 } as Axis };
+ 1225 | 
+ 1226 |         const horizTarget = (container: HTMLElement): HTMLElement | null => {
+ 1227 |             const cr = container.getBoundingClientRect();
+ 1228 |             const center = (cr.top + cr.bottom) / 2;
+ 1229 |             let best: HTMLElement | null = null, bestD = Infinity;
+ 1230 |             container.querySelectorAll('pre').forEach(pre => {
+ 1231 |                 let s: HTMLElement | null = pre as HTMLElement;
+ 1232 |                 while (s && s !== container && !(s.scrollWidth > s.clientWidth + 1)) s = s.parentElement;
+ 1233 |                 if (!s || s === container) return;
+ 1234 |                 const r = s.getBoundingClientRect();
+ 1235 |                 if (r.bottom < cr.top || r.top > cr.bottom) return;
+ 1236 |                 const d = Math.abs((r.top + r.bottom) / 2 - center);
+ 1237 |                 if (d < bestD) { bestD = d; best = s; }
+ 1238 |             });
+ 1239 |             return best;
+ 1240 |         };
+ 1241 | 
+ 1242 |         const tick = (ts: number) => {
+ 1243 |             if (!st.last) st.last = ts;
+ 1244 |             const dt = Math.min((ts - st.last) / 1000, MAX_DT);
+ 1245 |             st.last = ts;
+ 1246 |             const decay = Math.pow(0.5, dt / HALF);
+ 1247 |             const step = (axis: 'vert' | 'horiz') => {
+ 1248 |                 const a = st[axis];
+ 1249 |                 if (Math.abs(a.vel) < MIN || !a.target) { a.vel = 0; a.frac = 0; a.target = null; return false; }
+ 1250 |                 const move = a.vel * dt + a.frac, im = Math.trunc(move);
+ 1251 |                 a.frac = move - im;
+ 1252 |                 if (im) { if (axis === 'vert') a.target.scrollTop += im; else a.target.scrollLeft += im; }
+ 1253 |                 a.vel *= decay;
+ 1254 |                 return true;
+ 1255 |             };
+ 1256 |             const v = step('vert'), h = step('horiz');
+ 1257 |             if (v || h) st.raf = requestAnimationFrame(tick);
+ 1258 |             else { st.raf = null; st.last = 0; }
+ 1259 |         };
+ 1260 | 
+ 1261 |         const kick = (axis: 'vert' | 'horiz', direction: -1 | 1) => {
+ 1262 |             const c = scrollContainerRef.current;
+ 1263 |             if (!c) return;
+ 1264 |             const target = axis === 'vert' ? c : horizTarget(c);
+ 1265 |             if (!target) return;
+ 1266 |             const a = st[axis];
+ 1267 |             if (a.target !== target || Math.sign(a.vel) === -direction) { a.vel = 0; a.frac = 0; }
+ 1268 |             a.target = target;
+ 1269 |             a.vel = Math.max(-TERM, Math.min(TERM, a.vel + direction * KICK));
+ 1270 |             if (st.raf === null) st.raf = requestAnimationFrame(tick);
+ 1271 |         };
+ 1272 | 
+ 1273 |         inertialRef.current = { kick };
+ 1274 |         return () => { if (st.raf !== null) cancelAnimationFrame(st.raf); inertialRef.current = null; };
+ 1275 |     }, []);
+ 1276 | 
+ 1277 |     /* ───────────── message rendering ───────────── */
+ 1278 | 
+ 1279 |     const renderMessageText = useCallback((msg: Message) => {
+ 1280 |         const text = stripSystemInstructions(msg.text);
+ 1281 |         const card = (head: React.ReactNode, body: React.ReactNode, bodyCls: string) => (
+ 1282 |             <div className={`rounded-lg p-3 my-1 border ${SUBTLE}`} style={appearance.subtleStyle}>{head}<div className={bodyCls}>{body}</div></div>
+ 1283 |         );
+ 1284 |         const head = (cls: string, icon: React.ReactNode, label: string) => (
+ 1285 |             <div className={`flex items-center gap-2 mb-2 font-semibold text-xs uppercase tracking-wide ${cls}`}>{icon}<span>{label}</span></div>
+ 1286 |         );
+ 1287 |         const markdown = (src: string, comps: any, key?: React.Key) => (
+ 1288 |             <div key={key} className="markdown-content">
+ 1289 |                 <ReactMarkdown remarkPlugins={REMARK_PLUGINS} rehypePlugins={REHYPE_PLUGINS} components={comps}>{src}</ReactMarkdown>
+ 1290 |             </div>
+ 1291 |         );
+ 1292 |         const parts = (src: string, comps: any) => src.split(/(```[\s\S]*?(?:```|$))/g).map((part, i) => {
+ 1293 |             if (!part.startsWith('```')) return markdown(part, comps, i);
+ 1294 |             const m = part.match(/```(\w*)\s+([\s\S]*?)(?:```|$)/);
+ 1295 |             const code = (m?.[2] || part.replace(/^```\w*\s*/, '').replace(/```$/, '')).trim();
+ 1296 |             return <HighlightedCode key={i} code={code} lang={m?.[1] || 'python'} theme={codeTheme} lineColor={codeLineNumberColor} appearance={appearance} />;
+ 1297 |         });
+ 1298 | 
+ 1299 |         if (msg.isStreaming) {
+ 1300 |             return card(null, <pre className="text-[14px] leading-relaxed whitespace-pre-wrap overlay-text-primary m-0 font-sans">{text}</pre>, '');
+ 1301 |         }
+ 1302 |         if (msg.isNegotiationCoaching && msg.negotiationCoachingData) {
+ 1303 |             return (
+ 1304 |                 <NegotiationCoachingCard
+ 1305 |                     {...msg.negotiationCoachingData}
+ 1306 |                     phase={msg.negotiationCoachingData.phase as any}
+ 1307 |                     onSilenceTimerEnd={() => setMessages(p => p.map(m => (m.id === msg.id
+ 1308 |                         ? { ...m, negotiationCoachingData: m.negotiationCoachingData ? { ...m.negotiationCoachingData, showSilenceTimer: false } : undefined }
+ 1309 |                         : m)))}
+ 1310 |                 />
+ 1311 |             );
+ 1312 |         }
+ 1313 |         if (msg.isCode || (msg.role === 'system' && text.includes('```'))) {
+ 1314 |             return card(
+ 1315 |                 head(isLightTheme ? 'text-violet-600' : 'text-purple-300', <Code className="w-3.5 h-3.5"/>, 'Code Solution'),
+ 1316 |                 parts(text, md.codeText), `space-y-2 text-[13px] leading-relaxed ${slate}`);
+ 1317 |         }
+ 1318 |         const ic = msg.intent ? INTENT_CARDS[msg.intent] : undefined;
+ 1319 |         if (ic) {
+ 1320 |             return card(head(isLightTheme ? ic.light : ic.dark, ic.icon, ic.label), markdown(text, md[msg.intent!]), `text-[13px] leading-relaxed markdown-content ${slate}`);
+ 1321 |         }
+ 1322 |         if (msg.intent === 'what_to_answer') {
+ 1323 |             return card(head('text-emerald-400', null, 'Say this'), parts(text, md.what_to_answer), 'text-[14px] leading-relaxed overlay-text-primary');
+ 1324 |         }
+ 1325 |         return markdown(text, md.standard);
+ 1326 |     }, [isLightTheme, md, appearance, codeTheme, codeLineNumberColor, slate]);
+ 1327 | 
+ 1328 |     /* ───────────── render ───────────── */
+ 1329 | 
+ 1330 |     const badges: Array<{ on: boolean; label: string; cls: string; dot?: string; icon?: React.ReactNode }> = [
+ 1331 |         { on: onlyInterviewerMode, label: 'Interviewer Only', cls: 'bg-blue-500/15 text-blue-400 border-blue-500/20', dot: 'bg-blue-400 animate-pulse' },
+ 1332 |         { on: mockInterviewMode, label: 'Mock Interview', cls: 'bg-purple-500/15 text-purple-400 border-purple-500/20', dot: 'bg-purple-400 animate-pulse' },
+ 1333 |         { on: noiseCancellationEnabled, label: 'Noise Cancel', cls: 'bg-green-500/15 text-green-400 border-green-500/20', dot: 'bg-green-400' },
+ 1334 |         { on: screenContextStatus === 'available', label: 'Screen', cls: 'bg-violet-500/15 text-violet-400 border-violet-500/20', icon: <Monitor size={10}/> },
+ 1335 |         { on: screenContextStatus === 'failed', label: 'Screen Error', cls: 'bg-red-500/15 text-red-400 border-red-500/20', icon: <AlertCircle size={10}/> },
+ 1336 |     ];
+ 1337 | 
+ 1338 |     const vision = (() => {
+ 1339 |         const failed = screenContextStatus === 'failed' || !!latestVisionFailureReason;
+ 1340 |         const ok = (latestUsedImageInput || screenContextStatus === 'available') && !failed;
+ 1341 |         const reason = latestVisionFailureReason;
+ 1342 |         const failLabel = (reason && VISION_FAIL_LABELS[reason]) || 'Vision failed';
+ 1343 |         const failTitle = reason ? VISION_FAIL_TITLES[reason] || 'The vision provider failed for this turn.' : 'Screen vision did not return a result for this turn.';
+ 1344 |         const provLabel = latestVisionProviderUsed ? `Vision: ${latestVisionProviderUsed}` : 'Vision input used';
+ 1345 |         const provTitle = latestVisionProviderUsed && latestVisionModelUsed
+ 1346 |             ? `Latest answer used ${latestVisionProviderUsed} (${latestVisionModelUsed}) vision on the screenshot`
+ 1347 |             : latestVisionProviderUsed ? `Latest answer used ${latestVisionProviderUsed} vision on the screenshot`
+ 1348 |                 : 'The latest answer received direct image input from the attached screen';
+ 1349 |         const n = attachedContext.length;
+ 1350 |         return {
+ 1351 |             cls: failed ? getStatusToneClass('warn') : ok ? getStatusToneClass('ok') : 'overlay-text-primary',
+ 1352 |             title: n ? 'Attached screenshots will be sent to the vision provider when you send this turn' : failed ? failTitle : ok ? provTitle : 'No screen context attached',
+ 1353 |             label: n ? `${n} screen attached` : failed ? failLabel : ok ? provLabel : 'No screen context',
+ 1354 |         };
+ 1355 |     })();
+ 1356 | 
+ 1357 |     const quickActions: Array<[React.ElementType, string, () => void]> = [
+ 1358 |         [Pencil, 'What to answer?', () => handleWhatToSay()],
+ 1359 |         [MessageSquare, 'Clarify', handleClarify],
+ 1360 |         actionButtonMode === 'brainstorm' ? [Lightbulb, 'Brainstorm', handleBrainstorm] : [RefreshCw, 'Recap', handleRecap],
+ 1361 |         [HelpCircle, 'Follow Up Question', () => handleFollowUp('answer_predicted_question')],
+ 1362 |         [Code, 'Code', handleCodingHelp],
+ 1363 |         [Trash2, 'Clear', handleClear],
+ 1364 |     ];
+ 1365 | 
+ 1366 |     const popupY = (e: React.MouseEvent<HTMLElement>, offset: number) => {
+ 1367 |         const r = e.currentTarget.getBoundingClientRect();
+ 1368 |         return { x: window.screenX + r.left, y: window.screenY + r.top - offset - 8 };
+ 1369 |     };
+ 1370 | 
+ 1371 |     const showTranscriptPanel = (showTranscript && Boolean(rollingTranscript)) || stt.interviewer.status !== 'connected' || stt.user.status !== 'connected';
+ 1372 |     const visibleMessages = activeThread === 'screenshot' ? screenshotMessages : messages;
+ 1373 |     const canSend = !!inputValue.trim() || attachedContext.length > 0;
+ 1374 | 
+ 1375 |     return (
+ 1376 |         <div
+ 1377 |             ref={contentRef}
+ 1378 |             data-interface-theme={isGlassTheme ? 'liquid-glass' : undefined}
+ 1379 |             className="flex flex-col items-center w-fit mx-auto h-fit min-h-0 bg-transparent p-0 rounded-[24px] font-sans gap-2 overflow-hidden overlay-text-primary"
+ 1380 |             style={{ display: 'flex', flexDirection: 'column', minHeight: 0, maxHeight: maxAllowedHeight, overflow: 'hidden' }}
+ 1381 |         >
+ 1382 |             <AnimatePresence>
+ 1383 |                 {isExpanded && (
+ 1384 |                     <motion.div
+ 1385 |                         initial={{ opacity: 0, y: 20, scale: 0.95 }}
+ 1386 |                         animate={{ opacity: 1, y: 0, scale: 1 }}
+ 1387 |                         exit={{ opacity: 0, y: 20, scale: 0.95 }}
+ 1388 |                         transition={{ duration: 0.3, ease: 'easeInOut' }}
+ 1389 |                         className="flex flex-col items-center gap-2 w-full h-full min-h-0"
+ 1390 |                     >
+ 1391 |                         <div className="flex items-center w-full justify-between" style={{ WebkitAppRegion: 'drag' } as any}>
+ 1392 |                             <div style={{ WebkitAppRegion: 'no-drag' } as any}><WindowControls/></div>
+ 1393 |                             <div style={{ WebkitAppRegion: 'no-drag' } as any}>
+ 1394 |                                 <TopPill
+ 1395 |                                     expanded={isExpanded}
+ 1396 |                                     onToggle={() => setIsExpanded(!isExpanded)}
+ 1397 |                                     onQuit={() => (onEndMeeting ? onEndMeeting() : api.quitApp?.())}
+ 1398 |                                     appearance={appearance}
+ 1399 |                                     onLogoClick={() => api.setWindowMode?.('launcher')}
+ 1400 |                                 />
+ 1401 |                             </div>
+ 1402 |                             <div className="w-[138px]" />
+ 1403 |                         </div>
+ 1404 | 
+ 1405 |                         <div className="flex items-center gap-2 w-[600px] justify-center">
+ 1406 |                             {badges.filter(b => b.on).map(b => (
+ 1407 |                                 <span key={b.label} className={`flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-semibold tracking-wide border ${b.cls}`}>
+ 1408 |                                     {b.icon ?? <span className={`w-1.5 h-1.5 rounded-full ${b.dot}`} />}
+ 1409 |                                     {b.label}
+ 1410 |                                 </span>
+ 1411 |                             ))}
+ 1412 |                         </div>
+ 1413 | 
+ 1414 |                         <motion.div
+ 1415 |                             ref={shellRef}
+ 1416 |                             className="relative max-w-full backdrop-blur-2xl border rounded-[24px] flex flex-col draggable-area overlay-shell-surface overlay-text-primary"
+ 1417 |                             style={{ ...appearance.shellStyle, width: shellWidth, minHeight: '400px', flex: 1, height: '100%', overflow: 'hidden', resize: 'both', contain: 'layout paint' }}
+ 1418 |                         >
+ 1419 |                             {isGlassTheme && <GlassEffectLayer cornerRadius={24} parentRef={shellRef}/>}
+ 1420 | 
+ 1421 |                             <motion.div
+ 1422 |                                 ref={scrollContainerRef}
+ 1423 |                                 onScroll={handleScroll}
+ 1424 |                                 className="min-h-0 no-drag select-text pb-4"
+ 1425 |                                 data-answer-area="true"
+ 1426 |                                 style={{
+ 1427 |                                     flex: '1 1 auto', minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain',
+ 1428 |                                     scrollbarWidth: 'none', maxHeight: shellMaxH,
+ 1429 |                                     // Answers are read-only but must remain selectable/copyable; keep the
+ 1430 |                                     // scroll region out of the window-drag region so dragging selects text.
+ 1431 |                                     WebkitAppRegion: 'no-drag', userSelect: 'text', WebkitUserSelect: 'text',
+ 1432 |                                 } as any}
+ 1433 |                             >
+ 1434 |                                 <div className="relative flex flex-wrap items-center justify-center gap-1.5 px-4 pt-3 pb-1 no-drag">
+ 1435 |                                     <div className={`${statusPill} overlay-text-primary`} title={activeModeLabel ? `Active mode: ${activeModeLabel}` : 'No active mode selected'}>
+ 1436 |                                         <LayoutGrid className="h-3 w-3 opacity-70"/>
+ 1437 |                                         <span>{activeModeLabel ? `Mode: ${activeModeLabel}` : 'General mode'}</span>
+ 1438 |                                     </div>
+ 1439 |                                     <div className={`${statusPill} ${getStatusToneClass(sttSummary.tone)}`} title={sttSummary.detail}>
+ 1440 |                                         <Mic className="h-3 w-3 opacity-70"/><span>{sttSummary.label}</span>
+ 1441 |                                     </div>
+ 1442 |                                     <div className={`${statusPill} ${vision.cls}`} title={vision.title}>
+ 1443 |                                         <Monitor className="h-3 w-3 opacity-70"/><span>{vision.label}</span>
+ 1444 |                                     </div>
+ 1445 |                                     <div className={`${statusPill} overlay-text-primary`} title={`${llmPrivacyLabel}: ${llmProviderLabel}`}>
+ 1446 |                                         <ShieldCheck className="h-3 w-3 opacity-70"/><span>{llmPrivacyLabel}</span>
+ 1447 |                                     </div>
+ 1448 |                                 </div>
+ 1449 | 
+ 1450 |                                 <DynamicActionBar onAcceptAction={(action: DynamicActionPayload) => { void handleWhatToSay(action.promptInstruction); }} />
+ 1451 | 
+ 1452 |                                 {showTranscriptPanel ? (
+ 1453 |                                     <RollingTranscript
+ 1454 |                                         text={showTranscript ? rollingTranscript : ''}
+ 1455 |                                         isActive={isInterviewerSpeaking}
+ 1456 |                                         surfaceStyle={showTranscript ? appearance.transcriptStyle : undefined}
+ 1457 |                                         interviewerChannel={{ status: stt.interviewer.status, provider: stt.interviewer.provider, error: interviewerErr }}
+ 1458 |                                         microphoneChannel={{ status: stt.user.status, provider: stt.user.provider, error: stt.user.error }}
+ 1459 |                                         onCopyDiagnostics={copyDiagnostics}
+ 1460 |                                     />
+ 1461 |                                 ) : null}
+ 1462 | 
+ 1463 |                                 {(messages.length > 0 || screenshotMessages.length > 0 || isProcessing) && (
+ 1464 |                                     <motion.div className="p-4 space-y-3 no-drag select-text cursor-text">
+ 1465 |                                         <div className="flex items-center gap-1 px-1 py-1 mb-2 bg-white/5 rounded-lg w-fit">
+ 1466 |                                             {([['chat', 'Meeting Chat'], ['screenshot', 'Screenshot Analysis']] as const).map(([k, label]) => (
+ 1467 |                                                 <button
+ 1468 |                                                     key={k} onClick={() => setActiveThread(k)}
+ 1469 |                                                     className={`flex items-center gap-1 px-3 py-1 rounded-md text-[11px] font-medium transition-all ${activeThread === k ? 'bg-white/10 text-white shadow-sm' : 'text-white/50 hover:text-white/80'}`}
+ 1470 |                                                 >
+ 1471 |                                                     {k === 'screenshot' && <Camera className="w-3 h-3"/>}
+ 1472 |                                                     {label}
+ 1473 |                                                     {k === 'screenshot' && screenshotMessages.length > 0 && <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />}
+ 1474 |                                                 </button>
+ 1475 |                                             ))}
+ 1476 |                                         </div>
+ 1477 | 
+ 1478 |                                         {activeThread === 'screenshot' && visionStatus && (
+ 1479 |                                             <div className="flex items-center gap-2 px-3 py-2 mb-2 rounded-lg bg-blue-500/10 border border-blue-500/20 text-[11px] text-blue-300">
+ 1480 |                                                 {['processing', 'analyzing', 'vision', 'generating'].includes(visionStatus.status)
+ 1481 |                                                     ? <div className="w-1.5 h-1.5 rounded-full bg-blue-400 animate-pulse" />
+ 1482 |                                                     : visionStatus.status === 'complete' ? <Check className="w-3 h-3 text-emerald-400"/> : <Zap className="w-3 h-3 text-amber-400"/>}
+ 1483 |                                                 <span>{visionStatus.detail || visionStatus.status}</span>
+ 1484 |                                             </div>
+ 1485 |                                         )}
+ 1486 | 
+ 1487 |                                         {visibleMessages.map(msg => (
+ 1488 |                                             <MessageRow
+ 1489 |                                                 key={msg.id}
+ 1490 |                                                 msg={msg}
+ 1491 |                                                 isLightTheme={isLightTheme}
+ 1492 |                                                 appearance={appearance}
+ 1493 |                                                 onCopy={handleCopy}
+ 1494 |                                                 renderMessageText={renderMessageText}
+ 1495 |                                             />
+ 1496 |                                         ))}
+ 1497 | 
+ 1498 |                                         {isProcessing && (
+ 1499 |                                             <div className="flex justify-start">
+ 1500 |                                                 <div className="px-3 py-2 overlay-subtle-surface rounded-full border" style={appearance.subtleStyle}>
+ 1501 |                                                     <span className="text-[12px] overlay-text-muted">Generating...</span>
+ 1502 |                                                 </div>
+ 1503 |                                             </div>
+ 1504 |                                         )}
+ 1505 |                                         <div ref={messagesEndRef} />
+ 1506 |                                     </motion.div>
+ 1507 |                                 )}
+ 1508 | 
+ 1509 |                                 {liveInterviewActive && (
+ 1510 |                                     <div className="px-3 w-full max-w-full" data-stealth-ignore="true">
+ 1511 |                                         <div className={`rounded-xl border overflow-hidden ${SUBTLE}`} style={appearance.subtleStyle}>
+ 1512 |                                             <div className="flex items-center justify-between px-3 py-2 border-b" style={appearance.codeHeaderStyle}>
+ 1513 |                                                 <span className="text-[10px] uppercase tracking-widest font-semibold font-mono overlay-text-muted flex items-center gap-1.5">
+ 1514 |                                                     <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+ 1515 |                                                     Live Interview
+ 1516 |                                                     {liveTechnicalQA.length > 0 && <span className="text-[10px] overlay-text-muted font-normal normal-case">· {liveTechnicalQA.length} answered</span>}
+ 1517 |                                                 </span>
+ 1518 |                                                 <button onClick={() => api.stopLiveInterview?.()} className="px-2 py-0.5 rounded-md bg-rose-500/20 hover:bg-rose-500/30 transition-colors text-[10px] font-medium overlay-text-primary">Stop</button>
+ 1519 |                                             </div>
+ 1520 | 
+ 1521 |                                             {liveError && (
+ 1522 |                                                 <div className="mx-3 mt-2 px-3 py-2 rounded-lg border border-rose-500/40 bg-rose-500/15 text-[11px]">
+ 1523 |                                                     <div className="flex items-start gap-2">
+ 1524 |                                                         <AlertCircle className="w-3.5 h-3.5 shrink-0 mt-0.5 text-rose-400"/>
+ 1525 |                                                         <div className="flex-1 min-w-0">
+ 1526 |                                                             <p className="font-medium text-rose-300 mb-1">Live Interview Setup Error</p>
+ 1527 |                                                             <p className="text-rose-400/80 leading-relaxed">{liveError}</p>
+ 1528 |                                                             <p className="text-rose-400/60 mt-1">Restart the live interview after fixing the issue.</p>
+ 1529 |                                                         </div>
+ 1530 |                                                         <button onClick={() => setLiveError(null)} className="shrink-0 hover:opacity-70 text-rose-400/60"><X className="w-3 h-3"/></button>
+ 1531 |                                                     </div>
+ 1532 |                                                 </div>
+ 1533 |                                             )}
+ 1534 | 
+ 1535 |                                             {performanceAlertVisible && livePerformanceAlert && (
+ 1536 |                                                 <DismissibleAlert
+ 1537 |                                                     onClose={() => setPerformanceAlertVisible(false)}
+ 1538 |                                                     cls={livePerformanceAlert.type === 'critical' ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+ 1539 |                                                         : livePerformanceAlert.type === 'warning' ? 'bg-amber-500/15 border-amber-500/30 text-amber-300'
+ 1540 |                                                             : 'bg-blue-500/10 border-blue-500/20 text-blue-300'}
+ 1541 |                                                 >
+ 1542 |                                                     <Zap className="w-3.5 h-3.5 shrink-0"/>
+ 1543 |                                                     <span className="flex-1">{livePerformanceAlert.message}</span>
+ 1544 |                                                 </DismissibleAlert>
+ 1545 |                                             )}
+ 1546 | 
+ 1547 |                                             {liveTechnicalQA.length > 0 && (
+ 1548 |                                                 <div className="max-h-[280px] overflow-y-auto px-3 py-2 space-y-2">
+ 1549 |                                                     {liveTechnicalQA.map((qa, i) => (
+ 1550 |                                                         <div key={i} className="rounded-lg border border-violet-500/20 bg-violet-500/5 p-2.5">
+ 1551 |                                                             <div className="flex items-start gap-2 mb-1.5">
+ 1552 |                                                                 <span className="w-4 h-4 rounded-full bg-violet-500/20 flex items-center justify-center shrink-0 mt-0.5">
+ 1553 |                                                                     <span className="w-1.5 h-1.5 rounded-full bg-violet-400" />
+ 1554 |                                                                 </span>
+ 1555 |                                                                 <span className="text-[12px] font-medium overlay-text-primary leading-relaxed">{qa.question}</span>
+ 1556 |                                                             </div>
+ 1557 |                                                             {qa.answer ? (
+ 1558 |                                                                 <div className="ml-6 text-[11px] overlay-text-secondary leading-relaxed whitespace-pre-wrap border-l-2 border-violet-500/20 pl-2.5">
+ 1559 |                                                                     <ReactMarkdown components={md.standard} rehypePlugins={REHYPE_PLUGINS} remarkPlugins={REMARK_PLUGINS}>{qa.answer}</ReactMarkdown>
+ 1560 |                                                                 </div>
+ 1561 |                                                             ) : (
+ 1562 |                                                                 <div className="ml-6 flex items-center gap-1.5 text-[10px] overlay-text-muted">
+ 1563 |                                                                     <span className="w-1 h-1 bg-violet-400 rounded-full animate-pulse" />Generating answer...
+ 1564 |                                                                 </div>
+ 1565 |                                                             )}
+ 1566 |                                                         </div>
+ 1567 |                                                     ))}
+ 1568 |                                                 </div>
+ 1569 |                                             )}
+ 1570 | 
+ 1571 |                                             {liveTranscripts.length > 0 && (
+ 1572 |                                                 <div className="max-h-[120px] overflow-y-auto px-3 py-2 space-y-1 border-t" style={appearance.dividerStyle}>
+ 1573 |                                                     <span className="text-[9px] uppercase tracking-wider font-semibold overlay-text-muted block mb-1">Raw Transcript</span>
+ 1574 |                                                     {liveTranscripts.map((t, i) => (
+ 1575 |                                                         <div key={i} className="text-[11px] leading-relaxed">
+ 1576 |                                                             <span className={`font-semibold ${t.speaker === 'interviewer' ? 'text-violet-400' : t.speaker === 'user' ? 'text-emerald-400' : 'overlay-text-muted'}`}>
+ 1577 |                                                                 {t.speaker === 'interviewer' ? 'Interviewer' : t.speaker === 'user' ? 'You' : t.speaker}:
+ 1578 |                                                             </span>
+ 1579 |                                                             <span className="overlay-text-muted ml-1">{t.text}</span>
+ 1580 |                                                         </div>
+ 1581 |                                                     ))}
+ 1582 |                                                     <div ref={liveTranscriptsEndRef} />
+ 1583 |                                                 </div>
+ 1584 |                                             )}
+ 1585 | 
+ 1586 |                                             {liveCodeAnalysis.length > 0 && (
+ 1587 |                                                 <div className="px-3 pb-2 space-y-2 max-h-[250px] overflow-y-auto">
+ 1588 |                                                     {liveCodeAnalysis.map((a, i) => (
+ 1589 |                                                         <div key={i} className={`rounded-lg border p-2.5 ${SUBTLE}`} style={appearance.subtleStyle}>
+ 1590 |                                                             <div className="flex items-center justify-between mb-1.5">
+ 1591 |                                                                 <span className="text-[10px] uppercase tracking-wider font-semibold font-mono overlay-text-muted">{a.language} · Analysis</span>
+ 1592 |                                                                 <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-violet-500/15 text-violet-400 font-mono">{a.complexity?.timeComplexity}</span>
+ 1593 |                                                             </div>
+ 1594 |                                                             <p className="text-[12px] overlay-text-primary leading-relaxed mb-1.5 whitespace-pre-wrap">{a.explanation}</p>
+ 1595 |                                                             {a.complexity?.explanation && (
+ 1596 |                                                                 <p className="text-[11px] overlay-text-muted italic">Space: {a.complexity.spaceComplexity} · {a.complexity.explanation}</p>
+ 1597 |                                                             )}
+ 1598 |                                                             {a.executionResult && (
+ 1599 |                                                                 <div className="mt-1.5 pt-1.5 border-t" style={appearance.dividerStyle}>
+ 1600 |                                                                     <span className="text-[10px] font-mono overlay-text-muted">Exit: {a.executionResult.exitCode}</span>
+ 1601 |                                                                     {a.executionResult.stdout && <pre className="text-[11px] font-mono overlay-text-muted mt-1 whitespace-pre-wrap max-h-[80px] overflow-y-auto">{a.executionResult.stdout}</pre>}
+ 1602 |                                                                     {a.executionResult.stderr && <pre className="text-[11px] font-mono text-rose-400 mt-1 whitespace-pre-wrap max-h-[80px] overflow-y-auto">{a.executionResult.stderr}</pre>}
+ 1603 |                                                                 </div>
+ 1604 |                                                             )}
+ 1605 |                                                         </div>
+ 1606 |                                                     ))}
+ 1607 |                                                 </div>
+ 1608 |                                             )}
+ 1609 | 
+ 1610 |                                             {!liveTranscripts.length && !liveCodeAnalysis.length && !liveTechnicalQA.length && (
+ 1611 |                                                 <div className="px-3 py-6 text-center">
+ 1612 |                                                     <div className="w-5 h-5 mx-auto mb-2 overlay-text-muted opacity-30">
+ 1613 |                                                         <div className="w-2 h-2 rounded-full bg-emerald-500/60 animate-pulse mx-auto" />
+ 1614 |                                                     </div>
+ 1615 |                                                 </div>
+ 1616 |                                             )}
+ 1617 |                                         </div>
+ 1618 |                                     </div>
+ 1619 |                                 )}
+ 1620 |                             </motion.div>
+ 1621 | 
+ 1622 |                             <div className="relative z-20 pointer-events-auto" style={{ flex: '0 0 auto' }}>
+ 1623 |                                 {systemAudioWarning && (
+ 1624 |                                     <Banner
+ 1625 |                                         c={BANNER.yellow}
+ 1626 |                                         title="Screen Recording Permission Denied"
+ 1627 |                                         body={systemAudioWarning}
+ 1628 |                                         path={WARN_PATH}
+ 1629 |                                         onBtn={() => api.openExternal?.('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture')}
+ 1630 |                                         onClose={() => setSystemAudioWarning(null)}
+ 1631 |                                     />
+ 1632 |                                 )}
+ 1633 |                                 {sttNotConfigured && (
+ 1634 |                                     <Banner
+ 1635 |                                         c={BANNER.orange}
+ 1636 |                                         title="Transcription Not Configured"
+ 1637 |                                         body="No STT provider selected. Open Settings → Audio to pick one."
+ 1638 |                                         path={MIC_PATH}
+ 1639 |                                         onBtn={() => api.toggleSettingsWindow?.()}
+ 1640 |                                         onClose={() => setSttNotConfigured(false)}
+ 1641 |                                     />
+ 1642 |                                 )}
+ 1643 |                             </div>
+ 1644 | 
+ 1645 |                             <div className="relative z-40 pointer-events-auto" style={{ flexShrink: 0, margin: 0, WebkitAppRegion: 'no-drag' } as any}>
+ 1646 |                                 <ErrorBoundary context="QuickActions">
+ 1647 |                                     <div className={`flex flex-wrap justify-center items-center gap-1.5 px-4 pb-3 ${rollingTranscript && showTranscript ? 'pt-1' : 'pt-3'}`}>
+ 1648 |                                         {quickActions.map(([Icon, label, onClick]) => (
+ 1649 |                                             <button key={label} onClick={onClick} className={chip} style={appearance.chipStyle}>
+ 1650 |                                                 <Icon className="w-3 h-3 opacity-70"/> {label}
+ 1651 |                                             </button>
+ 1652 |                                         ))}
+ 1653 |                                     </div>
+ 1654 |                                 </ErrorBoundary>
+ 1655 | 
+ 1656 |                                 <ErrorBoundary context="OverlayInput">
+ 1657 |                                     <div className="p-3 pt-0 sticky bottom-0 z-10" style={{ background: appearance.shellStyle.backgroundColor, WebkitAppRegion: 'no-drag' } as any}>
+ 1658 |                                         {attachedContext.length > 0 && (
+ 1659 |                                             <>
+ 1660 |                                                 <div className={`mb-2 rounded-lg p-2 transition-all duration-200 border ${SUBTLE}`} style={appearance.subtleStyle}>
+ 1661 |                                                     <div className="flex items-center justify-between mb-1.5">
+ 1662 |                                                         <span className="text-[11px] font-medium overlay-text-primary">
+ 1663 |                                                             {attachedContext.length} screenshot{attachedContext.length > 1 ? 's' : ''} attached
+ 1664 |                                                         </span>
+ 1665 |                                                         <button
+ 1666 |                                                             onClick={() => setAttachedContext([])} title="Remove all" style={appearance.iconStyle}
+ 1667 |                                                             className="p-1 rounded-full transition-colors overlay-icon-surface overlay-icon-surface-hover overlay-text-interactive"
+ 1668 |                                                         >
+ 1669 |                                                             <X className="w-3.5 h-3.5"/>
+ 1670 |                                                         </button>
+ 1671 |                                                     </div>
+ 1672 |                                                     <div className="flex gap-1.5 overflow-x-auto max-w-full pb-1">
+ 1673 |                                                         {attachedContext.map((ctx, idx) => (
+ 1674 |                                                             <div key={ctx.path} className="relative group/thumb flex-shrink-0">
+ 1675 |                                                                 <img src={ctx.preview} alt={`Screenshot ${idx + 1}`} className={`h-10 w-auto rounded border ${isLightTheme ? 'border-black/15' : 'border-white/20'}`} />
+ 1676 |                                                                 <button
+ 1677 |                                                                     onClick={() => setAttachedContext(p => p.filter((_, i) => i !== idx))} title="Remove"
+ 1678 |                                                                     className="absolute -top-1 -right-1 w-4 h-4 bg-red-500/80 hover:bg-red-500 rounded-full flex items-center justify-center opacity-0 group-hover/thumb:opacity-100 transition-opacity"
+ 1679 |                                                                 >
+ 1680 |                                                                     <X className="w-2.5 h-2.5 text-white"/>
+ 1681 |                                                                 </button>
+ 1682 |                                                             </div>
+ 1683 |                                                         ))}
+ 1684 |                                                     </div>
+ 1685 |                                                     <span className="text-[10px] overlay-text-muted">Ask a question or click Answer</span>
+ 1686 |                                                 </div>
+ 1687 | 
+ 1688 |                                                 <div className="flex flex-wrap items-center gap-1.5 mb-2">
+ 1689 |                                                     <span className="text-[10px] font-medium overlay-text-muted mr-0.5">Analyze as:</span>
+ 1690 |                                                     {SCREENSHOT_ANALYSIS_MODES.map(m => (
+ 1691 |                                                         <button
+ 1692 |                                                             key={m} onClick={() => setScreenshotAnalysisMode(m)}
+ 1693 |                                                             className={`px-2 py-0.5 rounded-full text-[10px] font-medium transition-all duration-150 ${screenshotAnalysisMode === m ? 'bg-[#007AFF] text-white shadow-sm' : 'overlay-icon-surface overlay-text-interactive hover:opacity-80'}`}
+ 1694 |                                                             style={screenshotAnalysisMode === m ? undefined : appearance.iconStyle}
+ 1695 |                                                         >
+ 1696 |                                                             {MODE_LABELS[m]}
+ 1697 |                                                         </button>
+ 1698 |                                                     ))}
+ 1699 |                                                     {screenshotAnalysisMode === 'dsa' && (
+ 1700 |                                                         <select
+ 1701 |                                                             value={dsaLanguage} onChange={(e) => setDsaLanguage(e.target.value)} style={appearance.iconStyle}
+ 1702 |                                                             className="ml-1 px-1.5 py-0.5 rounded text-[10px] font-medium overlay-icon-surface overlay-text-interactive border-0 outline-none cursor-pointer"
+ 1703 |                                                         >
+ 1704 |                                                             {DSA_LANGUAGES.map(l => <option key={l} value={l}>{l}</option>)}
+ 1705 |                                                         </select>
+ 1706 |                                                     )}
+ 1707 |                                                 </div>
+ 1708 |                                             </>
+ 1709 |                                         )}
+ 1710 | 
+ 1711 |                                         {stealthHotkeyConflict && (
+ 1712 |                                             <Notice
+ 1713 |                                                 box="border-rose-400/40 bg-rose-500/10"
+ 1714 |                                                 btn="bg-rose-500/20 hover:bg-rose-500/30"
+ 1715 |                                                 btnLabel="Rebind"
+ 1716 |                                                 onBtn={() => api.openSettingsTab?.('keybinds')}
+ 1717 |                                                 onClose={() => setStealthHotkeyConflict(null)}
+ 1718 |                                             >
+ 1719 |                                                 Stealth typing hotkey <kbd className="px-1 py-0.5 rounded bg-white/10 font-mono text-[10px]">{stealthHotkeyConflict}</kbd> is already in use. Click the input to activate, or rebind in Settings.
+ 1720 |                                             </Notice>
+ 1721 |                                         )}
+ 1722 |                                         {stealthPermissionMissing && (
+ 1723 |                                             <Notice
+ 1724 |                                                 box="border-amber-400/40 bg-amber-500/10"
+ 1725 |                                                 btn="bg-amber-500/20 hover:bg-amber-500/30"
+ 1726 |                                                 btnLabel="Open Settings"
+ 1727 |                                                 onBtn={() => api.stealthTapOpenSettings?.()}
+ 1728 |                                                 onClose={() => setStealthPermissionMissing(false)}
+ 1729 |                                             >
+ 1730 |                                                 Stealth typing needs Accessibility access. Grant it in System Settings, then restart Natively.
+ 1731 |                                             </Notice>
+ 1732 |                                         )}
+ 1733 | 
+ 1734 |                                         <div className="relative w-full no-drag" style={{ WebkitAppRegion: 'no-drag' } as any}>
+ 1735 |                                             <input
+ 1736 |                                                 ref={textInputRef}
+ 1737 |                                                 type="text"
+ 1738 |                                                 value={inputValue}
+ 1739 |                                                 onChange={(e) => setInputValue(e.target.value)}
+ 1740 |                                                 onKeyDown={(e) => {
+ 1741 |                                                     if (e.key !== 'Enter') return;
+ 1742 |                                                     if ((e.ctrlKey || e.metaKey) && e.shiftKey) { e.preventDefault(); handleCodingHelp(); }
+ 1743 |                                                     else if (!e.shiftKey) { e.preventDefault(); handleManualSubmit(); }
+ 1744 |                                                 }}
+ 1745 |                                                 placeholder="Enter a technology or topic (e.g., Java 8 features)..."
+ 1746 |                                                 className={`w-full border focus:ring-1 rounded-xl pl-3 pr-10 py-2.5 focus:outline-none transition-all duration-200 ease-sculpted text-[13px] leading-relaxed no-drag cursor-text ${inputClass}`}
+ 1747 |                                                 style={{
+ 1748 |                                                     ...appearance.inputStyle,
+ 1749 |                                                     WebkitAppRegion: 'no-drag',
+ 1750 |                                                     pointerEvents: 'auto',
+ 1751 |                                                     userSelect: 'text',
+ 1752 |                                                 } as any}
+ 1753 |                                             />
+ 1754 |                                         </div>
+ 1755 | 
+ 1756 |                                         <div className="flex items-center justify-between mt-3 px-0.5">
+ 1757 |                                             <div className="flex items-center gap-1.5">
+ 1758 |                                                 <button
+ 1759 |                                                     data-model-selector-toggle="true"
+ 1760 |                                                     onClick={(e) => { if (contentRef.current) api.toggleModelSelector?.(popupY(e, 200)); }}
+ 1761 |                                                     className="flex items-center gap-2 px-3 py-1.5 border rounded-lg transition-colors text-xs font-medium w-[140px] interaction-base interaction-press cursor-pointer pointer-events-auto overlay-control-surface overlay-text-interactive"
+ 1762 |                                                     style={appearance.controlStyle}
+ 1763 |                                                 >
+ 1764 |                                                     <span className="truncate min-w-0 flex-1">{modelLabel(currentModel)}</span>
+ 1765 |                                                     <ChevronDown className="shrink-0 transition-transform" size={14}/>
+ 1766 |                                                 </button>
+ 1767 | 
+ 1768 |                                                 <div className="w-px h-3 mx-1" style={appearance.dividerStyle} />
+ 1769 | 
+ 1770 |                                                 <button
+ 1771 |                                                     onClick={(e) => {
+ 1772 |                                                         if (isSettingsOpen) return api.toggleSettingsWindow?.();
+ 1773 |                                                         if (contentRef.current) api.toggleSettingsWindow?.(popupY(e, 238));
+ 1774 |                                                     }}
+ 1775 |                                                     className={`w-7 h-7 flex items-center justify-center rounded-lg interaction-base interaction-press overlay-icon-surface overlay-icon-surface-hover ${isSettingsOpen ? 'overlay-text-primary' : 'overlay-text-interactive'}`}
+ 1776 |                                                     style={appearance.iconStyle}
+ 1777 |                                                 >
+ 1778 |                                                     <SlidersHorizontal className="w-3.5 h-3.5"/>
+ 1779 |                                                 </button>
+ 1780 |                                             </div>
+ 1781 | 
+ 1782 |                                             <button
+ 1783 |                                                 onClick={handleManualSubmit} disabled={!canSend}
+ 1784 |                                                 className={`w-7 h-7 rounded-full flex items-center justify-center interaction-base interaction-press ${canSend ? 'bg-[#007AFF] text-white shadow-lg shadow-blue-500/20 hover:bg-[#0071E3]' : 'overlay-icon-surface overlay-text-muted cursor-not-allowed'}`}
+ 1785 |                                                 style={canSend ? undefined : appearance.iconStyle}
+ 1786 |                                             >
+ 1787 |                                                 <ArrowRight className="w-3.5 h-3.5"/>
+ 1788 |                                             </button>
+ 1789 |                                         </div>
+ 1790 |                                     </div>
+ 1791 |                                 </ErrorBoundary>
+ 1792 |                             </div>
+ 1793 |                         </motion.div>
+ 1794 |                     </motion.div>
+ 1795 |                 )}
+ 1796 |             </AnimatePresence>
+ 1797 |         </div>
+ 1798 |     );
+ 1799 | };
+ 1800 | 
+ 1801 | export default NativelyInterface;
+

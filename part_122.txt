@@ -1,0 +1,2060 @@
+===== FILE: electron_backup_safe/live-interview/LanguageRouter.ts | total lines: 89 =====
+    1 | import { classifyIntent, ConversationIntent } from '../llm/IntentClassifier';
+    2 | 
+    3 | export type DetectedLanguage = 'en' | 'mr' | 'hi';
+    4 | 
+    5 | export interface RoutedTranscript {
+    6 |   text: string;
+    7 |   language: DetectedLanguage;
+    8 |   intent: ConversationIntent;
+    9 |   confidence: number;
+   10 |   isQuestion: boolean;
+   11 |   isCasual: boolean;
+   12 | }
+   13 | 
+   14 | const CASUAL_PATTERNS: RegExp[] = [
+   15 |   /^(um|uh|okay|ok|right|yeah|yes|no|hmm|ah|oh|so|well|like|actually|basically|literally|just)$/i,
+   16 |   /(thanks|thank you|alright|sure|great|good|nice|cool|awesome|perfect)$/i,
+   17 |   /(how are you|how's it going|nice to meet you|good to see you)/i,
+   18 |   /(weather|traffic|weekend|how was your)/i,
+   19 | ];
+   20 | 
+   21 | const QUESTION_PATTERNS: RegExp[] = [
+   22 |   /\?/,
+   23 |   /^(what|why|how|when|where|who|which|can|could|would|will|do|does|did|is|are|have|has)/i,
+   24 |   /(tell me|explain|describe|define|walk me through)/i,
+   25 | ];
+   26 | 
+   27 | function detectLanguage(text: string): DetectedLanguage {
+   28 |   const devanagariRange = /[\u0900-\u097F]/;
+   29 |   const devanagariCount = (text.match(devanagariRange) || []).length;
+   30 |   if (devanagariCount === 0) return 'en';
+   31 | 
+   32 |   const mrIndicators = /(आहे|नाही|का\b|मी|तुम्ही|आम्ही|होय|नका|तरी|ती|ते|हा|ही|हे)/;
+   33 |   const hiIndicators = /(है|हूँ|हो|का\b|की\b|के\b|मैं|तुम|आप|हम|हाँ|नहीं|था|थी|थे|गया|गयी)/;
+   34 | 
+   35 |   const mrScore = (text.match(mrIndicators) || []).length;
+   36 |   const hiScore = (text.match(hiIndicators) || []).length;
+   37 | 
+   38 |   if (mrScore >= hiScore && mrScore > 0) return 'mr';
+   39 |   if (hiScore > mrScore) return 'hi';
+   40 |   return 'en';
+   41 | }
+   42 | 
+   43 | function isCasualDiscussion(text: string): boolean {
+   44 |   const cleaned = text.trim().toLowerCase();
+   45 |   if (cleaned.length < 5) return true;
+   46 |   for (const p of CASUAL_PATTERNS) {
+   47 |     if (p.test(cleaned)) return true;
+   48 |   }
+   49 |   return false;
+   50 | }
+   51 | 
+   52 | function isDirectQuestion(text: string): boolean {
+   53 |   for (const p of QUESTION_PATTERNS) {
+   54 |     if (p.test(text.trim())) return true;
+   55 |   }
+   56 |   return false;
+   57 | }
+   58 | 
+   59 | export async function routeTranscript(
+   60 |   text: string,
+   61 |   recentContext: string,
+   62 |   assistantMessageCount: number,
+   63 | ): Promise<RoutedTranscript> {
+   64 |   const language = detectLanguage(text);
+   65 |   const casual = isCasualDiscussion(text);
+   66 |   const question = isDirectQuestion(text);
+   67 | 
+   68 |   if (casual) {
+   69 |     return {
+   70 |       text,
+   71 |       language,
+   72 |       intent: 'general',
+   73 |       confidence: 0.9,
+   74 |       isQuestion: false,
+   75 |       isCasual: true,
+   76 |     };
+   77 |   }
+   78 | 
+   79 |   const intentResult = await classifyIntent(text, recentContext, assistantMessageCount);
+   80 | 
+   81 |   return {
+   82 |     text,
+   83 |     language,
+   84 |     intent: intentResult.intent,
+   85 |     confidence: intentResult.confidence,
+   86 |     isQuestion: question,
+   87 |     isCasual: false,
+   88 |   };
+   89 | }
+
+===== FILE: electron_backup_safe/live-interview/LiveInterviewService.ts | total lines: 322 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import { AudioPipeline } from './AudioPipeline';
+    3 | import { CodeExecutor, ExecutionEnginesConfig, ExecutionResult } from './CodeExecutor';
+    4 | import { ResourceMonitor, ResourceSnapshot } from './ResourceMonitor';
+    5 | import { ComplexityAnalyzer, ComplexityResult } from './ComplexityAnalyzer';
+    6 | import { LiveTranscriber } from './LiveTranscriber';
+    7 | import { routeTranscript, RoutedTranscript } from './LanguageRouter';
+    8 | 
+    9 | export interface LiveInterviewConfig {
+   10 |   engineConfig?: Partial<ExecutionEnginesConfig>;
+   11 |   resourceMonitorIntervalMs?: number;
+   12 |   cpuThreshold?: number;
+   13 |   memoryThresholdMB?: number;
+   14 | }
+   15 | 
+   16 | export interface TranscriptEvent {
+   17 |   text: string;
+   18 |   speaker: string;
+   19 |   isFinal: boolean;
+   20 |   timestamp: number;
+   21 | }
+   22 | 
+   23 | export interface CodeAnalysisEvent {
+   24 |   originalCode: string;
+   25 |   language: string;
+   26 |   explanation: string;
+   27 |   executionResult: ExecutionResult | null;
+   28 |   complexity: ComplexityResult;
+   29 | }
+   30 | 
+   31 | export interface PerformanceAlert {
+   32 |   cpuPercent: number;
+   33 |   memoryMB: number;
+   34 |   message: string;
+   35 | }
+   36 | 
+   37 | export interface TechnicalQuestionEvent {
+   38 |   text: string;
+   39 |   answer: string;
+   40 |   timestamp: number;
+   41 |   isTechnical: boolean;
+   42 | }
+   43 | 
+   44 | const TECHNICAL_TERM_PATTERNS: RegExp[] = [
+   45 |   /\b(big O|time complexity|space complexity|asymptotic|complexity analysis)\b/i,
+   46 |   /\b(O\(|Ω\(|Θ\(|big oh|big omega|big theta)\b/i,
+   47 |   /\b(algorithm|data structure|sorting|searching|traversal|recursion|iteration)\b/i,
+   48 |   /\b(DFS|BFS|binary search|binary tree|BST|linked list|hash map|hash table|hashmap|hashtable)\b/i,
+   49 |   /\b(stack|queue|heap|trie|graph|tree|array|tuple|set|map|dictionary|deque)\b/i,
+   50 |   /\b(dynamic programming|DP|memoization|tabulation|backtracking|greedy algorithm|divide and conquer)\b/i,
+   51 |   /\b(quick sort|merge sort|bubble sort|insertion sort|selection sort|heap sort|radix sort|counting sort)\b/i,
+   52 |   /\b(function|class|method|variable|syntax|bug|debug|error|exception|thread|async|await|promise|callback|closure|prototype)\b/i,
+   53 |   /\b(JavaScript|Python|Java|C\+\+|TypeScript|Go|Rust|Ruby|Swift|Kotlin|PHP|HTML|CSS|SQL|React|Node|Angular|Vue)\b/i,
+   54 |   /\b(API|REST|GraphQL|HTTP|HTTPS|TCP|IP|DNS|load balancer|microservice|container|Docker|Kubernetes|CI|CD)\b/i,
+   55 |   /\b(database|index|query|join|normalization|transaction|ACID|CAP theorem|NoSQL|SQL injection|ORM)\b/i,
+   56 |   /\b(system design|architecture|scalability|latency|throughput|consistency|availability|partition tolerance|eventual consistency)\b/i,
+   57 |   /\b(parallelism|concurrency|mutex|semaphore|deadlock|race condition|synchronization|lock|atomic|thread safe)\b/i,
+   58 |   /\b(compile|compiler|interpreter|transpiler|runtime|VM|virtual machine|garbage collection|memory leak|memory management)\b/i,
+   59 |   /\b(unit test|integration test|end to end test|TDD|testing|assert|mock|stub|spy)\b/i,
+   60 |   /\b(design pattern|singleton|factory|observer|strategy|decorator|adapter|builder|prototype)\b/i,
+   61 | ];
+   62 | 
+   63 | const TECHNICAL_QUESTION_PATTERNS: RegExp[] = [
+   64 |   /\b(how does|how would|how do|what is|what are|why is|why does|explain|describe|compare|contrast|difference between|define|list|tell me about)\b/i,
+   65 | ];
+   66 | 
+   67 | const NOISE_PATTERNS: RegExp[] = [
+   68 |   /^(um|uh|okay|ok|right|yeah|yes|no|hmm|ah|oh|so|well|like|actually|basically|literally|just)$/i,
+   69 |   /(thanks|thank you|alright|sure|great|good|nice|cool|awesome|perfect)$/i,
+   70 | ];
+   71 | 
+   72 | export class LiveInterviewService extends EventEmitter {
+   73 |   private _audioPipeline: AudioPipeline;
+   74 |   private _codeExecutor: CodeExecutor;
+   75 |   private _resourceMonitor: ResourceMonitor;
+   76 |   private _complexityAnalyzer: ComplexityAnalyzer;
+   77 |   private _transcriber: LiveTranscriber;
+   78 |   private _isActive = false;
+   79 |   private _lastTechnicalEmitTime = 0;
+   80 |   private readonly _TECHNICAL_COOLDOWN_MS = 3000;
+   81 |   private _pendingTechnicalText = '';
+   82 |   private _assistantMessageCount = 0;
+   83 |   private _recentContext: string[] = [];
+   84 |   // Speaker diarization: when true, only process interviewer utterances and
+   85 |   // silently drop the candidate's own speech segments in live interview mode.
+   86 |   private _filterOwnVoice = true;
+   87 | 
+   88 |   constructor(config?: LiveInterviewConfig) {
+   89 |     super();
+   90 |     this._audioPipeline = new AudioPipeline();
+   91 |     this._codeExecutor = new CodeExecutor(config?.engineConfig);
+   92 |     this._resourceMonitor = new ResourceMonitor();
+   93 |     this._complexityAnalyzer = new ComplexityAnalyzer();
+   94 |     this._transcriber = new LiveTranscriber();
+   95 | 
+   96 |     if (config?.cpuThreshold !== undefined || config?.memoryThresholdMB !== undefined) {
+   97 |       this._resourceMonitor.setThresholds(
+   98 |         config.cpuThreshold ?? 80,
+   99 |         config.memoryThresholdMB ?? 500,
+  100 |       );
+  101 |     }
+  102 | 
+  103 |     this._resourceMonitor.onAlert = (snapshot: ResourceSnapshot) => {
+  104 |       if (!this._isActive) return;
+  105 |       const alert: PerformanceAlert = {
+  106 |         cpuPercent: snapshot.cpuPercent,
+  107 |         memoryMB: snapshot.memoryMB,
+  108 |         message: '',
+  109 |       };
+  110 |       this.emit('performance-alert', alert);
+  111 |     };
+  112 | 
+  113 |   }
+  114 | 
+  115 |   processTextTranscript(text: string, speaker: string): void {
+  116 |     if (!this._isActive) return;
+  117 | 
+  118 |     const cleaned = text.trim();
+  119 |     if (!cleaned || this._isNoise(cleaned)) return;
+  120 | 
+  121 |     this.emit('transcript', {
+  122 |       text: cleaned,
+  123 |       speaker: speaker as 'interviewer' | 'user',
+  124 |       isFinal: true,
+  125 |       timestamp: Date.now(),
+  126 |     });
+  127 | 
+  128 |     if (speaker === 'user') return;
+  129 | 
+  130 |     this._recentContext.push(cleaned);
+  131 |     if (this._recentContext.length > 20) {
+  132 |       this._recentContext = this._recentContext.slice(-20);
+  133 |     }
+  134 | 
+  135 |     if (this._isTechnicalQuestion(cleaned)) {
+  136 |       this._onTechnicalQuestionDetected(cleaned);
+  137 |     }
+  138 |   }
+  139 | 
+  140 |   get isActive(): boolean {
+  141 |     return this._isActive;
+  142 |   }
+  143 | 
+  144 |   async start(inputDeviceId?: string): Promise<void> {
+  145 |     if (this._isActive) return;
+  146 |     this._isActive = true;
+  147 | 
+  148 |     // Reset language + intent classifier state for fresh session
+  149 |     this._pendingTechnicalText = '';
+  150 |     this._assistantMessageCount = 0;
+  151 |     this._recentContext = [];
+  152 | 
+  153 |     await this._transcriber.start().catch((err: Error) => {
+  154 |       console.error('[LiveInterviewService] Transcriber start failed:', err.message);
+  155 |     });
+  156 | 
+  157 |     await this._audioPipeline.start(inputDeviceId || 'default');
+  158 |     this._resourceMonitor.start();
+  159 | 
+  160 |     console.log('[LiveInterviewService] Started — waiting for real audio input');
+  161 |     this.emit('started');
+  162 |   }
+  163 | 
+  164 |   async stop(): Promise<void> {
+  165 |     if (!this._isActive) return;
+  166 |     this._isActive = false;
+  167 | 
+  168 |     // Force-stop in reverse order: audio pipeline first (cuts the data source),
+  169 |     // then transcriber (aborts any in-flight inference),
+  170 |     // then resource monitor. Do NOT await — use fire-and-forget with synchronous
+  171 |     // state reset to guarantee the renderer gets 'stopped' immediately.
+  172 |     this._audioPipeline.removeAllListeners('speech-segment');
+  173 |     this._audioPipeline.removeAllListeners('speech-detected');
+  174 |     this._audioPipeline.removeAllListeners('error');
+  175 |     this._audioPipeline.stop().catch(() => {});
+  176 | 
+  177 |     this._transcriber.removeAllListeners('transcript');
+  178 |     this._transcriber.removeAllListeners('error');
+  179 |     this._transcriber.stop().catch(() => {});
+  180 | 
+  181 |     this._resourceMonitor.stop();
+  182 | 
+  183 |     // Purge all text buffers
+  184 |     this._pendingTechnicalText = '';
+  185 |     this._assistantMessageCount = 0;
+  186 |     this._recentContext = [];
+  187 | 
+  188 |     console.log('[LiveInterviewService] Stopped — all pipelines terminated, buffers cleared');
+  189 |     this.emit('stopped');
+  190 |   }
+  191 | 
+  192 |   private _isNoise(text: string): boolean {
+  193 |     const t = text.trim();
+  194 |     if (!t || t.length < 3) return true;
+  195 |     for (const p of NOISE_PATTERNS) {
+  196 |       if (p.test(t)) return true;
+  197 |     }
+  198 |     return false;
+  199 |   }
+  200 | 
+  201 |   private _isTechnicalQuestion(text: string): boolean {
+  202 |     let score = 0;
+  203 |     for (const p of TECHNICAL_TERM_PATTERNS) {
+  204 |       if (p.test(text)) score += 2;
+  205 |     }
+  206 |     for (const p of TECHNICAL_QUESTION_PATTERNS) {
+  207 |       if (p.test(text)) score += 3;
+  208 |     }
+  209 |     if (text.length < 8) score -= 1;
+  210 |     if (text.length > 200) score += 1;
+  211 |     if (/[?]/.test(text)) score += 1;
+  212 |     return score >= 3;
+  213 |   }
+  214 | 
+  215 |   private _onTechnicalQuestionDetected(text: string): void {
+  216 |     if (!this._isActive) return;
+  217 |     const now = Date.now();
+  218 |     if (now - this._lastTechnicalEmitTime < this._TECHNICAL_COOLDOWN_MS) return;
+  219 |     this._lastTechnicalEmitTime = now;
+  220 | 
+  221 |     this.emit('technical-question', {
+  222 |       text,
+  223 |       answer: '',
+  224 |       timestamp: now,
+  225 |       isTechnical: true,
+  226 |     });
+  227 | 
+  228 |     this._routeToGemini(text);
+  229 |   }
+  230 | 
+  231 |   private async _routeToGemini(text: string): Promise<void> {
+  232 |     if (!this._isActive) return;
+  233 |     try {
+  234 |       const LLMHelper = require('../LLMHelper');
+  235 |       const llmHelper = LLMHelper.LLMHelper?.getInstance?.();
+  236 | 
+  237 |       if (!llmHelper || !llmHelper.generateContent) {
+  238 |         console.log('[LiveInterviewService] Gemini not available');
+  239 |         this._detectCodeInText(text);
+  240 |         return;
+  241 |       }
+  242 | 
+  243 |       const technicalPrompt = `You are a technical interview assistant. The following was detected as a technical question or concept from a live interview transcript:
+  244 | 
+  245 | "${text}"
+  246 | 
+  247 | Provide a clear, structured technical answer with:
+  248 | 1. A concise definition or direct answer
+  249 | 2. Key bullet points covering important aspects
+  250 | 3. Code examples if applicable (use markdown code blocks with language identifiers)
+  251 | 4. Time/space complexity analysis if relevant
+  252 | 5. Common pitfalls or edge cases to consider
+  253 | 6. Related concepts the interviewer might ask about next
+  254 | 
+  255 | Format your response using markdown with clear section headers.`;
+  256 | 
+  257 |       console.log("[DEBUG LIVE] --> Transcription payload sent to LLM.");
+  258 |       const response = await llmHelper.generateContent([
+  259 |         { role: 'user', parts: [{ text: technicalPrompt }] }
+  260 |       ]);
+  261 | 
+  262 |       const answerText = typeof response === 'string' ? response : response?.text || '';
+  263 |       if (answerText) {
+  264 |         this._assistantMessageCount++;
+  265 |         this.emit('technical-question', {
+  266 |           text,
+  267 |           answer: answerText,
+  268 |           timestamp: Date.now(),
+  269 |           isTechnical: true,
+  270 |         });
+  271 |         this._detectCodeInText(answerText);
+  272 |       }
+  273 |     } catch (err) {
+  274 |       console.error('[LiveInterviewService] Gemini error:', err);
+  275 |     }
+  276 |   }
+  277 | 
+  278 |   private _detectCodeInText(text: string): void {
+  279 |     if (!this._isActive) return;
+  280 |     const codeBlockRegex = /```(\w+)?\n([\s\S]*?)```/g;
+  281 |     let match;
+  282 |     let hasCode = false;
+  283 | 
+  284 |     while ((match = codeBlockRegex.exec(text)) !== null) {
+  285 |       hasCode = true;
+  286 |       const language = match[1] || 'javascript';
+  287 |       const code = match[2].trim();
+  288 |       const analysis = this._analyzeCodeSync(code, language);
+  289 |       this.emit('code-analysis', analysis);
+  290 |     }
+  291 |   }
+  292 | 
+  293 |   private _analyzeCodeSync(code: string, language: string): CodeAnalysisEvent {
+  294 |     const complexity = this._complexityAnalyzer.analyze(code, language);
+  295 |     return {
+  296 |       originalCode: code,
+  297 |       language,
+  298 |       explanation: '',
+  299 |       executionResult: null,
+  300 |       complexity,
+  301 |     };
+  302 |   }
+  303 | 
+  304 |   async analyzeCode(code: string, language: string): Promise<CodeAnalysisEvent> {
+  305 |     let executionResult: ExecutionResult | null = null;
+  306 |     try {
+  307 |       executionResult = await this._codeExecutor.execute({ sourceCode: code, language });
+  308 |     } catch {
+  309 |       executionResult = null;
+  310 |     }
+  311 | 
+  312 |     const complexity = this._complexityAnalyzer.analyze(code, language);
+  313 | 
+  314 |     return {
+  315 |       originalCode: code,
+  316 |       language,
+  317 |       explanation: '',
+  318 |       executionResult,
+  319 |       complexity,
+  320 |     };
+  321 |   }
+  322 | }
+
+===== FILE: electron_backup_safe/live-interview/LiveTranscriber.ts | total lines: 34 =====
+    1 | import { EventEmitter } from 'events';
+    2 | 
+    3 | export interface LiveTranscriberConfig {
+    4 |   modelId?: string;
+    5 |   cacheDir?: string;
+    6 | }
+    7 | 
+    8 | export class LiveTranscriber extends EventEmitter {
+    9 |   private _isReady = false;
+   10 |   private _isActive = false;
+   11 | 
+   12 |   constructor(config?: LiveTranscriberConfig) {
+   13 |     super();
+   14 |   }
+   15 | 
+   16 |   async start(): Promise<void> {
+   17 |     if (this._isActive) return;
+   18 |     this._isActive = true;
+   19 |     this._isReady = true;
+   20 |     this.emit('ready');
+   21 |   }
+   22 | 
+   23 |   transcribe(data: { text: string }): void {
+   24 |     if (!this._isActive || !this._isReady) return;
+   25 |     const text = (data.text || '').trim();
+   26 |     if (!text) return;
+   27 |     this.emit('transcript', { text, isFinal: true });
+   28 |   }
+   29 | 
+   30 |   async stop(): Promise<void> {
+   31 |     this._isActive = false;
+   32 |     this._isReady = false;
+   33 |   }
+   34 | }
+
+===== FILE: electron_backup_safe/live-interview/ResourceMonitor.ts | total lines: 60 =====
+    1 | export interface ResourceSnapshot {
+    2 |   cpuPercent: number;
+    3 |   memoryMB: number;
+    4 |   heapUsedMB: number;
+    5 |   timestamp: number;
+    6 | }
+    7 | 
+    8 | export class ResourceMonitor {
+    9 |   private _interval: NodeJS.Timeout | null = null;
+   10 |   private _onAlert: ((snapshot: ResourceSnapshot) => void) | null = null;
+   11 |   private _cpuThreshold = 80;
+   12 |   private _memoryThresholdMB = 500;
+   13 |   private _lastAlertTime = 0;
+   14 |   private _alertCooldownMs = 5000;
+   15 | 
+   16 |   set onAlert(cb: ((snapshot: ResourceSnapshot) => void) | null) {
+   17 |     this._onAlert = cb;
+   18 |   }
+   19 | 
+   20 |   setThresholds(cpu: number, memoryMB: number): void {
+   21 |     this._cpuThreshold = cpu;
+   22 |     this._memoryThresholdMB = memoryMB;
+   23 |   }
+   24 | 
+   25 |   start(intervalMs = 2000): void {
+   26 |     if (this._interval) return;
+   27 |     this._interval = setInterval(() => {
+   28 |       this._poll();
+   29 |     }, intervalMs);
+   30 |   }
+   31 | 
+   32 |   stop(): void {
+   33 |     if (this._interval) {
+   34 |       clearInterval(this._interval);
+   35 |       this._interval = null;
+   36 |     }
+   37 |   }
+   38 | 
+   39 |   private async _poll(): Promise<void> {
+   40 |     const usage = process.cpuUsage();
+   41 |     const mem = process.memoryUsage();
+   42 |     const now = Date.now();
+   43 | 
+   44 |     const snapshot: ResourceSnapshot = {
+   45 |       cpuPercent: Math.round((usage.user + usage.system) / 10000),
+   46 |       memoryMB: Math.round(mem.rss / 1024 / 1024),
+   47 |       heapUsedMB: Math.round(mem.heapUsed / 1024 / 1024),
+   48 |       timestamp: now,
+   49 |     };
+   50 | 
+   51 |     if (
+   52 |       this._onAlert &&
+   53 |       now - this._lastAlertTime > this._alertCooldownMs &&
+   54 |       (snapshot.cpuPercent > this._cpuThreshold || snapshot.memoryMB > this._memoryThresholdMB)
+   55 |     ) {
+   56 |       this._lastAlertTime = now;
+   57 |       this._onAlert(snapshot);
+   58 |     }
+   59 |   }
+   60 | }
+
+===== FILE: electron_backup_safe/live-interview/capture.py | total lines: 100 =====
+    1 | #!/usr/bin/env python3
+    2 | """Real-time audio capture from system default or specified input device.
+    3 | 
+    4 | Outputs raw 16-bit signed-integer PCM at 16 kHz mono to stdout.
+    5 | All diagnostic messages go to stderr so the pipe stays clean.
+    6 | 
+    7 | Environment variables:
+    8 |   SAMPLE_RATE  — target sample rate in Hz (default: 16000)
+    9 |   INPUT_DEVICE — device ID (integer) or name substring; empty = system default
+   10 |   CHANNELS     — number of channels (default: 1, mono)
+   11 | 
+   12 | Required packages: numpy, sounddevice
+   13 |   pip install numpy sounddevice
+   14 | """
+   15 | 
+   16 | import sys
+   17 | import os
+   18 | 
+   19 | SAMPLE_RATE = int(os.environ.get("SAMPLE_RATE", "16000"))
+   20 | INPUT_DEVICE = os.environ.get("INPUT_DEVICE", "").strip()
+   21 | CHANNELS = int(os.environ.get("CHANNELS", "1"))
+   22 | 
+   23 | BLOCKSIZE = int(SAMPLE_RATE * 0.03)  # 30 ms frames
+   24 | 
+   25 | 
+   26 | def _e(msg: str) -> None:
+   27 |     print(msg, file=sys.stderr, flush=True)
+   28 | 
+   29 | 
+   30 | def main() -> None:
+   31 |     # --- late imports so missing deps give a clear error on stderr ---
+   32 |     try:
+   33 |         import numpy as np
+   34 |     except ImportError:
+   35 |         _e("ERROR:numpy not installed. Run: pip install numpy")
+   36 |         sys.exit(1)
+   37 | 
+   38 |     try:
+   39 |         import sounddevice as sd
+   40 |     except ImportError:
+   41 |         _e("ERROR:sounddevice not installed. Run: pip install sounddevice")
+   42 |         sys.exit(1)
+   43 | 
+   44 |     # ---- resolve device -------------------------------------------------
+   45 |     device_id = None  # type: int | None
+   46 |     if INPUT_DEVICE and INPUT_DEVICE != "default":
+   47 |         # try integer id first
+   48 |         try:
+   49 |             device_id = int(INPUT_DEVICE)
+   50 |         except ValueError:
+   51 |             # name substring search
+   52 |             devices = sd.query_devices()
+   53 |             matches = [i for i, d in enumerate(devices) if INPUT_DEVICE.lower() in d["name"].lower()]
+   54 |             if matches:
+   55 |                 device_id = matches[0]
+   56 |             else:
+   57 |                 names = [f'  {i}: {d["name"]}' for i, d in enumerate(devices)]
+   58 |                 _e(f"ERROR:Device '{INPUT_DEVICE}' not found. Available devices:\n" + "\n".join(names))
+   59 |                 sys.exit(1)
+   60 | 
+   61 |     try:
+   62 |         info = sd.query_device(device_id) if device_id is not None else sd.query_device(sd.default.device[0])
+   63 |     except Exception as exc:
+   64 |         _e(f"ERROR:Failed to query audio device: {exc}")
+   65 |         sys.exit(1)
+   66 | 
+   67 |     _e(f"DEVICE:{info['name']}")
+   68 |     _e(f"RATE:{int(info['default_samplerate'])}")
+   69 | 
+   70 |     # ---- audio callback -------------------------------------------------
+   71 |     def callback(indata: np.ndarray, frames: int, time_info, status) -> None:
+   72 |         if status:
+   73 |             _e(f"STATUS:{status}")
+   74 |         # indata is float32 in [-1, 1]; convert to int16 raw PCM
+   75 |         raw = (indata * 32767).astype(np.int16).tobytes()
+   76 |         sys.stdout.buffer.write(raw)
+   77 |         sys.stdout.buffer.flush()
+   78 | 
+   79 |     # ---- start stream ---------------------------------------------------
+   80 |     try:
+   81 |         with sd.InputStream(
+   82 |             device=device_id,
+   83 |             channels=CHANNELS,
+   84 |             samplerate=SAMPLE_RATE,
+   85 |             dtype="float32",
+   86 |             callback=callback,
+   87 |             blocksize=BLOCKSIZE,
+   88 |         ):
+   89 |             _e("CAPTURE:STARTED")
+   90 |             while True:
+   91 |                 sd.sleep(1_000_000)  # large sleep; interrupts on Ctrl+C
+   92 |     except KeyboardInterrupt:
+   93 |         _e("CAPTURE:STOPPED")
+   94 |     except Exception as exc:
+   95 |         _e(f"ERROR:{exc}")
+   96 |         sys.exit(1)
+   97 | 
+   98 | 
+   99 | if __name__ == "__main__":
+  100 |     main()
+
+===== FILE: electron_backup_safe/live-interview/captureWorker.ts | total lines: 201 =====
+    1 | import { parentPort, workerData } from 'worker_threads';
+    2 | 
+    3 | interface WorkerInput {
+    4 |   inputDeviceId: string;
+    5 |   sampleRate: number;
+    6 | }
+    7 | 
+    8 | interface ThreadSafeQueue<T> {
+    9 |   push(item: T): void;
+   10 |   pop(): T | undefined;
+   11 |   peek(): T | undefined;
+   12 |   isEmpty(): boolean;
+   13 |   clear(): void;
+   14 | }
+   15 | 
+   16 | function createQueue<T>(): ThreadSafeQueue<T> {
+   17 |   const items: T[] = [];
+   18 |   return {
+   19 |     push(item: T): void { items.push(item); },
+   20 |     pop(): T | undefined { return items.shift(); },
+   21 |     peek(): T | undefined { return items[0]; },
+   22 |     isEmpty(): boolean { return items.length === 0; },
+   23 |     clear(): void { items.length = 0; },
+   24 |   };
+   25 | }
+   26 | 
+   27 | const { inputDeviceId, sampleRate } = workerData as WorkerInput;
+   28 | 
+   29 | if (!parentPort) {
+   30 |   throw new Error('captureWorker must be run as a Worker thread');
+   31 | }
+   32 | 
+   33 | parentPort.postMessage({ type: 'status', status: 'worker-started', deviceId: inputDeviceId });
+   34 | 
+   35 | const audioQueue = createQueue<Buffer>();
+   36 | 
+   37 | const SAMPLE_RATE_HZ = sampleRate || 16000;
+   38 | const VAD_FRAME_MS = 30;
+   39 | const FRAME_SIZE = Math.floor(SAMPLE_RATE_HZ * VAD_FRAME_MS / 1000);
+   40 | const BYTES_PER_FRAME = FRAME_SIZE * 2;
+   41 | const VAD_THRESHOLD = 500;
+   42 | const SPEECH_FRAMES_MIN = 3;
+   43 | const MAX_SILENCE_FRAMES = 20;
+   44 | 
+   45 | let isInSpeech = false;
+   46 | let speechFrames = 0;
+   47 | let silenceFrames = 0;
+   48 | 
+   49 | function computeEnergy(frame: Buffer): number {
+   50 |   let sum = 0;
+   51 |   for (let i = 0; i < frame.length; i += 2) {
+   52 |     if (i + 1 < frame.length) {
+   53 |       const sample = frame.readInt16LE(i);
+   54 |       sum += Math.abs(sample);
+   55 |     }
+   56 |   }
+   57 |   return sum / Math.max(1, frame.length / 2);
+   58 | }
+   59 | 
+   60 | function processAudioChunk(chunk: Buffer): void {
+   61 |   let offset = 0;
+   62 |   while (offset + BYTES_PER_FRAME <= chunk.length) {
+   63 |     const frame = chunk.slice(offset, offset + BYTES_PER_FRAME);
+   64 |     offset += BYTES_PER_FRAME;
+   65 | 
+   66 |     const energy = computeEnergy(frame);
+   67 |     const isSpeech = energy > VAD_THRESHOLD;
+   68 | 
+   69 |     if (isSpeech) {
+   70 |       speechFrames++;
+   71 |       silenceFrames = 0;
+   72 |       if (!isInSpeech && speechFrames >= SPEECH_FRAMES_MIN) {
+   73 |         isInSpeech = true;
+   74 |         parentPort!.postMessage({
+   75 |           type: 'speech-started',
+   76 |           timestamp: Date.now(),
+   77 |         });
+   78 |       }
+   79 |     } else {
+   80 |       silenceFrames++;
+   81 |       if (isInSpeech && silenceFrames >= MAX_SILENCE_FRAMES) {
+   82 |         isInSpeech = false;
+   83 |         speechFrames = 0;
+   84 |         parentPort!.postMessage({
+   85 |           type: 'speech-ended',
+   86 |           timestamp: Date.now(),
+   87 |         });
+   88 |       }
+   89 |     }
+   90 |   }
+   91 | }
+   92 | 
+   93 | async function startCaptureThread(): Promise<void> {
+   94 |   parentPort!.postMessage({ type: 'status', status: 'initializing-capture', deviceId: inputDeviceId });
+   95 | 
+   96 |   const { spawn } = require('child_process');
+   97 |   const path = require('path');
+   98 |   const fs = require('fs');
+   99 | 
+  100 |   const scriptCandidates = [
+  101 |     path.join(__dirname, 'capture.py'),
+  102 |     path.join(__dirname, '..', 'live-interview', 'capture.py'),
+  103 |     path.join(__dirname, '..', '..', 'electron', 'live-interview', 'capture.py'),
+  104 |   ];
+  105 | 
+  106 |   let scriptPath = '';
+  107 |   for (const p of scriptCandidates) {
+  108 |     try {
+  109 |       if (fs.existsSync(p)) { scriptPath = p; break; }
+  110 |     } catch { }
+  111 |   }
+  112 | 
+  113 |   if (!scriptPath) {
+  114 |     parentPort!.postMessage({ type: 'error', error: 'capture.py not found' });
+  115 |     return;
+  116 |   }
+  117 | 
+  118 |   const pythonCandidates = ['python3', 'py', 'python'];
+  119 |   let pythonCmd = '';
+  120 | 
+  121 |   for (const cmd of pythonCandidates) {
+  122 |     try {
+  123 |       const { execSync } = require('child_process');
+  124 |       execSync(`${cmd} --version`, { stdio: 'ignore', timeout: 3000 });
+  125 |       pythonCmd = cmd;
+  126 |       break;
+  127 |     } catch { }
+  128 |   }
+  129 | 
+  130 |   if (!pythonCmd) {
+  131 |     parentPort!.postMessage({ type: 'error', error: 'Python not found. Install Python 3 with: pip install sounddevice numpy' });
+  132 |     return;
+  133 |   }
+  134 | 
+  135 |   try {
+  136 |     const child = spawn(pythonCmd, [scriptPath], {
+  137 |       stdio: ['pipe', 'pipe', 'pipe'],
+  138 |       windowsHide: true,
+  139 |       env: {
+  140 |         ...process.env,
+  141 |         SAMPLE_RATE: String(SAMPLE_RATE_HZ),
+  142 |         INPUT_DEVICE: inputDeviceId,
+  143 |       },
+  144 |     });
+  145 | 
+  146 |     parentPort!.postMessage({ type: 'status', status: 'capture-process-spawned', python: pythonCmd });
+  147 | 
+  148 |     const readThread = async () => {
+  149 |       for await (const chunk of child.stdout) {
+  150 |         audioQueue.push(chunk);
+  151 |         processAudioChunk(chunk);
+  152 |       }
+  153 |     };
+  154 | 
+  155 |     const stderrReader = async () => {
+  156 |       for await (const chunk of child.stderr) {
+  157 |         const text = chunk.toString().trim();
+  158 |         if (text) {
+  159 |           parentPort!.postMessage({ type: 'status', status: 'python', message: text });
+  160 |         }
+  161 |       }
+  162 |     };
+  163 | 
+  164 |     readThread().catch(() => {});
+  165 |     stderrReader().catch(() => {});
+  166 | 
+  167 |     const pollQueue = setInterval(() => {
+  168 |       if (!audioQueue.isEmpty()) {
+  169 |         const chunk = audioQueue.pop();
+  170 |         if (chunk) {
+  171 |           parentPort!.postMessage({
+  172 |             type: 'audio-data',
+  173 |             data: chunk,
+  174 |             timestamp: Date.now(),
+  175 |           });
+  176 |         }
+  177 |       }
+  178 |     }, 100);
+  179 | 
+  180 |     child.on('error', (err: Error) => {
+  181 |       clearInterval(pollQueue);
+  182 |       parentPort!.postMessage({ type: 'error', error: err.message });
+  183 |     });
+  184 | 
+  185 |     child.on('exit', (code: number | null) => {
+  186 |       clearInterval(pollQueue);
+  187 |       parentPort!.postMessage({ type: 'status', status: 'capture-exited', code });
+  188 |     });
+  189 | 
+  190 |     parentPort!.on('close', () => {
+  191 |       clearInterval(pollQueue);
+  192 |       child.kill('SIGTERM');
+  193 |       setTimeout(() => { try { child.kill('SIGKILL'); } catch {} }, 2000);
+  194 |     });
+  195 | 
+  196 |   } catch (err: any) {
+  197 |     parentPort!.postMessage({ type: 'error', error: err.message });
+  198 |   }
+  199 | }
+  200 | 
+  201 | startCaptureThread();
+
+===== FILE: electron_backup_safe/live-interview/index.ts | total lines: 12 =====
+    1 | export { LiveInterviewService } from './LiveInterviewService';
+    2 | export type { LiveInterviewConfig, TranscriptEvent, CodeAnalysisEvent, PerformanceAlert, TechnicalQuestionEvent } from './LiveInterviewService';
+    3 | export { AudioPipeline } from './AudioPipeline';
+    4 | export type { AudioSegment, DiarizationConfig } from './AudioPipeline';
+    5 | export { CodeExecutor } from './CodeExecutor';
+    6 | export type { ExecutionResult, CodeSubmission } from './CodeExecutor';
+    7 | export { LiveTranscriber } from './LiveTranscriber';
+    8 | export type { LiveTranscriberConfig } from './LiveTranscriber';
+    9 | export { ResourceMonitor } from './ResourceMonitor';
+   10 | export type { ResourceSnapshot } from './ResourceMonitor';
+   11 | export { ComplexityAnalyzer } from './ComplexityAnalyzer';
+   12 | export type { ComplexityResult } from './ComplexityAnalyzer';
+
+===== FILE: electron_backup_safe/llm/AnswerLLM.ts | total lines: 32 =====
+    1 | import { LLMHelper } from "../LLMHelper";
+    2 | import { UNIVERSAL_ANSWER_PROMPT } from "./prompts";
+    3 | import { TINY_ANSWER_PROMPT } from "./tinyPrompts";
+    4 | 
+    5 | export class AnswerLLM {
+    6 |     private llmHelper: LLMHelper;
+    7 | 
+    8 |     constructor(llmHelper: LLMHelper) {
+    9 |         this.llmHelper = llmHelper;
+   10 |     }
+   11 | 
+   12 |     /**
+   13 |      * Generate a spoken interview answer
+   14 |      */
+   15 |     async generate(question: string, context?: string): Promise<string> {
+   16 |         try {
+   17 |             const promptOverride = this.llmHelper.getPromptTier() === 'tiny' ? TINY_ANSWER_PROMPT : UNIVERSAL_ANSWER_PROMPT;
+   18 |             const fittedContext = context ? this.llmHelper.fitContextForCurrentModel(context) : context;
+   19 |             const stream = this.llmHelper.streamChat(question, undefined, fittedContext, promptOverride);
+   20 | 
+   21 |             let fullResponse = "";
+   22 |             for await (const chunk of stream) {
+   23 |                 fullResponse += chunk;
+   24 |             }
+   25 |             return fullResponse.trim();
+   26 | 
+   27 |         } catch (error) {
+   28 |             console.error("[AnswerLLM] Generation failed:", error);
+   29 |             return "";
+   30 |         }
+   31 |     }
+   32 | }
+
+===== FILE: electron_backup_safe/llm/AssistLLM.ts | total lines: 47 =====
+    1 | // electron/llm/AssistLLM.ts
+    2 | // MODE: Assist - Passive observation (low priority)
+    3 | // Provides brief observational insights, NEVER suggests what to say
+    4 | // Uses LLMHelper for centralized routing and universal prompts
+    5 | 
+    6 | import { LLMHelper } from "../LLMHelper";
+    7 | import { UNIVERSAL_ASSIST_PROMPT } from "./prompts";
+    8 | import { TINY_ASSIST_PROMPT } from "./tinyPrompts";
+    9 | 
+   10 | export class AssistLLM {
+   11 |     private llmHelper: LLMHelper;
+   12 | 
+   13 |     constructor(llmHelper: LLMHelper) {
+   14 |         this.llmHelper = llmHelper;
+   15 |     }
+   16 | 
+   17 |     /**
+   18 |      * Generate passive observational insight
+   19 |      * @param context - Current conversation context
+   20 |      * @returns Insight (no post-clamp; prompt enforces brevity)
+   21 |      */
+   22 |     async generate(context: string): Promise<string> {
+   23 |         try {
+   24 |             if (!context.trim()) {
+   25 |                 return "";
+   26 |             }
+   27 | 
+   28 |             // Centralized LLM logic
+   29 |             // providing a specific instruction as message, using UNIVERSAL_ASSIST_PROMPT as system prompt
+   30 |             const instruction = "Briefly summarize what is happening right now in 1-2 sentences. Do not give advice, just observation.";
+   31 | 
+   32 |             const promptOverride = this.llmHelper.getPromptTier() === 'tiny' ? TINY_ASSIST_PROMPT : UNIVERSAL_ASSIST_PROMPT;
+   33 |             const fittedContext = this.llmHelper.fitContextForCurrentModel(context);
+   34 |             return await this.llmHelper.chat(
+   35 |                 instruction,
+   36 |                 undefined,
+   37 |                 fittedContext,
+   38 |                 promptOverride,
+   39 |                 true
+   40 |             );
+   41 | 
+   42 |         } catch (error) {
+   43 |             console.error("[AssistLLM] Generation failed:", error);
+   44 |             return "";
+   45 |         }
+   46 |     }
+   47 | }
+
+===== FILE: electron_backup_safe/llm/BrainstormLLM.ts | total lines: 27 =====
+    1 | import { LLMHelper } from "../LLMHelper";
+    2 | import { BRAINSTORM_MODE_PROMPT } from "./prompts";
+    3 | import { TINY_BRAINSTORM_PROMPT } from "./tinyPrompts";
+    4 | 
+    5 | export class BrainstormLLM {
+    6 |     private llmHelper: LLMHelper;
+    7 | 
+    8 |     constructor(llmHelper: LLMHelper) {
+    9 |         this.llmHelper = llmHelper;
+   10 |     }
+   11 | 
+   12 |     /**
+   13 |      * Generate a "thinking out loud" spoken script (streamed)
+   14 |      * Context is passed directly as the user message so the LLM sees the problem.
+   15 |      */
+   16 |     async *generateStream(context: string, imagePaths?: string[]): AsyncGenerator<string> {
+   17 |         if (!context.trim() && !imagePaths?.length) return;
+   18 |         try {
+   19 |             const promptOverride = this.llmHelper.getPromptTier() === 'tiny' ? TINY_BRAINSTORM_PROMPT : BRAINSTORM_MODE_PROMPT;
+   20 |             const fittedContext = context ? this.llmHelper.fitContextForCurrentModel(context) : context;
+   21 |             yield* this.llmHelper.streamChat(fittedContext, imagePaths, undefined, promptOverride);
+   22 |         } catch (error) {
+   23 |             console.error("[BrainstormLLM] Stream failed:", error);
+   24 |             yield "I couldn't generate brainstorm approaches. Make sure your question is visible and try again.";
+   25 |         }
+   26 |     }
+   27 | }
+
+===== FILE: electron_backup_safe/llm/ClarifyLLM.ts | total lines: 43 =====
+    1 | import { LLMHelper } from "../LLMHelper";
+    2 | import { CLARIFY_MODE_PROMPT } from "./prompts";
+    3 | import { TINY_CLARIFY_PROMPT } from "./tinyPrompts";
+    4 | 
+    5 | export class ClarifyLLM {
+    6 |     private llmHelper: LLMHelper;
+    7 | 
+    8 |     constructor(llmHelper: LLMHelper) {
+    9 |         this.llmHelper = llmHelper;
+   10 |     }
+   11 | 
+   12 |     /**
+   13 |      * Generate a clarification question
+   14 |      */
+   15 |     async generate(context: string): Promise<string> {
+   16 |         if (!context.trim()) return "";
+   17 |         try {
+   18 |             const promptOverride = this.llmHelper.getPromptTier() === 'tiny' ? TINY_CLARIFY_PROMPT : CLARIFY_MODE_PROMPT;
+   19 |             const fittedContext = this.llmHelper.fitContextForCurrentModel(context);
+   20 |             const stream = this.llmHelper.streamChat(fittedContext, undefined, undefined, promptOverride);
+   21 |             let fullResponse = "";
+   22 |             for await (const chunk of stream) fullResponse += chunk;
+   23 |             return fullResponse.trim();
+   24 |         } catch (error) {
+   25 |             console.error("[ClarifyLLM] Generation failed:", error);
+   26 |             return "";
+   27 |         }
+   28 |     }
+   29 | 
+   30 |     /**
+   31 |      * Generate a clarification question (Streamed)
+   32 |      */
+   33 |     async *generateStream(context: string): AsyncGenerator<string> {
+   34 |         if (!context.trim()) return;
+   35 |         try {
+   36 |             const promptOverride = this.llmHelper.getPromptTier() === 'tiny' ? TINY_CLARIFY_PROMPT : CLARIFY_MODE_PROMPT;
+   37 |             const fittedContext = this.llmHelper.fitContextForCurrentModel(context);
+   38 |             yield* this.llmHelper.streamChat(fittedContext, undefined, undefined, promptOverride);
+   39 |         } catch (error) {
+   40 |             console.error("[ClarifyLLM] Streaming generation failed:", error);
+   41 |         }
+   42 |     }
+   43 | }
+
+===== FILE: electron_backup_safe/llm/CodeHintLLM.ts | total lines: 48 =====
+    1 | import { LLMHelper } from "../LLMHelper";
+    2 | import { CODE_HINT_PROMPT, buildCodeHintMessage } from "./prompts";
+    3 | import { TINY_CODE_HINT_PROMPT } from "./tinyPrompts";
+    4 | 
+    5 | export class CodeHintLLM {
+    6 |     private llmHelper: LLMHelper;
+    7 | 
+    8 |     constructor(llmHelper: LLMHelper) {
+    9 |         this.llmHelper = llmHelper;
+   10 |     }
+   11 | 
+   12 |     async *generateStream(
+   13 |         imagePaths?: string[],
+   14 |         questionContext?: string,
+   15 |         questionSource?: 'screenshot' | 'transcript' | null,
+   16 |         transcriptContext?: string
+   17 |     ): AsyncGenerator<string> {
+   18 |         try {
+   19 |             // Vision-required + small model lacking image support → fail loud, not malformed.
+   20 |             if (imagePaths?.length) {
+   21 |                 const caps = this.llmHelper.getCapabilities();
+   22 |                 if (!caps.supportsImages) {
+   23 |                     yield `The current local model (${caps.name}) doesn't support image input. Switch to a vision-capable model (e.g. llava, llama3.2-vision, gemma3) or use a cloud model.`;
+   24 |                     return;
+   25 |                 }
+   26 |             }
+   27 | 
+   28 |             const message = buildCodeHintMessage(
+   29 |                 questionContext ?? null,
+   30 |                 questionSource ?? null,
+   31 |                 transcriptContext ?? null
+   32 |             );
+   33 | 
+   34 |             const promptOverride = this.llmHelper.getPromptTier() === 'tiny' ? TINY_CODE_HINT_PROMPT : CODE_HINT_PROMPT;
+   35 |             const fittedMessage = this.llmHelper.fitContextForCurrentModel(message);
+   36 | 
+   37 |             yield* this.llmHelper.streamChat(
+   38 |                 fittedMessage,
+   39 |                 imagePaths,
+   40 |                 undefined,
+   41 |                 promptOverride
+   42 |             );
+   43 |         } catch (error) {
+   44 |             console.error("[CodeHintLLM] Stream failed:", error);
+   45 |             yield "I couldn't analyze the screenshot. Make sure your code is visible and try again.";
+   46 |         }
+   47 |     }
+   48 | }
+
+===== FILE: electron_backup_safe/llm/CodeSanityCheck.ts | total lines: 137 =====
+    1 | // electron/llm/CodeSanityCheck.ts
+    2 | //
+    3 | // Post-generation sanity checks for code answers produced by the LLM.
+    4 | // The checks here run on the final assistant text (after streaming finishes)
+    5 | // and look for high-confidence bug shapes that the model occasionally emits
+    6 | // despite the prompt-level invariants in SHARED_CODING_RULES.
+    7 | //
+    8 | // Design intent:
+    9 | //   - Deterministic and side-effect free (returns a structured result).
+   10 | //   - Caller decides what to do with a hit (telemetry / log / retry / strip).
+   11 | //   - We do NOT auto-rewrite the answer. Rewriting one line while leaving the
+   12 | //     dry-run narration unchanged produces an internally inconsistent answer
+   13 | //     that's worse than the original bug. The right product response is to
+   14 | //     mark the answer for regeneration or surface a warning to the user.
+   15 | //
+   16 | // See: docs/testing/MODES_PROFILE_INTELLIGENCE_BUGFIX_LOG.md FINDING-012.
+   17 | 
+   18 | export type CodeSanityIssueCode =
+   19 |     | 'subtraction_as_tuple'
+   20 |     | 'assignment_in_conditional'
+   21 |     | 'narration_subtraction_as_tuple';
+   22 | 
+   23 | export interface CodeSanityIssue {
+   24 |     code: CodeSanityIssueCode;
+   25 |     /** Short, redaction-safe label for telemetry / logs. */
+   26 |     label: string;
+   27 |     /** The matched line, truncated to 200 chars. */
+   28 |     excerpt: string;
+   29 | }
+   30 | 
+   31 | export interface CodeSanityResult {
+   32 |     ok: boolean;
+   33 |     issues: CodeSanityIssue[];
+   34 | }
+   35 | 
+   36 | const MAX_EXCERPT_LENGTH = 200;
+   37 | 
+   38 | function truncate(line: string): string {
+   39 |     if (line.length <= MAX_EXCERPT_LENGTH) return line;
+   40 |     return line.slice(0, MAX_EXCERPT_LENGTH - 1) + '…';
+   41 | }
+   42 | 
+   43 | /**
+   44 |  * Detect a small set of high-confidence bug shapes in code blocks inside
+   45 |  * the model output. Only inspects content between triple-backtick fences
+   46 |  * (so prose mentioning these tokens is not flagged) — except for narration
+   47 |  * shapes that explicitly mirror the bug in plain English.
+   48 |  */
+   49 | export function checkAnswerForCodeBugs(answer: string): CodeSanityResult {
+   50 |     if (!answer || typeof answer !== 'string') return { ok: true, issues: [] };
+   51 | 
+   52 |     const issues: CodeSanityIssue[] = [];
+   53 | 
+   54 |     // 1) SUBTRACTION-AS-TUPLE inside fenced code blocks.
+   55 |     //    `complement = target, num` — a 2-tuple, not subtraction.
+   56 |     //    Allow either '=' or '==' or ':=' on the LHS to catch python walrus too.
+   57 |     //    The variable names are deliberately permissive so we catch every
+   58 |     //    common shape: complement/diff/remainder/needed/missing/target.
+   59 |     const fencedBlocks = extractFencedCodeBlocks(answer);
+   60 |     const tupleBugRe =
+   61 |         /^\s*(?:const|let|var)?\s*(?:complement|diff|difference|remainder|needed|missing|gap|delta)\s*(?:=|:=)\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*;?\s*$/m;
+   62 |     for (const block of fencedBlocks) {
+   63 |         const match = block.content.match(tupleBugRe);
+   64 |         if (match) {
+   65 |             issues.push({
+   66 |                 code: 'subtraction_as_tuple',
+   67 |                 label: 'code block assigns a tuple where a subtraction is expected',
+   68 |                 excerpt: truncate(match[0]),
+   69 |             });
+   70 |         }
+   71 |     }
+   72 | 
+   73 |     // 2) ASSIGNMENT-IN-CONDITIONAL inside fenced code blocks.
+   74 |     //    `if x = target` — single `=` inside `if (...)` or `if x = ...:`.
+   75 |     //    JavaScript: `if (x = foo)` is legal but almost always a typo for `==`.
+   76 |     //    Python: `if x = foo:` is a syntax error; we still flag it.
+   77 |     const assignInIfRe =
+   78 |         /^\s*if\s*(?:\(\s*)?[A-Za-z_$][\w$.\[\]]*\s*=\s*[^=!<>]/m;
+   79 |     for (const block of fencedBlocks) {
+   80 |         const match = block.content.match(assignInIfRe);
+   81 |         if (match) {
+   82 |             // Exclude `if x === y` (===) and `if x !== y` (!==) — those are
+   83 |             // safe; the regex above already excludes them via the negative
+   84 |             // character class `[^=!<>]`. Double-check by re-matching the line
+   85 |             // for assignment specifically, not equality.
+   86 |             const line = match[0];
+   87 |             if (!/===|!==|==/.test(line)) {
+   88 |                 issues.push({
+   89 |                     code: 'assignment_in_conditional',
+   90 |                     label: 'conditional uses assignment (`=`) instead of equality (`==`/`===`)',
+   91 |                     excerpt: truncate(line),
+   92 |                 });
+   93 |             }
+   94 |         }
+   95 |     }
+   96 | 
+   97 |     // 3) NARRATION-LEVEL TUPLE BUG — even if the code block was rewritten by
+   98 |     //    a later edit, the dry-run prose sometimes still reads
+   99 |     //    "calculate `9, 7 = 2`" which is the same bug surfaced in narration.
+  100 |     //    Look for: digits or names, comma, digits or names, '=' digit/name —
+  101 |     //    inside backtick prose or plain prose.
+  102 |     const narrationBugRe = /`?\s*[\w\d-]+\s*,\s*[\w\d-]+\s*=\s*[\w\d-]+\s*`?/;
+  103 |     // Restrict to lines that include the words 'calculate', 'compute', 'find',
+  104 |     // or 'gives' so we don't false-positive on legitimate tuple narration.
+  105 |     const proseLines = answer.split(/\n+/);
+  106 |     for (const line of proseLines) {
+  107 |         if (!/calculat|comput|find|gives|see\s/i.test(line)) continue;
+  108 |         if (narrationBugRe.test(line)) {
+  109 |             // Ignore lines that look like correct subtraction narration:
+  110 |             // "calculate 9 - 7 = 2".
+  111 |             if (/\s-\s/.test(line)) continue;
+  112 |             issues.push({
+  113 |                 code: 'narration_subtraction_as_tuple',
+  114 |                 label: 'dry-run narration writes "X, Y = Z" where "X - Y = Z" was intended',
+  115 |                 excerpt: truncate(line.trim()),
+  116 |             });
+  117 |             break;
+  118 |         }
+  119 |     }
+  120 | 
+  121 |     return { ok: issues.length === 0, issues };
+  122 | }
+  123 | 
+  124 | interface FencedBlock {
+  125 |     lang: string;
+  126 |     content: string;
+  127 | }
+  128 | 
+  129 | function extractFencedCodeBlocks(text: string): FencedBlock[] {
+  130 |     const blocks: FencedBlock[] = [];
+  131 |     const re = /```([A-Za-z0-9_+-]*)\s*\n([\s\S]*?)\n```/g;
+  132 |     let m: RegExpExecArray | null;
+  133 |     while ((m = re.exec(text))) {
+  134 |         blocks.push({ lang: m[1] || '', content: m[2] });
+  135 |     }
+  136 |     return blocks;
+  137 | }
+
+===== FILE: electron_backup_safe/llm/ConversationSummarizer.ts | total lines: 183 =====
+    1 | // electron/llm/ConversationSummarizer.ts
+    2 | // Electron-side conversation compression for hour-long meetings.
+    3 | // Fires every N turns: oldest N turns → structured TurnSummary → replaces N raw messages.
+    4 | // The AI receives the summary as a readable block, not the full transcript.
+    5 | // This is the tier-2 layer — raw recent turns stay raw (tier 1).
+    6 | 
+    7 | export interface TurnSummary {
+    8 |   turnsCovered: string;        // "1-20"
+    9 |   keyDecisions: string[];     // decisions made
+   10 |   importantFacts: string[];   // facts, positions, commitments introduced
+   11 |   sentimentTone: string;      // overall tone: "collaborative", "tense", "informative"
+   12 |   topicsDiscussed: string[];   // topics covered
+   13 |   actionItems: string[];       // [who] to [what] by [when] — for team modes
+   14 |   questionsAsked: string[];    // key questions that were asked but may not have been fully answered
+   15 |   summaryText: string;         // freeform 2-3 sentence narrative for generic modes
+   16 | }
+   17 | 
+   18 | /**
+   19 |  * Compress N oldest turns into a structured TurnSummary.
+   20 |  * Returns the summary block plus the remaining un-summarized turns.
+   21 |  *
+   22 |  * @param turns - All transcript turns (oldest first)
+   23 |  * @param compressCount - How many oldest turns to compress (default 20)
+   24 |  * @returns { compressed: TurnSummary, remaining: TranscriptTurn[] }
+   25 |  */
+   26 | export function compressConversation<T extends { text: string; speaker?: string; timestamp?: number }>(
+   27 |   turns: T[],
+   28 |   compressCount: number = 20
+   29 | ): { compressed: TurnSummary; remaining: T[] } {
+   30 |   const toCompress = turns.slice(0, compressCount);
+   31 |   const remaining = turns.slice(compressCount);
+   32 | 
+   33 |   if (toCompress.length === 0) {
+   34 |     return {
+   35 |       compressed: { turnsCovered: '0', keyDecisions: [], importantFacts: [], sentimentTone: 'unknown', topicsDiscussed: [], actionItems: [], questionsAsked: [], summaryText: 'No prior turns.' },
+   36 |       remaining,
+   37 |     };
+   38 |   }
+   39 | 
+   40 |   const firstTurn = toCompress[0];
+   41 |   const lastTurn = toCompress[toCompress.length - 1];
+   42 | 
+   43 |   // Extract decisions: lines with "decided", "agreed", "will", "should", "must", "going to"
+   44 |   const decisionPatterns = /(?:decided|agreed|will|should|must|going to|we're (?:going to|doing)|let's (?:go with|do|use)|final decision|commit to)/i;
+   45 |   const decisions = toCompress
+   46 |     .filter(t => decisionPatterns.test(t.text))
+   47 |     .map(t => t.text.slice(0, 120));
+   48 | 
+   49 |   // Extract facts: statements of fact, numbers, specific claims
+   50 |   const factPatterns = /(?:it('s| is) a |the (?:number|total|average|cost|price|size|scale) of|we have|there are|i('ve| have) been|we built|we launched|was (?:built|launched|deployed))/i;
+   51 |   const facts = toCompress
+   52 |     .filter(t => factPatterns.test(t.text))
+   53 |     .map(t => t.text.slice(0, 120));
+   54 | 
+   55 |   // Extract topics: noun phrases that appear multiple times or are capitalized
+   56 |   const topicWords: Record<string, number> = {};
+   57 |   for (const t of toCompress) {
+   58 |     const words = t.text.match(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b/g) || [];
+   59 |     for (const w of words) {
+   60 |       if (w.length > 3) topicWords[w] = (topicWords[w] || 0) + 1;
+   61 |     }
+   62 |   }
+   63 |   const topics = Object.entries(topicWords)
+   64 |     .filter(([, count]) => count >= 1)
+   65 |     .sort((a, b) => b[1] - a[1])
+   66 |     .slice(0, 8)
+   67 |     .map(([word]) => word);
+   68 | 
+   69 |   // Extract questions
+   70 |   const questionPattern = /\?(?:\s*$|\s+[A-Z])/;
+   71 |   const questions = toCompress
+   72 |     .filter(t => questionPattern.test(t.text))
+   73 |     .map(t => t.text.slice(0, 150));
+   74 | 
+   75 |   // Sentiment: simple heuristic based on tone words
+   76 |   const toneWords = {
+   77 |     positive: /\b(great|excellent|good|love|perfect|awesome|amazing|fantastic)\b/i,
+   78 |     negative: /\b(bad|wrong|broken|failed|issue|problem|blocker|concern|risk)\b/i,
+   79 |     tense: /\b(disagree|conflict|pushback|hesitate|reluctant|worried|concerned)\b/i,
+   80 |     collaborative: /\b(agree|let('s| us)|sounds good|sounds great|perfect|on the same|consensus)\b/i,
+   81 |     informative: /\b(explained|described|showed|demonstrated|shared|presented|walked through)\b/i,
+   82 |   };
+   83 |   const toneCounts: Record<string, number> = { positive: 0, negative: 0, tense: 0, collaborative: 0, informative: 0 };
+   84 |   for (const t of toCompress) {
+   85 |     for (const [tone, re] of Object.entries(toneWords)) {
+   86 |       if (re.test(t.text)) toneCounts[tone]++;
+   87 |     }
+   88 |   }
+   89 |   const dominantTone = Object.entries(toneCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ?? 'neutral';
+   90 | 
+   91 |   // Freeform narrative for generic modes
+   92 |   const totalText = toCompress.map(t => t.text).join(' ');
+   93 |   const summaryText = summarizeNarrative(toCompress.map(t => t.text));
+   94 | 
+   95 |   return {
+   96 |     compressed: {
+   97 |       turnsCovered: `1-${toCompress.length}`,
+   98 |       keyDecisions: [...new Set(decisions)].slice(0, 6),
+   99 |       importantFacts: [...new Set(facts)].slice(0, 8),
+  100 |       sentimentTone: dominantTone,
+  101 |       topicsDiscussed: topics,
+  102 |       actionItems: extractActionItems(toCompress),
+  103 |       questionsAsked: [...new Set(questions)].slice(0, 5),
+  104 |       summaryText,
+  105 |     },
+  106 |     remaining,
+  107 |   };
+  108 | }
+  109 | 
+  110 | function summarizeNarrative(turnTexts: string[]): string {
+  111 |   if (turnTexts.length === 0) return 'No prior conversation.';
+  112 |   // Take the first and last meaningful sentences to anchor the summary
+  113 |   const first = turnTexts[0]?.slice(0, 200) || '';
+  114 |   const last = turnTexts[turnTexts.length - 1]?.slice(0, 200) || '';
+  115 |   const mid = turnTexts.slice(1, -1);
+  116 |   const topicCount = new Set(turnTexts.map(t => t.match(/\b\w+\b/g)?.[0]).filter(Boolean)).size;
+  117 |   const tone = topicCount > 10 ? 'comprehensive' : topicCount > 5 ? 'focused' : 'brief';
+  118 |   return `${tone.charAt(0).toUpperCase() + tone.slice(1)} discussion covering ${topicCount} topics. Started with: ${first.slice(0, 100)}… Ended with: ${last.slice(0, 100)}…`;
+  119 | }
+  120 | 
+  121 | function escapeXmlText(value: string): string {
+  122 |   return value
+  123 |     .replace(/&/g, '&amp;')
+  124 |     .replace(/</g, '&lt;')
+  125 |     .replace(/>/g, '&gt;')
+  126 |     .replace(/"/g, '&quot;')
+  127 |     .replace(/'/g, '&apos;');
+  128 | }
+  129 | 
+  130 | function extractActionItems<T extends { text: string; speaker?: string }>(turns: T[]): string[] {
+  131 |   const patterns = [
+  132 |     /\b(\w+(?:\s+\w+){0,3})\s+(?:to|will|should|must)\s+(.+?)(?:\s+(?:by|before|after)\s+(.+?))?[.!?]?$/im,
+  133 |     /📋\s*(.+)/,
+  134 |     /ACTION:\s*(.+)/,
+  135 |   ];
+  136 |   const items: string[] = [];
+  137 |   for (const t of turns) {
+  138 |     for (const p of patterns) {
+  139 |       const m = t.text.match(p);
+  140 |       if (m) items.push(m[1] || m[0]);
+  141 |     }
+  142 |   }
+  143 |   return [...new Set(items)].slice(0, 5);
+  144 | }
+  145 | 
+  146 | /**
+  147 |  * Format a TurnSummary as an XML block for injection into the AI prompt.
+  148 |  * This replaces the raw compressed turns — the AI reads this instead.
+  149 |  */
+  150 | export function formatSummaryAsBlock(summary: TurnSummary): string {
+  151 |   const lines = ['<conversation_history_summary>'];
+  152 |   lines.push(`  <turns>${escapeXmlText(summary.turnsCovered)}</turns>`);
+  153 |   lines.push(`  <tone>${escapeXmlText(summary.sentimentTone)}</tone>`);
+  154 |   lines.push(`  <topics>${escapeXmlText(summary.topicsDiscussed.join(', '))}</topics>`);
+  155 | 
+  156 |   if (summary.keyDecisions.length > 0) {
+  157 |     lines.push('  <decisions>');
+  158 |     for (const d of summary.keyDecisions) lines.push(`    <decision>${escapeXmlText(d)}</decision>`);
+  159 |     lines.push('  </decisions>');
+  160 |   }
+  161 | 
+  162 |   if (summary.importantFacts.length > 0) {
+  163 |     lines.push('  <key_facts>');
+  164 |     for (const f of summary.importantFacts) lines.push(`    <fact>${escapeXmlText(f)}</fact>`);
+  165 |     lines.push('  </key_facts>');
+  166 |   }
+  167 | 
+  168 |   if (summary.actionItems.length > 0) {
+  169 |     lines.push('  <action_items>');
+  170 |     for (const a of summary.actionItems) lines.push(`    <item>${escapeXmlText(a)}</item>`);
+  171 |     lines.push('  </action_items>');
+  172 |   }
+  173 | 
+  174 |   if (summary.questionsAsked.length > 0) {
+  175 |     lines.push('  <open_questions>');
+  176 |     for (const q of summary.questionsAsked) lines.push(`    <question>${escapeXmlText(q)}</question>`);
+  177 |     lines.push('  </open_questions>');
+  178 |   }
+  179 | 
+  180 |   lines.push(`  <narrative>${escapeXmlText(summary.summaryText)}</narrative>`);
+  181 |   lines.push('</conversation_history_summary>');
+  182 |   return lines.join('\n');
+  183 | }
+
+===== FILE: electron_backup_safe/llm/FollowUpLLM.ts | total lines: 56 =====
+    1 | import { LLMHelper } from "../LLMHelper";
+    2 | 
+    3 | function extractPredictedQuestion(text: string): string {
+    4 |     const match = text.match(/\*Be ready for:\s*(.+?)(?:\*|$)/);
+    5 |     if (match && match[1]) return match[1].trim();
+    6 |     const fallback = text.match(/\*Be ready for:\s*(.+)/);
+    7 |     if (fallback && fallback[1]) return fallback[1].trim().replace(/\*+$/, '').trim();
+    8 |     const lines = text.split('\n').filter(l => l.trim());
+    9 |     return lines.slice(-3).join(' ').slice(-200);
+   10 | }
+   11 | 
+   12 | function buildFollowUpPayload(question: string): string {
+   13 |     return `Answer this specific technical interview question: "${question}".
+   14 | STRICT EXECUTION RULES (CRITICAL FOR SPEED):
+   15 | 1. Start immediately with a clean 1-sentence architectural explanation.
+   16 | 2. Provide exactly 3 short, high-level text bullet points.
+   17 | 3. Do NOT use markdown tables, paragraphs, or long descriptive sections.
+   18 | 4. Absolute ZERO markdown code blocks, backticks, or code snippets allowed.
+   19 | 5. MANDATORY STEP: You MUST end the response with a fresh prediction line at the absolute bottom formatted exactly as: "*Be ready for: [Predict the next logical interview follow-up question based on your response]*"
+   20 | 
+   21 | Execute instantly.`;
+   22 | }
+   23 | 
+   24 | export class FollowUpLLM {
+   25 |     private llmHelper: LLMHelper;
+   26 | 
+   27 |     constructor(llmHelper: LLMHelper) {
+   28 |         this.llmHelper = llmHelper;
+   29 |     }
+   30 | 
+   31 |     async generate(previousAnswer: string, refinementRequest: string, context?: string): Promise<string> {
+   32 |         try {
+   33 |             const question = extractPredictedQuestion(previousAnswer);
+   34 |             const message = buildFollowUpPayload(question);
+   35 |             const fittedContext = context ? this.llmHelper.fitContextForCurrentModel(context) : context;
+   36 |             const stream = this.llmHelper.streamChat(message, undefined, fittedContext);
+   37 |             let full = "";
+   38 |             for await (const chunk of stream) full += chunk;
+   39 |             return full;
+   40 |         } catch (e) {
+   41 |             console.error("[FollowUpLLM] Failed:", e);
+   42 |             return "";
+   43 |         }
+   44 |     }
+   45 | 
+   46 |     async *generateStream(previousAnswer: string, refinementRequest: string, context?: string): AsyncGenerator<string> {
+   47 |         try {
+   48 |             const question = extractPredictedQuestion(previousAnswer);
+   49 |             const message = buildFollowUpPayload(question);
+   50 |             const fittedContext = context ? this.llmHelper.fitContextForCurrentModel(context) : context;
+   51 |             yield* this.llmHelper.streamChat(message, undefined, fittedContext);
+   52 |         } catch (e) {
+   53 |             console.error("[FollowUpLLM] Stream Failed:", e);
+   54 |         }
+   55 |     }
+   56 | }
+
+===== FILE: electron_backup_safe/llm/FollowUpQuestionsLLM.ts | total lines: 37 =====
+    1 | import { LLMHelper } from "../LLMHelper";
+    2 | import { UNIVERSAL_FOLLOW_UP_QUESTIONS_PROMPT } from "./prompts";
+    3 | import { TINY_FOLLOW_UP_QUESTIONS_PROMPT } from "./tinyPrompts";
+    4 | 
+    5 | export class FollowUpQuestionsLLM {
+    6 |     private llmHelper: LLMHelper;
+    7 | 
+    8 |     constructor(llmHelper: LLMHelper) {
+    9 |         this.llmHelper = llmHelper;
+   10 |     }
+   11 | 
+   12 |     private resolvePrompt(): string {
+   13 |         return this.llmHelper.getPromptTier() === 'tiny' ? TINY_FOLLOW_UP_QUESTIONS_PROMPT : UNIVERSAL_FOLLOW_UP_QUESTIONS_PROMPT;
+   14 |     }
+   15 | 
+   16 |     async generate(context: string): Promise<string> {
+   17 |         try {
+   18 |             const fittedContext = this.llmHelper.fitContextForCurrentModel(context);
+   19 |             const stream = this.llmHelper.streamChat(fittedContext, undefined, undefined, this.resolvePrompt());
+   20 |             let full = "";
+   21 |             for await (const chunk of stream) full += chunk;
+   22 |             return full;
+   23 |         } catch (e) {
+   24 |             console.error("[FollowUpQuestionsLLM] Failed:", e);
+   25 |             return "";
+   26 |         }
+   27 |     }
+   28 | 
+   29 |     async *generateStream(context: string): AsyncGenerator<string> {
+   30 |         try {
+   31 |             const fittedContext = this.llmHelper.fitContextForCurrentModel(context);
+   32 |             yield* this.llmHelper.streamChat(fittedContext, undefined, undefined, this.resolvePrompt());
+   33 |         } catch (e) {
+   34 |             console.error("[FollowUpQuestionsLLM] Stream Failed:", e);
+   35 |         }
+   36 |     }
+   37 | }
+
+===== FILE: electron_backup_safe/llm/GeminiPromptCache.ts | total lines: 184 =====
+    1 | import crypto from 'crypto';
+    2 | import type { GoogleGenAI } from '@google/genai';
+    3 | 
+    4 | /**
+    5 |  * Process-local manager for Gemini explicit context caches (caches.create).
+    6 |  *
+    7 |  * Why this exists:
+    8 |  *   System prompts in this app are 1.7K-3.7K tokens and reused turn-after-turn
+    9 |  *   for the same session. Passing them as `systemInstruction` on every request
+   10 |  *   re-bills the input tokens. An explicit cache stores the prompt once
+   11 |  *   server-side and bills cached-token rates (currently ~10× cheaper) for
+   12 |  *   subsequent requests.
+   13 |  *
+   14 |  * Lifecycle:
+   15 |  *   - Keyed by sha1(model + systemPrompt). Same prompt + same model → same cache.
+   16 |  *   - TTL is `CACHE_TTL_SECONDS`. On near-expiry (< RENEWAL_WINDOW_MS remaining),
+   17 |  *     transparently re-create on the next `getOrCreate` call.
+   18 |  *   - In-flight creations are deduped: concurrent callers for the same key
+   19 |  *     await the same Promise.
+   20 |  *   - The Gemini SDK does not surface listCaches in a session-portable way,
+   21 |  *     so caches we don't know about (from a previous process) are NOT reused —
+   22 |  *     they expire on the server (1h default) and we create fresh ones. The
+   23 |  *     storage-hour cost of that orphan window is < a single uncached request.
+   24 |  *
+   25 |  * Failure mode:
+   26 |  *   getOrCreate() returns null on any error (too-small input, model
+   27 |  *   incompatibility, transient API failure, missing client). The caller MUST
+   28 |  *   fall back to passing `systemInstruction` directly. Never throw upward.
+   29 |  *
+   30 |  * Eviction:
+   31 |  *   No explicit delete — server-side TTL handles it. The in-memory entry is
+   32 |  *   cleared lazily when we detect a stale name (e.g. a `cachedContent` error
+   33 |  *   from generateContent → call `invalidate(name)` from the catch site).
+   34 |  */
+   35 | 
+   36 | interface CacheEntry {
+   37 |   /** Server-side resource name, e.g. "cachedContents/abc123". */
+   38 |   name: string;
+   39 |   /** Wall-clock ms at which we treat the cache as expired client-side. */
+   40 |   expiresAt: number;
+   41 | }
+   42 | 
+   43 | /**
+   44 |  * Minimum prompt size to attempt caching, in characters.
+   45 |  *
+   46 |  * Gemini explicit caching has a per-model minimum input token count:
+   47 |  *   - gemini-2.0+ / 3.x: 1024 tokens
+   48 |  *   - gemini-1.5: 32,768 tokens
+   49 |  *
+   50 |  * The codebase uses gemini-2.5 models exclusively; the 1024-token floor
+   51 |  * applies. 4096 chars is a conservative proxy (≈1024 tokens at 4 chars/tok);
+   52 |  * a tighter bound rejects prompts that would be borderline. Bumping to 4500
+   53 |  * leaves a safety margin so we don't waste an API round-trip on
+   54 |  * INVALID_ARGUMENT.
+   55 |  */
+   56 | const MIN_PROMPT_CHARS = 4500;
+   57 | 
+   58 | /** Server-side TTL we request. 1 hour matches Gemini's default. */
+   59 | const CACHE_TTL_SECONDS = 3600;
+   60 | 
+   61 | /** When < this many ms remain on a cache, treat it as expired and recreate. */
+   62 | const RENEWAL_WINDOW_MS = 5 * 60 * 1000;
+   63 | 
+   64 | export class GeminiPromptCache {
+   65 |   private entries = new Map<string, CacheEntry>();
+   66 |   /** In-flight creation promises keyed by hash — for dedupe under concurrency. */
+   67 |   private inflight = new Map<string, Promise<string | null>>();
+   68 | 
+   69 |   /**
+   70 |    * Return the cache resource name for (model, systemPrompt), creating it if
+   71 |    * absent or near-expired. Returns null when caching is not viable —
+   72 |    * callers must fall back to passing `systemInstruction` directly.
+   73 |    */
+   74 |   async getOrCreate(
+   75 |     client: GoogleGenAI,
+   76 |     model: string,
+   77 |     systemPrompt: string
+   78 |   ): Promise<string | null> {
+   79 |     if (!systemPrompt || systemPrompt.length < MIN_PROMPT_CHARS) return null;
+   80 | 
+   81 |     const key = this.hashKey(model, systemPrompt);
+   82 |     const now = Date.now();
+   83 | 
+   84 |     const existing = this.entries.get(key);
+   85 |     if (existing) {
+   86 |       // Sentinel from a previous failure — still in cooldown, skip retry.
+   87 |       if (!existing.name && existing.expiresAt > now) return null;
+   88 |       // Live cache, still far enough from expiry.
+   89 |       if (existing.name && existing.expiresAt - now > RENEWAL_WINDOW_MS) {
+   90 |         return existing.name;
+   91 |       }
+   92 |     }
+   93 | 
+   94 |     // Dedupe concurrent creates for the same key.
+   95 |     const pending = this.inflight.get(key);
+   96 |     if (pending) return pending;
+   97 | 
+   98 |     const creation = this.create(client, model, systemPrompt, key).finally(() => {
+   99 |       this.inflight.delete(key);
+  100 |     });
+  101 |     this.inflight.set(key, creation);
+  102 |     return creation;
+  103 |   }
+  104 | 
+  105 |   /**
+  106 |    * Drop a stale entry when the server reports the cache no longer exists
+  107 |    * (e.g. expired between our last use and now). Safe to call with any name.
+  108 |    */
+  109 |   invalidate(name: string): void {
+  110 |     for (const [k, v] of this.entries) {
+  111 |       if (v.name === name) {
+  112 |         this.entries.delete(k);
+  113 |         return;
+  114 |       }
+  115 |     }
+  116 |   }
+  117 | 
+  118 |   /** For diagnostics. */
+  119 |   size(): number {
+  120 |     return this.entries.size;
+  121 |   }
+  122 | 
+  123 |   private async create(
+  124 |     client: GoogleGenAI,
+  125 |     model: string,
+  126 |     systemPrompt: string,
+  127 |     key: string
+  128 |   ): Promise<string | null> {
+  129 |     try {
+  130 |       // Gemini requires both `contents` AND `systemInstruction` to have non-empty
+  131 |       // bodies. We use a one-token placeholder for contents so the entire prompt
+  132 |       // sits in `systemInstruction` (which is what we want to cache).
+  133 |       const response: any = await (client as any).caches.create({
+  134 |         model,
+  135 |         config: {
+  136 |           contents: [{ role: 'user', parts: [{ text: '_' }] }],
+  137 |           systemInstruction: { parts: [{ text: systemPrompt }] },
+  138 |           ttl: `${CACHE_TTL_SECONDS}s`,
+  139 |           displayName: `natively-sys-${key.slice(0, 8)}`,
+  140 |         },
+  141 |       });
+  142 |       const name: string | undefined = response?.name;
+  143 |       if (!name) {
+  144 |         console.warn('[GeminiPromptCache] caches.create returned no name; skipping cache');
+  145 |         return null;
+  146 |       }
+  147 |       this.entries.set(key, {
+  148 |         name,
+  149 |         expiresAt: Date.now() + CACHE_TTL_SECONDS * 1000,
+  150 |       });
+  151 |       console.log(`[GeminiPromptCache] created ${name} for model=${model} (${systemPrompt.length} chars)`);
+  152 |       return name;
+  153 |     } catch (err: any) {
+  154 |       // Non-fatal. Common reasons: prompt below model minimum, model doesn't
+  155 |       // support caching, transient 5xx. We log once and fall back to
+  156 |       // systemInstruction on every subsequent call for this key until the
+  157 |       // process restarts — there's no value in retrying create on every turn
+  158 |       // when the underlying constraint is structural.
+  159 |       const errMsg = err?.message || String(err);
+  160 |       const isQuotaExceeded = errMsg.includes('RESOURCE_EXHAUSTED');
+  161 |       if (isQuotaExceeded) {
+  162 |         console.warn(
+  163 |           `[GeminiPromptCache] caches.create failed for model=${model} due to API quota exhaustion (RESOURCE_EXHAUSTED). ` +
+  164 |           `Falling back to non-cached systemInstruction.`
+  165 |         );
+  166 |       } else {
+  167 |         console.warn(
+  168 |           `[GeminiPromptCache] caches.create failed for model=${model}: ${errMsg}. ` +
+  169 |           `Falling back to systemInstruction.`
+  170 |         );
+  171 |       }
+  172 |       // Mark as failed for a short cooldown by stashing a sentinel entry.
+  173 |       this.entries.set(key, {
+  174 |         name: '',
+  175 |         expiresAt: Date.now() + 5 * 60 * 1000, // 5min cooldown before retrying create
+  176 |       });
+  177 |       return null;
+  178 |     }
+  179 |   }
+  180 | 
+  181 |   private hashKey(model: string, systemPrompt: string): string {
+  182 |     return crypto.createHash('sha1').update(model).update('\0').update(systemPrompt).digest('hex');
+  183 |   }
+  184 | }
+
+===== FILE: electron_backup_safe/llm/IntentClassifier.ts | total lines: 316 =====
+    1 | // electron/llm/IntentClassifier.ts
+    2 | // Lightweight intent classification for "What should I say?"
+    3 | // Micro step that runs before answer generation
+    4 | //
+    5 | // Two-tier classification:
+    6 | //   1. Regex fast-path (< 1ms) for common patterns
+    7 | //   2. Local SLM fallback (zero-shot, ~10-50ms) for messy/ambiguous speech
+    8 | 
+    9 | import path from 'path';
+   10 | import { app } from 'electron';
+   11 | 
+   12 | export type ConversationIntent =
+   13 |     | 'clarification'      // "Can you explain that?"
+   14 |     | 'follow_up'          // "What happened next?"
+   15 |     | 'deep_dive'          // "Tell me more about X"
+   16 |     | 'behavioral'         // "Give me an example of..."
+   17 |     | 'example_request'    // "Can you give a concrete example?"
+   18 |     | 'summary_probe'      // "So to summarize..."
+   19 |     | 'coding'             // "Write code for X" or implementation questions
+   20 |     | 'general';           // Default fallback
+   21 | 
+   22 | export interface IntentResult {
+   23 |     intent: ConversationIntent;
+   24 |     confidence: number;
+   25 |     answerShape: string;
+   26 | }
+   27 | 
+   28 | /**
+   29 |  * Answer shapes mapped to intents
+   30 |  * This controls HOW the answer is structured, not just WHAT it says
+   31 |  */
+   32 | const INTENT_ANSWER_SHAPES: Record<ConversationIntent, string> = {
+   33 |     clarification: 'Give a direct, focused 1-2 sentence clarification. No setup, no context-setting.',
+   34 |     follow_up: 'Continue the narrative naturally. 1-2 sentences. No recap of what was already said.',
+   35 |     deep_dive: 'Provide a structured but concise explanation. Use concrete specifics, not abstract concepts.',
+   36 |     behavioral: 'Use a specific story only when grounded candidate/profile context exists. Without grounding, use the required no-context admission opener and keep any example illustrative, unnamed, modest, and qualitative.',
+   37 |     example_request: 'Provide one concrete example from grounded context when available. Without grounding, label it as illustrative and avoid invented names, companies, dates, metrics, or first-person claims.',
+   38 |     summary_probe: 'Confirm the summary briefly and add one clarifying point if needed.',
+   39 |     coding: 'Provide a FULL, complete, working and production-ready code implementation (including necessary boilerplate like Java imports/classes). Start with a brief approach description, then the fully runnable code block, then a concise explanation of why this approach works.',
+   40 |     general: 'Respond naturally based on context. Keep it conversational and direct.'
+   41 | };
+   42 | 
+   43 | // ========================
+   44 | // Zero-Shot SLM Classifier
+   45 | // ========================
+   46 | 
+   47 | /**
+   48 |  * Candidate labels for zero-shot classification.
+   49 |  * These map to ConversationIntent types.
+   50 |  */
+   51 | const ZERO_SHOT_LABELS: Record<string, ConversationIntent> = {
+   52 |     'asking for clarification or explanation': 'clarification',
+   53 |     'asking about what happened next or follow-up': 'follow_up',
+   54 |     'requesting more detail or deeper explanation': 'deep_dive',
+   55 |     'asking for a personal experience or behavioral example': 'behavioral',
+   56 |     'requesting a concrete example or instance': 'example_request',
+   57 |     'summarizing or confirming understanding': 'summary_probe',
+   58 |     'asking about code, programming, or implementation': 'coding',
+   59 |     'general conversation or question': 'general',
+   60 | };
+   61 | 
+   62 | const ZERO_SHOT_LABEL_KEYS = Object.keys(ZERO_SHOT_LABELS);
+   63 | 
+   64 | /** Minimum confidence from the SLM to trust its classification */
+   65 | const SLM_CONFIDENCE_THRESHOLD = 0.35;
+   66 | 
+   67 | /**
+   68 |  * Singleton lazy-loaded zero-shot classifier using @huggingface/transformers
+   69 |  */
+   70 | class ZeroShotClassifier {
+   71 |     private static instance: ZeroShotClassifier | null = null;
+   72 |     private pipe: any = null;
+   73 |     private loadingPromise: Promise<void> | null = null;
+   74 |     private loadFailed = false;
+   75 | 
+   76 |     private constructor() {}
+   77 | 
+   78 |     static getInstance(): ZeroShotClassifier {
+   79 |         if (!ZeroShotClassifier.instance) {
+   80 |             ZeroShotClassifier.instance = new ZeroShotClassifier();
+   81 |         }
+   82 |         return ZeroShotClassifier.instance;
+   83 |     }
+   84 | 
+   85 |     /**
+   86 |      * Lazy-load the zero-shot classification model.
+   87 |      * Uses Xenova/mobilebert-uncased-mnli — tiny (~100MB quantized), fast (~10-50ms inference).
+   88 |      */
+   89 |     private async ensureLoaded(): Promise<void> {
+   90 |         if (this.pipe) return;
+   91 |         if (this.loadFailed) return;
+   92 | 
+   93 |         if (this.loadingPromise) {
+   94 |             await this.loadingPromise;
+   95 |             return;
+   96 |         }
+   97 | 
+   98 |         this.loadingPromise = (async () => {
+   99 |             try {
+  100 |                 // Bypass TypeScript converting import() to require() for ESM packages
+  101 |                 const { pipeline, env } = await new Function("return import('@huggingface/transformers')")();
+  102 | 
+  103 |                 // In production, use bundled model. In dev, allow remote download.
+  104 |                 if (app.isPackaged) {
+  105 |                     env.allowRemoteModels = false;
+  106 |                     env.localModelPath = path.join(process.resourcesPath, 'models');
+  107 |                 } else {
+  108 |                     // Dev mode: allow downloading from HuggingFace Hub
+  109 |                     env.allowRemoteModels = true;
+  110 |                     env.cacheDir = path.join(__dirname, '../../resources/models');
+  111 |                 }
+  112 | 
+  113 |                 if (env.backends?.onnx) {
+  114 |                     env.backends.onnx.session_options = {
+  115 |                         intraOpNumThreads: 2,
+  116 |                         interOpNumThreads: 1,
+  117 |                         config: {
+  118 |                             "session.intra_op.allow_spinning": "0"
+  119 |                         }
+  120 |                     };
+  121 |                 }
+  122 | 
+  123 |                 console.log('[IntentClassifier] Loading zero-shot classifier (mobilebert-uncased-mnli)...');
+  124 |                 this.pipe = await pipeline(
+  125 |                     'zero-shot-classification',
+  126 |                     'Xenova/mobilebert-uncased-mnli',
+  127 |                     { local_files_only: app.isPackaged }
+  128 |                 );
+  129 |                 console.log('[IntentClassifier] Zero-shot classifier loaded successfully.');
+  130 |             } catch (e) {
+  131 |                 console.warn('[IntentClassifier] Failed to load zero-shot model, regex-only fallback:', e);
+  132 |                 this.loadFailed = true;
+  133 |                 this.pipe = null;
+  134 |             }
+  135 |         })();
+  136 | 
+  137 |         try {
+  138 |             await this.loadingPromise;
+  139 |         } catch {
+  140 |             this.loadingPromise = null;
+  141 |         }
+  142 |     }
+  143 | 
+  144 |     /**
+  145 |      * Classify text using the zero-shot model.
+  146 |      * Returns null if the model isn't loaded or classification fails.
+  147 |      */
+  148 |     async classify(text: string): Promise<IntentResult | null> {
+  149 |         await this.ensureLoaded();
+  150 |         if (!this.pipe) return null;
+  151 | 
+  152 |         try {
+  153 |             const result = await this.pipe(text, ZERO_SHOT_LABEL_KEYS, {
+  154 |                 multi_label: false,
+  155 |             });
+  156 | 
+  157 |             // result has { labels: string[], scores: number[] }
+  158 |             const topLabel = result.labels[0];
+  159 |             const topScore = result.scores[0];
+  160 | 
+  161 |             if (topScore < SLM_CONFIDENCE_THRESHOLD) {
+  162 |                 return null; // Not confident enough
+  163 |             }
+  164 | 
+  165 |             const intent = ZERO_SHOT_LABELS[topLabel] || 'general';
+  166 |             console.log(`[IntentClassifier] SLM classified`, { intent, confidence: topScore, textLength: text.length });
+  167 | 
+  168 |             return {
+  169 |                 intent,
+  170 |                 confidence: topScore,
+  171 |                 answerShape: INTENT_ANSWER_SHAPES[intent],
+  172 |             };
+  173 |         } catch (e) {
+  174 |             console.warn('[IntentClassifier] SLM classification error:', e);
+  175 |             return null;
+  176 |         }
+  177 |     }
+  178 | 
+  179 |     /**
+  180 |      * Warm up the model in background (non-blocking).
+  181 |      * Call this early in app lifecycle to avoid cold-start latency.
+  182 |      */
+  183 |     warmup(): void {
+  184 |         this.ensureLoaded().catch(() => {});
+  185 |     }
+  186 | }
+  187 | 
+  188 | // ========================
+  189 | // Regex Fast-Path
+  190 | // ========================
+  191 | 
+  192 | /**
+  193 |  * Pattern-based intent detection (fast, no model call)
+  194 |  * For common patterns this is sufficient
+  195 |  */
+  196 | function detectIntentByPattern(lastInterviewerTurn: string): IntentResult | null {
+  197 |     const text = lastInterviewerTurn.toLowerCase().trim();
+  198 | 
+  199 |     // Clarification patterns
+  200 |     if (/(can you explain|what do you mean|clarify|could you elaborate on that specific)/i.test(text)) {
+  201 |         return { intent: 'clarification', confidence: 0.9, answerShape: INTENT_ANSWER_SHAPES.clarification };
+  202 |     }
+  203 | 
+  204 |     // Follow-up patterns  
+  205 |     if (/(what happened|then what|and after that|what.s next|how did that go)/i.test(text)) {
+  206 |         return { intent: 'follow_up', confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.follow_up };
+  207 |     }
+  208 | 
+  209 |     // Deep dive patterns
+  210 |     if (/(tell me more|dive deeper|explain further|walk me through|how does that work)/i.test(text)) {
+  211 |         return { intent: 'deep_dive', confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.deep_dive };
+  212 |     }
+  213 | 
+  214 |     // Behavioral patterns
+  215 |     if (/(give me an example|tell me about a time|describe a situation|when have you|share an experience)/i.test(text)) {
+  216 |         return { intent: 'behavioral', confidence: 0.9, answerShape: INTENT_ANSWER_SHAPES.behavioral };
+  217 |     }
+  218 | 
+  219 |     // Example request patterns
+  220 |     if (/(for example|concrete example|specific instance|like what|such as)/i.test(text)) {
+  221 |         return { intent: 'example_request', confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.example_request };
+  222 |     }
+  223 | 
+  224 |     // Summary probe patterns
+  225 |     if (/(so to summarize|in summary|so basically|so you.re saying|let me make sure)/i.test(text)) {
+  226 |         return { intent: 'summary_probe', confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.summary_probe };
+  227 |     }
+  228 | 
+  229 |     // Coding patterns (Broad detection for programming/implementation)
+  230 |     if (/(write code|program|implement|function for|algorithm|how to code|setup a .* project|using .* library|debug this|snippet|boilerplate|example of .* in .*|optimize|refactor|best practice for .* code|utility method|component for|logic for)/i.test(text)) {
+  231 |         return { intent: 'coding', confidence: 0.9, answerShape: INTENT_ANSWER_SHAPES.coding };
+  232 |     }
+  233 | 
+  234 |     return null; // No clear pattern detected
+  235 | }
+  236 | 
+  237 | // ========================
+  238 | // Context-Aware Fallback
+  239 | // ========================
+  240 | 
+  241 | /**
+  242 |  * Context-aware intent detection
+  243 |  * Looks at conversation flow, not just the last turn
+  244 |  */
+  245 | function detectIntentByContext(
+  246 |     recentTranscript: string,
+  247 |     assistantMessageCount: number
+  248 | ): IntentResult {
+  249 |     // If we've given multiple answers and interviewer is probing, likely follow_up
+  250 |     if (assistantMessageCount >= 2) {
+  251 |         // Check if interviewer is drilling down
+  252 |         const lines = recentTranscript.split('\n');
+  253 |         const interviewerLines = lines.filter(l => l.includes('[INTERVIEWER'));
+  254 | 
+  255 |         // Short interviewer prompts after long exchanges = follow-up probe
+  256 |         const lastInterviewerLine = interviewerLines[interviewerLines.length - 1] || '';
+  257 |         if (lastInterviewerLine.length < 50 && assistantMessageCount >= 2) {
+  258 |             return { intent: 'follow_up', confidence: 0.7, answerShape: INTENT_ANSWER_SHAPES.follow_up };
+  259 |         }
+  260 |     }
+  261 | 
+  262 |     // Default to general
+  263 |     return { intent: 'general', confidence: 0.5, answerShape: INTENT_ANSWER_SHAPES.general };
+  264 | }
+  265 | 
+  266 | // ========================
+  267 | // Public API
+  268 | // ========================
+  269 | 
+  270 | /**
+  271 |  * Main intent classification function (async)
+  272 |  *
+  273 |  * Three-tier priority:
+  274 |  *   1. Regex fast-path (< 1ms, high confidence)
+  275 |  *   2. Zero-shot SLM fallback (~10-50ms, medium-high confidence)
+  276 |  *   3. Context-based heuristic (0ms, low confidence)
+  277 |  */
+  278 | export async function classifyIntent(
+  279 |     lastInterviewerTurn: string | null,
+  280 |     recentTranscript: string,
+  281 |     assistantMessageCount: number
+  282 | ): Promise<IntentResult> {
+  283 |     // Tier 1: Try regex-based first (high confidence, instant)
+  284 |     if (lastInterviewerTurn) {
+  285 |         const patternResult = detectIntentByPattern(lastInterviewerTurn);
+  286 |         if (patternResult) {
+  287 |             return patternResult;
+  288 |         }
+  289 | 
+  290 |         // Tier 2: Try zero-shot SLM (if regex didn't match)
+  291 |         if (lastInterviewerTurn.trim().length > 5) {
+  292 |             const slmResult = await ZeroShotClassifier.getInstance().classify(lastInterviewerTurn);
+  293 |             if (slmResult) {
+  294 |                 return slmResult;
+  295 |             }
+  296 |         }
+  297 |     }
+  298 | 
+  299 |     // Tier 3: Fall back to context-based heuristic
+  300 |     return detectIntentByContext(recentTranscript, assistantMessageCount);
+  301 | }
+  302 | 
+  303 | /**
+  304 |  * Get answer shape guidance for prompt injection
+  305 |  */
+  306 | export function getAnswerShapeGuidance(intent: ConversationIntent): string {
+  307 |     return INTENT_ANSWER_SHAPES[intent];
+  308 | }
+  309 | 
+  310 | /**
+  311 |  * Pre-warm the SLM model in background.
+  312 |  * Call this during app initialization to avoid cold-start on first classification.
+  313 |  */
+  314 | export function warmupIntentClassifier(): void {
+  315 |     ZeroShotClassifier.getInstance().warmup();
+  316 | }
+
+===== FILE: electron_backup_safe/llm/PlannerDecision.ts | total lines: 94 =====
+    1 | import { ConversationIntent, IntentResult } from './IntentClassifier';
+    2 | 
+    3 | export type PlannerDecisionKind = 'silent' | 'answer' | 'clarify' | 'recap' | 'follow_up_questions' | 'brainstorm';
+    4 | 
+    5 | export interface PlannerInput {
+    6 |     triggerQuestion?: string;
+    7 |     confidence: number;
+    8 |     transcriptContext?: string;
+    9 |     intentResult?: IntentResult;
+   10 |     hasRecentAssistantResponse?: boolean;
+   11 |     hasDetectedCodingQuestion?: boolean;
+   12 |     hasImages?: boolean;
+   13 |     now?: number;
+   14 |     lastTriggerTime?: number;
+   15 |     cooldownMs?: number;
+   16 | }
+   17 | 
+   18 | export interface PlannerDecision {
+   19 |     kind: PlannerDecisionKind;
+   20 |     reason: string;
+   21 |     confidence: number;
+   22 | }
+   23 | 
+   24 | const QUESTION_PATTERN = /\b(what|how|why|where|when|which|who|can you|could you|tell me|explain|describe|walk me through|talk me through|should i|would you)\b/i;
+   25 | const BRAINSTORM_PATTERN = /\b(brainstorm|options|strategy|ways to solve|possible solutions)\b/i;
+   26 | const CLARIFY_PATTERN = /\b(clarify|not clear|ambiguous|what do they mean|ask a follow|scope|constraints?)\b/i;
+   27 | const RESTATEMENT_PATTERN = /\b(sorry[,\s]+let me (?:restate|restart|say that again)|let me (?:restate|restart|say that again)|i(?:'| a)?m going to restate|that came out wrong|not what i meant)\b/i;
+   28 | const INCOMPLETE_TECHNICAL_PATTERN = /\b(the thing|unclear|not clear|missing|incomplete|ambiguous|contradictory|constraints? (?:are )?unclear|input unclear|output unclear|not sure|audio cut|didn(?:'|o)?t catch|garbled)\b/i;
+   29 | const RECAP_PATTERN = /\b(recap|summari[sz]e|catch me up|what happened|key points|takeaways)\b/i;
+   30 | const FOLLOW_UP_PATTERN = /\b(follow[- ]?up questions?|questions should i ask|what should i ask|ask next)\b/i;
+   31 | 
+   32 | function normalize(text?: string): string {
+   33 |     return (text ?? '').trim();
+   34 | }
+   35 | 
+   36 | function hasQuestionSignal(text: string): boolean {
+   37 |     return text.endsWith('?') || QUESTION_PATTERN.test(text);
+   38 | }
+   39 | 
+   40 | function intentSupportsAnswer(intent?: ConversationIntent): boolean {
+   41 |     return intent === 'coding'
+   42 |         || intent === 'behavioral'
+   43 |         || intent === 'deep_dive'
+   44 |         || intent === 'example_request'
+   45 |         || intent === 'follow_up'
+   46 |         || intent === 'clarification'
+   47 |         || intent === 'general';
+   48 | }
+   49 | 
+   50 | export function planNextAssistantAction(input: PlannerInput): PlannerDecision {
+   51 |     const text = normalize(input.triggerQuestion || input.transcriptContext);
+   52 |     const confidence = input.confidence || input.intentResult?.confidence || 0;
+   53 |     const now = input.now ?? Date.now();
+   54 |     const cooldownMs = input.cooldownMs ?? 3000;
+   55 |     const lastTriggerTime = input.lastTriggerTime ?? 0;
+   56 | 
+   57 |     if (!text && !input.hasImages) {
+   58 |         return { kind: 'silent', reason: 'no_context', confidence };
+   59 |     }
+   60 | 
+   61 |     if (!input.hasImages && now - lastTriggerTime < cooldownMs) {
+   62 |         return { kind: 'silent', reason: 'cooldown', confidence };
+   63 |     }
+   64 | 
+   65 |     if (confidence < 0.5 && !input.hasImages) {
+   66 |         return { kind: 'silent', reason: 'low_confidence', confidence };
+   67 |     }
+   68 | 
+   69 |     if (RESTATEMENT_PATTERN.test(text) && INCOMPLETE_TECHNICAL_PATTERN.test(text)) {
+   70 |         return { kind: 'clarify', reason: 'incomplete_technical_restatement', confidence };
+   71 |     }
+   72 | 
+   73 |     if (RECAP_PATTERN.test(text)) {
+   74 |         return { kind: 'recap', reason: 'recap_request', confidence };
+   75 |     }
+   76 | 
+   77 |     if (FOLLOW_UP_PATTERN.test(text)) {
+   78 |         return { kind: 'follow_up_questions', reason: 'follow_up_questions_request', confidence };
+   79 |     }
+   80 | 
+   81 |     if (CLARIFY_PATTERN.test(text)) {
+   82 |         return { kind: 'clarify', reason: 'clarify_request', confidence };
+   83 |     }
+   84 | 
+   85 |     if (BRAINSTORM_PATTERN.test(text) || input.hasImages || input.hasDetectedCodingQuestion) {
+   86 |         return { kind: 'brainstorm', reason: input.hasImages ? 'visual_problem_context' : 'strategy_request', confidence };
+   87 |     }
+   88 | 
+   89 |     if (intentSupportsAnswer(input.intentResult?.intent) || hasQuestionSignal(text)) {
+   90 |         return { kind: 'answer', reason: 'answerable_question', confidence };
+   91 |     }
+   92 | 
+   93 |     return { kind: 'silent', reason: 'no_actionable_question', confidence };
+   94 | }
+

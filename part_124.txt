@@ -1,0 +1,515 @@
+===== FILE: electron_backup_safe/llm/modelCapabilities.ts | total lines: 184 =====
+    1 | // electron/llm/modelCapabilities.ts
+    2 | // Routes prompt tier (full vs tiny) and context budgets based on the active model.
+    3 | // Cloud + large local models -> 'full' prompts. Small local models -> 'tiny' prompts.
+    4 | 
+    5 | import type { TranscriptTurn } from './transcriptCleaner';
+    6 | 
+    7 | export type ModelTier = 'cloud' | 'local-large' | 'local-small';
+    8 | export type PromptTier = 'full' | 'tiny';
+    9 | 
+   10 | export interface ModelCapabilities {
+   11 |   tier: ModelTier;
+   12 |   maxContextTokens: number;
+   13 |   promptBudgetTokens: number;
+   14 |   outputBudgetTokens: number;
+   15 |   supportsXmlTags: boolean;
+   16 |   supportsImages: boolean;
+   17 |   name: string;
+   18 | }
+   19 | 
+   20 | const TIER_BUDGETS: Record<ModelTier, { max: number; system: number; output: number }> = {
+   21 |   'cloud':       { max: 128_000, system: 4000, output: 4000 },
+   22 |   'local-large': { max: 32_000,  system: 1500, output: 4000 },
+   23 |   'local-small': { max: 8_000,   system: 800,  output: 2000 },
+   24 | };
+   25 | 
+   26 | // Native (model-card) context windows for known Ollama families.
+   27 | // Order matters — first match wins. Longer-version patterns precede generic ones.
+   28 | const KNOWN_OLLAMA_NATIVE_CTX: Array<[RegExp, number]> = [
+   29 |   [/^qwen3/i, 32_000],
+   30 |   [/^qwen2\.5/i, 32_000],
+   31 |   [/^llama3\.1/i, 128_000],
+   32 |   [/^llama3\.2/i, 128_000],
+   33 |   [/^llama3(?![.\d])/i, 8_000],
+   34 |   [/^phi3/i, 128_000],
+   35 |   [/^gemma2/i, 8_000],
+   36 |   [/^mistral/i, 32_000],
+   37 |   [/^codellama/i, 16_000],
+   38 |   [/^deepseek-coder/i, 16_000],
+   39 | ];
+   40 | 
+   41 | // Models ids we treat as cloud regardless of provider hint.
+   42 | function isCloudIdentifier(id: string): boolean {
+   43 |   const s = id.toLowerCase();
+   44 |   if (s === 'natively' || s.startsWith('natively-')) return true;
+   45 |   if (s.startsWith('gemini-') || s.startsWith('models/gemini')) return true;
+   46 |   if (s.startsWith('gpt-') || s.startsWith('o1-') || s.startsWith('o3-') || s.startsWith('o4-') || s.startsWith('chatgpt-')) return true;
+   47 |   if (s.startsWith('claude-')) return true;
+   48 |   return false;
+   49 | }
+   50 | 
+   51 | // Large Groq-hosted models we trust like cloud.
+   52 | function isLargeGroqModel(id: string): boolean {
+   53 |   const s = id.toLowerCase();
+   54 |   if (s.includes('llama-3.3-70b') || s.includes('llama-3.1-70b') || s.includes('llama3-70b')) return true;
+   55 |   if (s.includes('mixtral-8x7b') || s.includes('mixtral-8x22b')) return true;
+   56 |   if (s.includes('qwen') && /\b(32b|72b|110b)\b/.test(s)) return true;
+   57 |   return false;
+   58 | }
+   59 | 
+   60 | // Parse parameter size from an Ollama model id like "llama3.1:8b" or "qwen2.5-coder:14b".
+   61 | // Returns the size in billions of parameters, or null if not detected.
+   62 | export function parseOllamaSize(id: string): number | null {
+   63 |   const s = id.toLowerCase();
+   64 |   const m = s.match(/[:\-]([0-9]+(?:\.[0-9]+)?)\s*b\b/);
+   65 |   if (m) {
+   66 |     const n = parseFloat(m[1]);
+   67 |     if (!isNaN(n)) return n;
+   68 |   }
+   69 |   // Bare size hints (mini/nano/tiny) are unreliable signals — return null and let
+   70 |   // family table + tier defaults decide. Caller treats null as "unknown -> small".
+   71 |   return null;
+   72 | }
+   73 | 
+   74 | // Vision-capable Ollama families.
+   75 | function ollamaSupportsImages(id: string): boolean {
+   76 |   const s = id.toLowerCase();
+   77 |   return /llava|bakllava|moondream|llama3\.2-vision|llama-3\.2-vision|gemma3|minicpm-v|qwen2\.5-vl|qwen2-vl|pixtral/.test(s);
+   78 | }
+   79 | 
+   80 | export function getModelCapabilities(modelId: string, isOllama: boolean): ModelCapabilities {
+   81 |   const id = modelId || '';
+   82 |   const lower = id.toLowerCase();
+   83 | 
+   84 |   if (isOllama) {
+   85 |     const size = parseOllamaSize(id);
+   86 |     // Default to small when size is unknown (safer for memory/context).
+   87 |     const tier: ModelTier = (size != null && size >= 13) ? 'local-large' : 'local-small';
+   88 |     const b = TIER_BUDGETS[tier];
+   89 |     // Family-specific native context window override.
+   90 |     let maxCtx = b.max;
+   91 |     for (const [pat, ctx] of KNOWN_OLLAMA_NATIVE_CTX) {
+   92 |       if (pat.test(id)) { maxCtx = ctx; break; }
+   93 |     }
+   94 |     return {
+   95 |       tier,
+   96 |       maxContextTokens: maxCtx,
+   97 |       promptBudgetTokens: b.system,
+   98 |       outputBudgetTokens: b.output,
+   99 |       supportsXmlTags: tier === 'local-large',
+  100 |       supportsImages: ollamaSupportsImages(id),
+  101 |       name: id || 'ollama',
+  102 |     };
+  103 |   }
+  104 | 
+  105 |   if (isCloudIdentifier(id)) {
+  106 |     const b = TIER_BUDGETS['cloud'];
+  107 |     const supportsImages = lower.startsWith('gemini-') || lower.startsWith('claude-')
+  108 |       || lower.startsWith('gpt-4o') || lower.startsWith('gpt-4.1') || lower.startsWith('gpt-5')
+  109 |       || lower === 'natively' || lower.startsWith('natively-');
+  110 |     return {
+  111 |       tier: 'cloud',
+  112 |       maxContextTokens: b.max,
+  113 |       promptBudgetTokens: b.system,
+  114 |       outputBudgetTokens: b.output,
+  115 |       supportsXmlTags: true,
+  116 |       supportsImages,
+  117 |       name: id || 'cloud',
+  118 |     };
+  119 |   }
+  120 | 
+  121 |   // Groq-hosted: split by size.
+  122 |   if (isLargeGroqModel(id)) {
+  123 |     const b = TIER_BUDGETS['cloud'];
+  124 |     return {
+  125 |       tier: 'cloud',
+  126 |       maxContextTokens: b.max,
+  127 |       promptBudgetTokens: b.system,
+  128 |       outputBudgetTokens: b.output,
+  129 |       supportsXmlTags: true,
+  130 |       supportsImages: false,
+  131 |       name: id,
+  132 |     };
+  133 |   }
+  134 | 
+  135 |   // Small Groq models (llama-3.1-8b-instant, gemma-7b, etc.)
+  136 |   if (/\b(0\.5|1|2|3|4|7|8)b\b|\binstant\b/i.test(lower)) {
+  137 |     const b = TIER_BUDGETS['local-small'];
+  138 |     return {
+  139 |       tier: 'local-small',
+  140 |       maxContextTokens: b.max,
+  141 |       promptBudgetTokens: b.system,
+  142 |       outputBudgetTokens: b.output,
+  143 |       supportsXmlTags: false,
+  144 |       supportsImages: false,
+  145 |       name: id,
+  146 |     };
+  147 |   }
+  148 | 
+  149 |   // Unknown -> conservative cloud assumption (custom providers are usually large hosted).
+  150 |   const b = TIER_BUDGETS['cloud'];
+  151 |   return {
+  152 |     tier: 'cloud',
+  153 |     maxContextTokens: b.max,
+  154 |     promptBudgetTokens: b.system,
+  155 |     outputBudgetTokens: b.output,
+  156 |     supportsXmlTags: true,
+  157 |     supportsImages: false,
+  158 |     name: id || 'unknown',
+  159 |   };
+  160 | }
+  161 | 
+  162 | export function selectPromptTier(modelId: string, isOllama: boolean): PromptTier {
+  163 |   return getModelCapabilities(modelId, isOllama).tier === 'local-small' ? 'tiny' : 'full';
+  164 | }
+  165 | 
+  166 | export function estimateTokens(text: string): number {
+  167 |   if (!text) return 0;
+  168 |   return Math.ceil(text.length / 4);
+  169 | }
+  170 | 
+  171 | // Drop oldest turns until the joined transcript fits the token budget. Most recent turns are preserved.
+  172 | export function truncateTranscriptToFit(
+  173 |   transcript: TranscriptTurn[],
+  174 |   budgetTokens: number
+  175 | ): TranscriptTurn[] {
+  176 |   if (!transcript?.length || budgetTokens <= 0) return transcript ?? [];
+  177 |   const total = (turns: TranscriptTurn[]) => turns.reduce((s, t) => s + estimateTokens(t.text) + 6, 0);
+  178 |   if (total(transcript) <= budgetTokens) return transcript;
+  179 |   const kept = [...transcript];
+  180 |   while (kept.length > 1 && total(kept) > budgetTokens) {
+  181 |     kept.shift();
+  182 |   }
+  183 |   return kept;
+  184 | }
+
+===== FILE: electron_backup_safe/llm/postProcessor.ts | total lines: 327 =====
+    1 | // electron/llm/postProcessor.ts
+    2 | // Hard post-processing clamp to enforce constraints
+    3 | // Even if Gemini misbehaves, this ensures clean output
+    4 | 
+    5 | /**
+    6 |  * Filler phrases to strip from end of responses
+    7 |  */
+    8 | const FILLER_PHRASES = [
+    9 |     "I hope this helps",
+   10 |     "Let me know if you",
+   11 |     "Feel free to",
+   12 |     "Does that make sense",
+   13 |     "Is there anything else",
+   14 |     "Hope that answers",
+   15 |     "Let me know if you have",
+   16 |     "I'd be happy to",
+   17 | ];
+   18 | 
+   19 | /**
+   20 |  * Prefixes to strip from start of responses
+   21 |  */
+   22 | const PREFIXES = [
+   23 |     "Refined (rephrase):",
+   24 |     "Refined (expand):",
+   25 |     "Refined answer:",
+   26 |     "Refined:",
+   27 |     "Answer:",
+   28 |     "Response:",
+   29 |     "Suggestion:",
+   30 |     "Here is the answer:",
+   31 |     "Here is the refined answer:",
+   32 | ];
+   33 | 
+   34 | /**
+   35 |  * Reduce dash usage that betrays AI authorship. The prompt rules ban em/en
+   36 |  * dashes in spoken passages but Llama / Gemini / GPT all generate them
+   37 |  * anyway because their training distribution is saturated with them. This is
+   38 |  * the deterministic backstop that strips them before the user ever sees them.
+   39 |  *
+   40 |  * Rules (in order):
+   41 |  * - Em dash (—) with any surrounding whitespace → ", "
+   42 |  * - En dash (–) with any surrounding whitespace → ", "
+   43 |  * - ASCII hyphen used as a sentence connector ("text - more text") → ", "
+   44 |  *   (Negative lookahead/lookbehind preserves compound words like "well-known",
+   45 |  *   numeric ranges like "10-15", and line-start bullets like "- item".)
+   46 |  * - Cleanup: double commas, comma-then-period, lowercase-after-comma fixes.
+   47 |  *
+   48 |  * Preserves:
+   49 |  * - Anything inside fenced code blocks (```...```)
+   50 |  * - Anything inside inline code (`...`)
+   51 |  * - Bullet markers at line start
+   52 |  * - Compound words ("real-time"), numeric ranges ("3-5"), command flags ("--flag")
+   53 |  *
+   54 |  * Safe to call on already-clean text (idempotent).
+   55 |  */
+   56 | export function reduceDashes(text: string): string {
+   57 |     if (!text || typeof text !== "string") return "";
+   58 | 
+   59 |     // Stash code so we don't touch dashes inside it
+   60 |     const codeBlocks: string[] = [];
+   61 |     let result = text.replace(/```[\s\S]*?```/g, (m) => {
+   62 |         codeBlocks.push(m);
+   63 |         return `CODE${codeBlocks.length - 1}`;
+   64 |     });
+   65 |     const inlineCodes: string[] = [];
+   66 |     result = result.replace(/`[^`\n]+`/g, (m) => {
+   67 |         inlineCodes.push(m);
+   68 |         return `INL${inlineCodes.length - 1}`;
+   69 |     });
+   70 | 
+   71 |     // Em + en dash → comma. Eat any surrounding whitespace.
+   72 |     result = result.replace(/\s*[—–]\s*/g, ", ");
+   73 | 
+   74 |     // ASCII hyphen as a sentence connector: space-hyphen-space mid-line,
+   75 |     // not at line start (which is bullet), not as a command-line flag prefix.
+   76 |     result = result.replace(/(?<=\S) - (?=\S)/g, ", ");
+   77 | 
+   78 |     // Tidy up artifacts
+   79 |     result = result.replace(/,\s*,+/g, ",");      // double commas
+   80 |     result = result.replace(/,\s*([.!?])/g, "$1"); // comma-then-terminator
+   81 |     result = result.replace(/^,\s*/gm, "");        // line-start orphan comma
+   82 | 
+   83 |     // Restore code
+   84 |     inlineCodes.forEach((c, i) => {
+   85 |         result = result.replace(`INL${i}`, c);
+   86 |     });
+   87 |     codeBlocks.forEach((c, i) => {
+   88 |         result = result.replace(`CODE${i}`, c);
+   89 |     });
+   90 | 
+   91 |     return result;
+   92 | }
+   93 | 
+   94 | /**
+   95 |  * Streaming-safe variant. Operates on one streamed chunk at a time.
+   96 |  * For chunk-level cleanup we accept that a dash split across chunk boundaries
+   97 |  * may slip through; the FULL post-stream string can be re-cleaned via
+   98 |  * `reduceDashes` for cases that require it.
+   99 |  */
+  100 | export function reduceDashesInChunk(chunk: string): string {
+  101 |     if (!chunk) return chunk;
+  102 |     // Only do the cheap, boundary-stable swaps. No code-block stashing — code
+  103 |     // blocks are usually emitted as their own chunks by the providers we use
+  104 |     // and any dash inside a code chunk happens to be inside a ``` boundary
+  105 |     // that we don't break.
+  106 |     return chunk
+  107 |         .replace(/\s*[—–]\s*/g, ", ")
+  108 |         .replace(/(?<=\S) - (?=\S)/g, ", ");
+  109 | }
+  110 | 
+  111 | /**
+  112 |  * Clamp response to strict interview copilot constraints
+  113 |  * @param text - Raw LLM response
+  114 |  * @param maxSentences - Maximum sentences allowed (default 3)
+  115 |  * @param maxWords - Maximum words allowed (default 60)
+  116 |  * @returns Clean, clamped plain text
+  117 |  */
+  118 | export function clampResponse(
+  119 |     text: string,
+  120 |     maxSentences: number = 3,
+  121 |     maxWords: number = 45
+  122 | ): string {
+  123 |     if (!text || typeof text !== "string") {
+  124 |         return "";
+  125 |     }
+  126 | 
+  127 |     let result = text.trim();
+  128 | 
+  129 |     // Step 0: Reduce dashes (em/en/connector hyphen → comma). Backstop for
+  130 |     // the prompt-level anti-tell rule that providers don't fully respect.
+  131 |     result = reduceDashes(result);
+  132 | 
+  133 |     // Step 1: Strip markdown
+  134 |     result = stripMarkdown(result);
+  135 | 
+  136 |     // Step 2: Strip prefixes (labels)
+  137 |     result = stripPrefixes(result);
+  138 | 
+  139 |     // Step 3: Remove filler phrases from end
+  140 |     result = stripFillerPhrases(result);
+  141 | 
+  142 |     // CRITICAL: If code blocks were found (preserved from stripMarkdown), DO NOT CLAMP.
+  143 |     // Code answers need to be full length.
+  144 |     const hasCodeBlocks = /```/.test(result);
+  145 | 
+  146 |     if (!hasCodeBlocks) {
+  147 |         // Step 4: Enforce sentence limit (only for prose)
+  148 |         result = limitSentences(result, maxSentences);
+  149 | 
+  150 |         // Step 5: Enforce word limit (only for prose)
+  151 |         result = limitWords(result, maxWords);
+  152 |     }
+  153 | 
+  154 |     // Step 6: Final cleanup
+  155 |     result = result.trim();
+  156 | 
+  157 |     return result;
+  158 | }
+  159 | 
+  160 | /**
+  161 |  * Strip all markdown formatting
+  162 |  */
+  163 | /**
+  164 |  * Strip all markdown formatting but PRESERVE code blocks
+  165 |  */
+  166 | function stripMarkdown(text: string): string {
+  167 |     const codeBlocks: string[] = [];
+  168 |     let result = text;
+  169 | 
+  170 |     // Extract code blocks to protect them
+  171 |     result = result.replace(/```[\s\S]*?```/g, (match) => {
+  172 |         codeBlocks.push(match);
+  173 |         return `__CODE_BLOCK_${codeBlocks.length - 1}__`;
+  174 |     });
+  175 | 
+  176 |     // Remove headers (# ## ### etc.)
+  177 |     result = result.replace(/^#{1,6}\s+/gm, "");
+  178 | 
+  179 |     // Remove bold (**text** or __text__)
+  180 |     result = result.replace(/\*\*([^*]+)\*\*/g, "$1");
+  181 |     result = result.replace(/__([^_]+)__/g, "$1");
+  182 | 
+  183 |     // Remove italic (*text* or _text_)
+  184 |     result = result.replace(/\*([^*]+)\*/g, "$1");
+  185 |     result = result.replace(/_([^_]+)_/g, "$1");
+  186 | 
+  187 |     // Remove inline code (`text`) - keep content
+  188 |     result = result.replace(/`([^`]+)`/g, "$1");
+  189 | 
+  190 |     // Remove bullet points (-, *, •)
+  191 |     result = result.replace(/^[\s]*[-*•]\s+/gm, "");
+  192 | 
+  193 |     // Remove numbered lists
+  194 |     result = result.replace(/^[\s]*\d+\.\s+/gm, "");
+  195 | 
+  196 |     // Remove blockquotes
+  197 |     result = result.replace(/^>\s+/gm, "");
+  198 | 
+  199 |     // Remove horizontal rules
+  200 |     result = result.replace(/^[-*_]{3,}$/gm, "");
+  201 | 
+  202 |     // Remove links [text](url) -> text
+  203 |     result = result.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  204 | 
+  205 |     // Collapse multiple newlines to single space (but preserve structure around blocks later?)
+  206 |     // We should be careful collapsing newlines around placeholders
+  207 |     result = result.replace(/\n+/g, " ");
+  208 | 
+  209 |     // Collapse multiple spaces
+  210 |     result = result.replace(/\s+/g, " ");
+  211 | 
+  212 |     // Restore code blocks
+  213 |     // Add newlines around them for better formatting
+  214 |     codeBlocks.forEach((block, index) => {
+  215 |         result = result.replace(`__CODE_BLOCK_${index}__`, `\n${block}\n`);
+  216 |     });
+  217 | 
+  218 |     return result.trim();
+  219 | }
+  220 | 
+  221 | /**
+  222 |  * Remove trailing filler phrases that add no value
+  223 |  */
+  224 | function stripFillerPhrases(text: string): string {
+  225 |     let result = text;
+  226 | 
+  227 |     for (const phrase of FILLER_PHRASES) {
+  228 |         const regex = new RegExp(`[.!?]?\\s*${phrase}[^.!?]*[.!?]?\\s*$`, "i");
+  229 |         result = result.replace(regex, ".");
+  230 |     }
+  231 | 
+  232 |     // Clean up trailing punctuation issues
+  233 |     result = result.replace(/\.+$/, ".");
+  234 |     result = result.replace(/\s+\.$/, ".");
+  235 | 
+  236 |     return result.trim();
+  237 | }
+  238 | 
+  239 | /**
+  240 |  * Limit to N sentences
+  241 |  */
+  242 | function limitSentences(text: string, maxSentences: number): string {
+  243 |     // Split on sentence boundaries (., !, ?)
+  244 |     const sentences = text.match(/[^.!?]+[.!?]+/g) || [text];
+  245 | 
+  246 |     if (sentences.length <= maxSentences) {
+  247 |         return text;
+  248 |     }
+  249 | 
+  250 |     // Take first N sentences
+  251 |     return sentences.slice(0, maxSentences).join(" ").trim();
+  252 | }
+  253 | 
+  254 | /**
+  255 |  * Limit to N words
+  256 |  */
+  257 | function limitWords(text: string, maxWords: number): string {
+  258 |     const words = text.split(/\s+/);
+  259 | 
+  260 |     if (words.length <= maxWords) {
+  261 |         return text;
+  262 |     }
+  263 | 
+  264 |     // Take first N words
+  265 |     let result = words.slice(0, maxWords).join(" ");
+  266 | 
+  267 |     // Try to end at a sentence boundary
+  268 |     const lastPunctuation = result.search(/[.!?][^.!?]*$/);
+  269 |     if (lastPunctuation > result.length * 0.6) {
+  270 |         result = result.substring(0, lastPunctuation + 1);
+  271 |     } else {
+  272 |         // Add ellipsis if we cut mid-sentence
+  273 |         result = result.replace(/[,;:]?\s*$/, "...");
+  274 |     }
+  275 | 
+  276 |     return result.trim();
+  277 | }
+  278 | 
+  279 | /**
+  280 |  * Validate response meets constraints
+  281 |  * Returns true if valid, false if clamping was needed
+  282 |  */
+  283 | export function validateResponse(
+  284 |     text: string,
+  285 |     maxSentences: number = 3,
+  286 |     maxWords: number = 60
+  287 | ): { valid: boolean; issues: string[] } {
+  288 |     const issues: string[] = [];
+  289 | 
+  290 |     // Check for markdown
+  291 |     if (/[#*_`]/.test(text)) {
+  292 |         issues.push("Contains markdown");
+  293 |     }
+  294 | 
+  295 |     // Check sentence count
+  296 |     const sentences = text.match(/[^.!?]+[.!?]+/g) || [text];
+  297 |     if (sentences.length > maxSentences) {
+  298 |         issues.push(`Too many sentences (${sentences.length}/${maxSentences})`);
+  299 |     }
+  300 | 
+  301 |     // Check word count
+  302 |     const words = text.split(/\s+/);
+  303 |     if (words.length > maxWords) {
+  304 |         issues.push(`Too many words (${words.length}/${maxWords})`);
+  305 |     }
+  306 | 
+  307 |     return {
+  308 |         valid: issues.length === 0,
+  309 |         issues,
+  310 |     };
+  311 | }
+  312 | 
+  313 | /**
+  314 |  * Strip common prefixes/labels
+  315 |  */
+  316 | function stripPrefixes(text: string): string {
+  317 |     let result = text;
+  318 |     for (const prefix of PREFIXES) {
+  319 |         if (result.toLowerCase().startsWith(prefix.toLowerCase())) {
+  320 |             result = result.substring(prefix.length).trim();
+  321 |         }
+  322 |     }
+  323 |     // Handle "Refined (...):" regex pattern
+  324 |     result = result.replace(/^Refined \([^)]+\):\s*/i, "");
+  325 | 
+  326 |     return result.trim();
+  327 | }
+

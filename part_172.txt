@@ -1,0 +1,1488 @@
+===== FILE: src/components/ProfileIntelligenceSettings.tsx | total lines: 1486 =====
+    1 | import React, { useState, useEffect, useRef } from 'react';
+    2 | import {
+    3 |     X, RefreshCw, Upload, Briefcase, Trash2, Pencil, Check, Globe,
+    4 |     Building2, Search, AlertCircle, Gift, Info, Star, Sparkles, User, CheckCircle, ArrowUpRight
+    5 | } from 'lucide-react';
+    6 | import { ProfileVisualizer, PremiumUpgradeModal } from '../premium';
+    7 | import { useResolvedTheme } from '../hooks/useResolvedTheme';
+    8 | import { motion, AnimatePresence } from 'framer-motion';
+    9 | 
+   10 | const spring = { type: "spring" as const, stiffness: 100, damping: 20 };
+   11 | 
+   12 | // ─── Profile Intelligence Apple-style CSS (mirrors ModesSettings GATE_CSS) ────
+   13 | // Lives at module scope so it's not re-allocated on each render.
+   14 | const PI_CSS = `
+   15 |     .pi-root {
+   16 |         --pi-hero: #ffffff;
+   17 |         --pi-sub: rgba(255,255,255,0.55);
+   18 |         --pi-sub-low: rgba(255,255,255,0.4);
+   19 |         --pi-border: rgba(255,255,255,0.06);
+   20 |         --pi-shell-bg: rgba(255,255,255,0.025);
+   21 |         --pi-shell-border: rgba(255,255,255,0.05);
+   22 |         --pi-shell-hover: rgba(255,255,255,0.09);
+   23 |         --pi-core-bg1: rgba(255,255,255,0.045);
+   24 |         --pi-core-bg2: rgba(255,255,255,0.01);
+   25 |         --pi-core-shadow1: rgba(255,255,255,0.1);
+   26 |         --pi-core-shadow2: rgba(255,255,255,0.04);
+   27 |         --pi-cta-bg: #ffffff;
+   28 |         --pi-cta-text: #0a0a0a;
+   29 |         --pi-cta-ring: rgba(0,0,0,0.08);
+   30 |         --pi-cta-shadow: 0 4px 14px rgba(0,0,0,0.28);
+   31 |         --pi-noise: 0.035;
+   32 |     }
+   33 |     .pi-root[data-theme='light'] {
+   34 |         --pi-hero: #1d1d1f;
+   35 |         --pi-sub: #6e6e73;
+   36 |         --pi-sub-low: #86868b;
+   37 |         --pi-border: rgba(0,0,0,0.07);
+   38 |         --pi-shell-bg: #f5f5f7;
+   39 |         --pi-shell-border: rgba(0,0,0,0.05);
+   40 |         --pi-shell-hover: rgba(0,0,0,0.1);
+   41 |         --pi-core-bg1: #ffffff;
+   42 |         --pi-core-bg2: #fdfdfd;
+   43 |         --pi-core-shadow1: rgba(0,0,0,0.02);
+   44 |         --pi-core-shadow2: #ffffff;
+   45 |         --pi-cta-bg: #0a0a0a;
+   46 |         --pi-cta-text: #ffffff;
+   47 |         --pi-cta-ring: rgba(255,255,255,0.14);
+   48 |         --pi-cta-shadow: 0 4px 14px rgba(0,0,0,0.12);
+   49 |         --pi-noise: 0;
+   50 |     }
+   51 | 
+   52 |     /* ── Premium Double-Bezel Bento (Doppelrand) ── */
+   53 |     .pi-bento-shell {
+   54 |         padding: 6px;
+   55 |         background: var(--pi-shell-bg);
+   56 |         border-radius: 28px;
+   57 |         border: 1px solid var(--pi-shell-border);
+   58 |         box-shadow: 0 6px 18px rgba(0,0,0,0.08);
+   59 |         transition: border-color 320ms cubic-bezier(0.23, 1, 0.32, 1),
+   60 |                     box-shadow 320ms cubic-bezier(0.23, 1, 0.32, 1);
+   61 |     }
+   62 |     .pi-bento-shell:hover {
+   63 |         box-shadow: 0 14px 36px rgba(0,0,0,0.16);
+   64 |         border-color: var(--pi-shell-hover);
+   65 |     }
+   66 |     .pi-bento-core {
+   67 |         background-image: linear-gradient(135deg, var(--pi-core-bg1) 0%, var(--pi-core-bg2) 100%);
+   68 |         box-shadow: inset 0 1px 1px var(--pi-core-shadow1),
+   69 |                     inset 0 0 0 1px var(--pi-core-shadow2);
+   70 |         border-radius: calc(28px - 6px);
+   71 |         overflow: hidden;
+   72 |         position: relative;
+   73 |         height: 100%;
+   74 |         width: 100%;
+   75 |     }
+   76 |     .pi-bento-core::after {
+   77 |         content: '';
+   78 |         position: absolute;
+   79 |         inset: 0;
+   80 |         pointer-events: none;
+   81 |         opacity: var(--pi-noise);
+   82 |         background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 400 400' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+   83 |         z-index: 10;
+   84 |         mix-blend-mode: overlay;
+   85 |     }
+   86 |     .pi-bento-content { position: relative; z-index: 1; height: 100%; }
+   87 | 
+   88 |     /* ── Button-in-Button CTA (Manage Pro / Unlock Pro) ── */
+   89 |     .pi-cta-group {
+   90 |         padding: 5px 5px 5px 18px;
+   91 |         height: 40px;
+   92 |         border-radius: 20px;
+   93 |         background: var(--pi-cta-bg);
+   94 |         color: var(--pi-cta-text);
+   95 |         font-size: 13px;
+   96 |         font-weight: 600;
+   97 |         letter-spacing: -0.01em;
+   98 |         border: none;
+   99 |         cursor: pointer;
+  100 |         display: inline-flex; align-items: center; justify-content: center; gap: 10px;
+  101 |         box-shadow: var(--pi-cta-shadow);
+  102 |         transition: transform 220ms cubic-bezier(0.23, 1, 0.32, 1),
+  103 |                     box-shadow 220ms ease;
+  104 |         white-space: nowrap;
+  105 |     }
+  106 |     .pi-cta-group:hover {
+  107 |         transform: scale(0.975);
+  108 |         box-shadow: 0 8px 22px rgba(0,0,0,0.22);
+  109 |     }
+  110 |     .pi-cta-group:active { transform: scale(0.94); }
+  111 |     .pi-cta-icon-ring {
+  112 |         width: 30px; height: 30px;
+  113 |         border-radius: 50%;
+  114 |         background: var(--pi-cta-ring);
+  115 |         display: flex; align-items: center; justify-content: center;
+  116 |         transition: transform 320ms cubic-bezier(0.23, 1, 0.32, 1);
+  117 |         flex-shrink: 0;
+  118 |     }
+  119 |     .pi-cta-group:hover .pi-cta-icon-ring {
+  120 |         transform: translateX(2px) translateY(-1px) scale(1.06);
+  121 |     }
+  122 | 
+  123 |     /* Trial variant retains violet without losing pill geometry */
+  124 |     .pi-cta-group--trial {
+  125 |         background: linear-gradient(135deg, #8b5cf6 0%, #7c3aed 100%);
+  126 |         color: #ffffff;
+  127 |         box-shadow: 0 4px 14px rgba(124,58,237,0.35);
+  128 |     }
+  129 |     .pi-cta-group--trial .pi-cta-icon-ring { background: rgba(255,255,255,0.18); }
+  130 |     .pi-cta-group--trial:hover { box-shadow: 0 8px 22px rgba(124,58,237,0.45); }
+  131 | 
+  132 |     /* ── Yellow BETA pill ── */
+  133 |     .pi-beta-badge {
+  134 |         display: inline-flex; align-items: center; justify-content: center;
+  135 |         height: 22px;
+  136 |         padding: 0 10px;
+  137 |         border-radius: 999px;
+  138 |         background: #FACC15;
+  139 |         color: #0a0a0a;
+  140 |         font-size: 9.5px;
+  141 |         font-weight: 800;
+  142 |         letter-spacing: 0.14em;
+  143 |         text-transform: uppercase;
+  144 |         line-height: 1;
+  145 |         box-shadow: 0 1px 0 rgba(255,255,255,0.4) inset,
+  146 |                     0 2px 6px rgba(250,204,21,0.35);
+  147 |     }
+  148 | 
+  149 |     /* ── Subtle pill badges (plan / trial) ── */
+  150 |     .pi-meta-badge {
+  151 |         display: inline-flex; align-items: center;
+  152 |         height: 22px;
+  153 |         padding: 0 10px;
+  154 |         border-radius: 999px;
+  155 |         font-size: 9.5px;
+  156 |         font-weight: 700;
+  157 |         letter-spacing: 0.14em;
+  158 |         text-transform: uppercase;
+  159 |         line-height: 1;
+  160 |     }
+  161 |     .pi-meta-badge--plan {
+  162 |         background: var(--pi-shell-bg);
+  163 |         color: var(--pi-hero);
+  164 |         border: 1px solid var(--pi-shell-border);
+  165 |     }
+  166 |     .pi-meta-badge--trial {
+  167 |         background: linear-gradient(135deg, rgba(139,92,246,0.18) 0%, rgba(124,58,237,0.14) 100%);
+  168 |         color: #c4b5fd;
+  169 |         border: 1px solid rgba(139,92,246,0.32);
+  170 |     }
+  171 |     .pi-root[data-theme='light'] .pi-meta-badge--trial { color: #6d28d9; }
+  172 | 
+  173 |     /* ── Long upload pill with internal indeterminate progress ── */
+  174 |     .pi-upload-pill {
+  175 |         position: relative;
+  176 |         width: 100%;
+  177 |         height: 48px;
+  178 |         border-radius: 999px;
+  179 |         padding: 5px 5px 5px 22px;
+  180 |         background: var(--pi-cta-bg);
+  181 |         color: var(--pi-cta-text);
+  182 |         font-size: 13px;
+  183 |         font-weight: 600;
+  184 |         letter-spacing: -0.01em;
+  185 |         border: none;
+  186 |         cursor: pointer;
+  187 |         display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  188 |         box-shadow: var(--pi-cta-shadow);
+  189 |         overflow: hidden;
+  190 |         transition: transform 220ms cubic-bezier(0.23, 1, 0.32, 1),
+  191 |                     box-shadow 220ms ease,
+  192 |                     background 200ms ease;
+  193 |     }
+  194 |     .pi-upload-pill:hover:not(:disabled) {
+  195 |         transform: scale(0.985);
+  196 |         box-shadow: 0 8px 22px rgba(0,0,0,0.22);
+  197 |     }
+  198 |     .pi-upload-pill:active:not(:disabled) { transform: scale(0.96); }
+  199 |     .pi-upload-pill:disabled { cursor: progress; }
+  200 | 
+  201 |     .pi-upload-pill--secondary {
+  202 |         background: var(--pi-shell-bg);
+  203 |         color: var(--pi-hero);
+  204 |         border: 1px solid var(--pi-shell-border);
+  205 |         box-shadow: none;
+  206 |     }
+  207 |     .pi-upload-pill--secondary:hover:not(:disabled) {
+  208 |         background: var(--pi-shell-hover);
+  209 |         box-shadow: 0 4px 12px rgba(0,0,0,0.08);
+  210 |     }
+  211 | 
+  212 |     /* Indeterminate sweep — fills the pill while work is in flight */
+  213 |     .pi-upload-pill__fill {
+  214 |         position: absolute;
+  215 |         inset: 0;
+  216 |         z-index: 0;
+  217 |         overflow: hidden;
+  218 |         border-radius: inherit;
+  219 |     }
+  220 |     .pi-upload-pill__fill::before {
+  221 |         content: '';
+  222 |         position: absolute;
+  223 |         top: 0; bottom: 0;
+  224 |         left: -45%;
+  225 |         width: 45%;
+  226 |         background: linear-gradient(90deg,
+  227 |             transparent 0%,
+  228 |             var(--pi-upload-sweep, rgba(0,0,0,0.18)) 50%,
+  229 |             transparent 100%);
+  230 |         animation: pi-upload-sweep 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  231 |     }
+  232 |     .pi-upload-pill__fill::after {
+  233 |         content: '';
+  234 |         position: absolute;
+  235 |         inset: 0;
+  236 |         background: var(--pi-upload-tint, transparent);
+  237 |         opacity: 0.5;
+  238 |     }
+  239 |     /* Primary (dark bg in dark, white bg in light): subtle inverse sweep */
+  240 |     .pi-root[data-theme='light'] .pi-upload-pill:not(.pi-upload-pill--secondary) {
+  241 |         --pi-upload-sweep: rgba(255,255,255,0.22);
+  242 |     }
+  243 |     /* Accent tinting via data-accent */
+  244 |     .pi-upload-pill[data-accent='blue'] {
+  245 |         --pi-upload-sweep: rgba(59,130,246,0.45);
+  246 |         --pi-upload-tint: rgba(59,130,246,0.08);
+  247 |     }
+  248 |     .pi-upload-pill[data-accent='emerald'] {
+  249 |         --pi-upload-sweep: rgba(16,185,129,0.45);
+  250 |         --pi-upload-tint: rgba(16,185,129,0.08);
+  251 |     }
+  252 | 
+  253 |     @keyframes pi-upload-sweep {
+  254 |         0%   { left: -45%; }
+  255 |         100% { left: 100%; }
+  256 |     }
+  257 | 
+  258 |     .pi-upload-pill__content {
+  259 |         position: relative; z-index: 1;
+  260 |         display: flex; align-items: center; gap: 10px;
+  261 |         min-width: 0;
+  262 |     }
+  263 |     .pi-upload-pill__label {
+  264 |         overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  265 |     }
+  266 |     .pi-upload-pill__ring {
+  267 |         position: relative; z-index: 1;
+  268 |         width: 38px; height: 38px;
+  269 |         border-radius: 50%;
+  270 |         background: var(--pi-cta-ring);
+  271 |         display: flex; align-items: center; justify-content: center;
+  272 |         transition: transform 320ms cubic-bezier(0.23, 1, 0.32, 1);
+  273 |         flex-shrink: 0;
+  274 |     }
+  275 |     .pi-upload-pill:hover:not(:disabled) .pi-upload-pill__ring {
+  276 |         transform: translateX(2px) scale(1.05);
+  277 |     }
+  278 |     .pi-upload-pill--secondary .pi-upload-pill__ring {
+  279 |         background: var(--pi-shell-bg);
+  280 |         border: 1px solid var(--pi-shell-border);
+  281 |     }
+  282 |     .pi-upload-spinner { animation: pi-spin 0.9s linear infinite; }
+  283 |     @keyframes pi-spin { to { transform: rotate(360deg); } }
+  284 | 
+  285 |     /* ── Header close button (mirrors ModesSettings manager closeBtn — flat, no shadow) ── */
+  286 |     .pi-close-btn {
+  287 |         display: flex; align-items: center; justify-content: center;
+  288 |         width: 36px; height: 36px; border-radius: 8px;
+  289 |         background: transparent;
+  290 |         color: var(--pi-sub-low);
+  291 |         border: none;
+  292 |         cursor: pointer;
+  293 |         box-shadow: none;
+  294 |         transition: color 150ms ease, transform 150ms ease;
+  295 |     }
+  296 |     .pi-close-btn:hover { color: var(--pi-hero); background: transparent; }
+  297 |     .pi-close-btn:active { transform: scale(0.9); }
+  298 | `;
+  299 | 
+  300 | const BezelCard = ({ children, className = "", delay = 0, style = {} }: any) => {
+  301 |     return (
+  302 |         <motion.div
+  303 |             layout
+  304 |             initial={{ opacity: 0, y: 30, filter: 'blur(10px)' }}
+  305 |             animate={{ opacity: 1, y: 0, filter: 'blur(0px)' }}
+  306 |             transition={{ ...spring, delay }}
+  307 |             style={style}
+  308 |             className={`pi-bento-shell ${className}`}
+  309 |         >
+  310 |             <div className="pi-bento-core bg-bg-item-surface">
+  311 |                 <div className="pi-bento-content">
+  312 |                     {children}
+  313 |                 </div>
+  314 |             </div>
+  315 |         </motion.div>
+  316 |     );
+  317 | };
+  318 | 
+  319 | const MagneticButton = ({ children, onClick, disabled, className = "", primary = false, style }: any) => {
+  320 |     return (
+  321 |         <motion.button
+  322 |             whileHover={!disabled ? { scale: 1.02, y: -1 } : {}}
+  323 |             whileTap={!disabled ? { scale: 0.98 } : {}}
+  324 |             transition={spring}
+  325 |             onClick={onClick}
+  326 |             disabled={disabled}
+  327 |             style={style}
+  328 |             className={`relative group px-6 py-3 text-[13px] tracking-tight font-bold rounded-full flex items-center justify-center gap-2 overflow-hidden ${disabled ? 'opacity-50 cursor-not-allowed' : ''} ${className} ${primary ? 'bg-text-primary text-bg-main shadow-[0_10px_20px_-10px_rgba(0,0,0,0.2)]' : 'bg-bg-input text-text-primary hover:bg-bg-surface border border-border-subtle'}`}
+  329 |         >
+  330 |             {children}
+  331 |             {primary && (
+  332 |                 <div className="absolute inset-0 rounded-full ring-1 ring-inset ring-white/20 pointer-events-none" />
+  333 |             )}
+  334 |         </motion.button>
+  335 |     );
+  336 | };
+  337 | 
+  338 | // ---------------------------------------------------------------------------
+  339 | // StarRating
+  340 | // ---------------------------------------------------------------------------
+  341 | const StarRating = ({ value, size = 11 }: { value: number; size?: number }) => {
+  342 |     const clamped = Math.min(5, Math.max(0, value ?? 0));
+  343 |     // Round to nearest 0.5 so 3.7→3.5 stars, 3.8→4 stars, 4.75→5 stars
+  344 |     const rounded = Math.round(clamped * 2) / 2;
+  345 |     const full = Math.floor(rounded);
+  346 |     const half = rounded - full === 0.5;
+  347 |     const empty = 5 - full - (half ? 1 : 0);
+  348 |     return (
+  349 |         <span className="flex items-center gap-0.5">
+  350 |             {Array.from({ length: full }).map((_, i) => (
+  351 |                 <Star key={`f${i}`} size={size} className="text-yellow-400 fill-yellow-400" />
+  352 |             ))}
+  353 |             {half && <Star size={size} className="text-yellow-400 fill-yellow-400/40" />}
+  354 |             {Array.from({ length: empty }).map((_, i) => (
+  355 |                 <Star key={`e${i}`} size={size} className="text-text-tertiary/25 fill-transparent" />
+  356 |             ))}
+  357 |         </span>
+  358 |     );
+  359 | };
+  360 | 
+  361 | // Cache premium state in localStorage so the CTA renders in its correct
+  362 | // state on first paint — avoids the "Unlock Pro" → "Manage Pro" flash for
+  363 | // activated users while the async licenseGetDetails() call is in flight.
+  364 | // Cleared whenever the canonical check returns non-premium (or on deactivate).
+  365 | const PI_PREMIUM_CACHE_KEY = 'pi:isPremium';
+  366 | const PI_PREMIUM_PLAN_CACHE_KEY = 'pi:premiumPlan';
+  367 | 
+  368 | const readPremiumCache = (): { isPremium: boolean; plan: string } => {
+  369 |     if (typeof window === 'undefined') return { isPremium: false, plan: '' };
+  370 |     try {
+  371 |         return {
+  372 |             isPremium: window.localStorage.getItem(PI_PREMIUM_CACHE_KEY) === '1',
+  373 |             plan: window.localStorage.getItem(PI_PREMIUM_PLAN_CACHE_KEY) ?? '',
+  374 |         };
+  375 |     } catch {
+  376 |         return { isPremium: false, plan: '' };
+  377 |     }
+  378 | };
+  379 | 
+  380 | const writePremiumCache = (isPremium: boolean, plan: string) => {
+  381 |     if (typeof window === 'undefined') return;
+  382 |     try {
+  383 |         if (isPremium) {
+  384 |             window.localStorage.setItem(PI_PREMIUM_CACHE_KEY, '1');
+  385 |             if (plan) window.localStorage.setItem(PI_PREMIUM_PLAN_CACHE_KEY, plan);
+  386 |             else window.localStorage.removeItem(PI_PREMIUM_PLAN_CACHE_KEY);
+  387 |         } else {
+  388 |             window.localStorage.removeItem(PI_PREMIUM_CACHE_KEY);
+  389 |             window.localStorage.removeItem(PI_PREMIUM_PLAN_CACHE_KEY);
+  390 |         }
+  391 |     } catch { /* localStorage disabled — fall back to live check */ }
+  392 | };
+  393 | 
+  394 | export function ProfileIntelligenceSettings({ onClose }: { onClose: () => void }) {
+  395 |     // Premium Status — seed from cache so the header CTA paints correctly
+  396 |     // before licenseGetDetails() resolves.
+  397 |     const cachedPremium = readPremiumCache();
+  398 |     const [isPremium, setIsPremium] = useState(cachedPremium.isPremium);
+  399 |     const [premiumPlan, setPremiumPlan] = useState<string>(cachedPremium.plan);
+  400 |     const [isTrialActive, setIsTrialActive] = useState(false);
+  401 |     const [isPremiumModalOpen, setIsPremiumModalOpen] = useState(false);
+  402 |     const hasProfileAccess = isPremium || isTrialActive;
+  403 |     const isLight = useResolvedTheme() === 'light';
+  404 | 
+  405 |     // Profile Engine State
+  406 |     const [profileStatus, setProfileStatus] = useState<{
+  407 |         hasProfile: boolean;
+  408 |         profileMode: boolean;
+  409 |         name?: string;
+  410 |         role?: string;
+  411 |         totalExperienceYears?: number;
+  412 |     }>({ hasProfile: false, profileMode: false });
+  413 |     const [profileUploading, setProfileUploading] = useState(false);
+  414 |     const [profileError, setProfileError] = useState('');
+  415 |     const [profileData, setProfileData] = useState<any>(null);
+  416 |     const [jdUploading, setJdUploading] = useState(false);
+  417 |     const [jdError, setJdError] = useState('');
+  418 |     const [companyResearching, setCompanyResearching] = useState(false);
+  419 |     const [companyDossier, setCompanyDossier] = useState<any>(null);
+  420 |     const [companySearchQuotaExhausted, setCompanySearchQuotaExhausted] = useState(false);
+  421 |     const [tavilyApiKey, setTavilyApiKey] = useState('');
+  422 |     const [hasStoredTavilyKey, setHasStoredTavilyKey] = useState(false);
+  423 |     const [tavilySaving, setTavilySaving] = useState(false);
+  424 |     const [tavilyError, setTavilyError] = useState('');
+  425 |     const [negotiationScript, setNegotiationScript] = useState<any>(null);
+  426 |     const [negotiationGenerating, setNegotiationGenerating] = useState(false);
+  427 |     const [negotiationError, setNegotiationError] = useState('');
+  428 |     const [customNotes, setCustomNotes] = useState('');
+  429 |     const [customNotesSaved, setCustomNotesSaved] = useState(false);
+  430 |     const customNotesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  431 | 
+  432 |     useEffect(() => {
+  433 |         // Fetch premium details — canonical source of truth. Sync the
+  434 |         // localStorage cache so the next mount paints with the correct state.
+  435 |         if (window.electronAPI?.licenseGetDetails) {
+  436 |             window.electronAPI.licenseGetDetails().then((details: any) => {
+  437 |                 const live = !!details?.isPremium;
+  438 |                 const plan = details?.plan ?? '';
+  439 |                 setIsPremium(live);
+  440 |                 if (plan) setPremiumPlan(plan);
+  441 |                 else if (!live) setPremiumPlan('');
+  442 |                 writePremiumCache(live, plan);
+  443 |             }).catch(() => { });
+  444 |         } else {
+  445 |             window.electronAPI?.licenseCheckPremium?.().then((live: boolean) => {
+  446 |                 setIsPremium(!!live);
+  447 |                 writePremiumCache(!!live, premiumPlan);
+  448 |             }).catch(() => { });
+  449 |         }
+  450 | 
+  451 |         // Proactively load profile data
+  452 |         window.electronAPI?.profileGetStatus?.().then(setProfileStatus).catch(() => { });
+  453 |         window.electronAPI?.profileGetProfile?.().then((data: any) => {
+  454 |             setProfileData(data);
+  455 |             if (data?.negotiationScript) setNegotiationScript(data.negotiationScript);
+  456 |         }).catch(() => { });
+  457 |         window.electronAPI?.profileGetNotes?.().then((res: any) => {
+  458 |             if (res?.success) setCustomNotes(res.content ?? '');
+  459 |         }).catch(() => { });
+  460 |         
+  461 |         // Tavily key check
+  462 |         window.electronAPI?.getStoredCredentials?.().then((creds: any) => {
+  463 |             if (creds && creds.hasTavilyKey) {
+  464 |                 setHasStoredTavilyKey(true);
+  465 |             }
+  466 |         }).catch(() => {});
+  467 |     }, []);
+  468 | 
+  469 |     const handleRemoveTavilyKey = async () => {
+  470 |         if (!confirm('Are you sure you want to remove your Tavily API key?')) return;
+  471 |         try {
+  472 |             const res = await window.electronAPI?.setTavilyApiKey?.('');
+  473 |             if (res && res.success) {
+  474 |                 setHasStoredTavilyKey(false);
+  475 |                 setTavilyApiKey('');
+  476 |             } else {
+  477 |                 alert(res?.error || 'Failed to remove API key');
+  478 |             }
+  479 |         } catch (e) {
+  480 |             alert('Error removing key');
+  481 |         }
+  482 |     };
+  483 | 
+  484 |     return (
+  485 |         <div
+  486 |             className="pi-root flex flex-col h-full bg-bg-main relative"
+  487 |             data-theme={isLight ? 'light' : 'dark'}
+  488 |             style={{ fontFamily: '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Geist", "Satoshi", system-ui, sans-serif', WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale' as any }}
+  489 |         >
+  490 |             <style>{PI_CSS}</style>
+  491 |             <motion.div
+  492 |                 initial={{ y: -50, opacity: 0 }}
+  493 |                 animate={{ y: 0, opacity: 1 }}
+  494 |                 transition={{ ...spring, delay: 0.1 }}
+  495 |                 className="flex items-center justify-between p-6 border-b border-white/5 bg-bg-surface/70 shrink-0 backdrop-blur-3xl sticky top-0 z-50"
+  496 |             >
+  497 |                 <div className="flex items-center gap-5">
+  498 |                     <div className="w-12 h-12 rounded-[1.25rem] bg-bg-input border border-border-subtle shadow-[inset_0_1px_1px_rgba(255,255,255,0.1)] flex items-center justify-center text-text-primary">
+  499 |                         <User size={22} strokeWidth={2} />
+  500 |                     </div>
+  501 |                     <div>
+  502 |                         <div className="flex items-center gap-2.5 mb-1.5">
+  503 |                             <h2 className="text-[22px] font-bold text-text-primary leading-none" style={{ letterSpacing: '-0.025em' }}>Profile Intelligence</h2>
+  504 |                             <span className="pi-beta-badge">BETA</span>
+  505 |                             {isPremium && premiumPlan && (
+  506 |                                 <span className="pi-meta-badge pi-meta-badge--plan">{premiumPlan} Plan</span>
+  507 |                             )}
+  508 |                             {isTrialActive && !isPremium && (
+  509 |                                 <span className="pi-meta-badge pi-meta-badge--trial">Free Trial</span>
+  510 |                             )}
+  511 |                         </div>
+  512 |                         <p className="text-[13px] text-text-secondary" style={{ letterSpacing: '-0.005em' }}>
+  513 |                             Manage your persona, career history, and active job description
+  514 |                         </p>
+  515 |                     </div>
+  516 |                 </div>
+  517 |                 <div className="flex items-center gap-3">
+  518 |                     <button
+  519 |                         onClick={() => setIsPremiumModalOpen(true)}
+  520 |                         className={`pi-cta-group${isTrialActive && !isPremium ? ' pi-cta-group--trial' : ''}`}
+  521 |                         aria-label={isPremium ? 'Manage Pro' : isTrialActive ? 'Upgrade trial' : 'Unlock Pro'}
+  522 |                     >
+  523 |                         <span>{isPremium ? 'Manage Pro' : isTrialActive ? 'Upgrade' : 'Unlock Pro'}</span>
+  524 |                         <span className="pi-cta-icon-ring">
+  525 |                             {isPremium
+  526 |                                 ? <CheckCircle size={14} strokeWidth={2.5} />
+  527 |                                 : isTrialActive
+  528 |                                 ? <Sparkles size={14} strokeWidth={2.5} />
+  529 |                                 : <ArrowUpRight size={14} strokeWidth={2.5} />}
+  530 |                         </span>
+  531 |                     </button>
+  532 |                     <button
+  533 |                         onClick={onClose}
+  534 |                         className="pi-close-btn"
+  535 |                         aria-label="Close"
+  536 |                     >
+  537 |                         <X size={18} strokeWidth={2} />
+  538 |                     </button>
+  539 |                 </div>
+  540 |             </motion.div>
+  541 | 
+  542 |             {/* Scrollable Content */}
+  543 |             <div className="flex-1 overflow-y-auto">
+  544 |                 <div className="max-w-3xl mx-auto p-5 pb-12">
+  545 |                     <div className="space-y-6">
+  546 |                         <motion.div initial={{ opacity: 0, y: 10 }} animate={{ opacity: 1, y: 0 }} transition={{ delay: 0.15, ...spring }} className="mb-4 pt-2">
+  547 |                             <h3 className="text-lg font-bold text-text-primary tracking-tight">Professional Identity</h3>
+  548 |                             <p className="text-[13px] text-text-secondary mt-1">
+  549 |                                 This engine constructs an intelligent representation of your career history and skills graph.
+  550 |                             </p>
+  551 |                         </motion.div>
+  552 | 
+  553 |                                     <BezelCard delay={0.2}>
+  554 |                                         <div className="flex flex-col justify-between min-h-[200px]">
+  555 | 
+  556 |                                             {/* Header */}
+  557 |                                             <div className="p-5 pb-4">
+  558 |                                                 <div className="flex items-center justify-between">
+  559 |                                                     <div className="flex items-center gap-4">
+  560 |                                                         <div className="w-10 h-10 rounded-full bg-bg-input border border-border-subtle flex items-center justify-center text-text-primary shadow-sm hover:scale-105 transition-transform duration-300">
+  561 |                                                             <span className="font-bold text-sm tracking-tight">
+  562 |                                                                 {profileData?.identity?.name ? profileData.identity.name.charAt(0).toUpperCase() : 'U'}
+  563 |                                                             </span>
+  564 |                                                         </div>
+  565 |                                                         <div>
+  566 |                                                             <h4 className="text-sm font-bold text-text-primary tracking-tight">
+  567 |                                                                 {profileData?.identity?.name || 'Identity Node Inactive'}
+  568 |                                                             </h4>
+  569 |                                                             <p className="text-xs text-text-secondary mt-0.5 tracking-wide">
+  570 |                                                                 {profileData?.identity?.email || 'Upload a resume to begin mapping.'}
+  571 |                                                             </p>
+  572 |                                                         </div>
+  573 |                                                     </div>
+  574 | 
+  575 |                                                     <div className="flex items-center gap-3">
+  576 |                                                         {profileStatus.hasProfile && (
+  577 |                                                             <button
+  578 |                                                                 onClick={async () => {
+  579 |                                                                     if (!confirm('Are you sure you want to delete your mapped persona? This will destroy all structured timeline data.')) return;
+  580 |                                                                     try {
+  581 |                                                                         await window.electronAPI?.profileDelete?.();
+  582 |                                                                         setProfileStatus({ hasProfile: false, profileMode: false });
+  583 |                                                                         setProfileData(null);
+  584 |                                                                     } catch (e) { console.error('Failed to delete profile:', e); }
+  585 |                                                                 }}
+  586 |                                                                 className="text-[12px] font-medium text-text-tertiary hover:text-red-500 transition-colors px-3 py-1.5 rounded-full hover:bg-red-500/10"
+  587 |                                                             >
+  588 |                                                                 Disconnect
+  589 |                                                             </button>
+  590 |                                                         )}
+  591 | 
+  592 |                                                         {/* High-fidelity Toggle */}
+  593 |                                                         <div className={`flex items-center gap-2 bg-bg-input px-3 py-1.5 rounded-full border border-border-subtle ${!hasProfileAccess ? 'opacity-40 cursor-not-allowed' : ''}`} title={!hasProfileAccess ? 'Requires Pro license' : ''}>
+  594 |                                                             <span className="text-xs font-medium text-text-secondary">Persona Engine</span>
+  595 |                                                             <div
+  596 |                                                                 onClick={async () => {
+  597 |                                                                     if (!profileStatus.hasProfile || !hasProfileAccess) return;
+  598 |                                                                     const newState = !profileStatus.profileMode;
+  599 |                                                                     try {
+  600 |                                                                         await window.electronAPI?.profileSetMode?.(newState);
+  601 |                                                                         setProfileStatus(prev => ({ ...prev, profileMode: newState }));
+  602 |                                                                     } catch (e) {
+  603 |                                                                         console.error('Failed to toggle profile mode:', e);
+  604 |                                                                     }
+  605 |                                                                 }}
+  606 |                                                                 className={`w-9 h-5 rounded-full relative transition-colors ${(!profileStatus.hasProfile || !hasProfileAccess) ? 'opacity-40 cursor-not-allowed bg-bg-toggle-switch' : profileStatus.profileMode ? 'bg-accent-primary' : 'bg-bg-toggle-switch border border-border-muted'}`}
+  607 |                                                             >
+  608 |                                                                 <div className={`absolute top-1 left-1 w-3 h-3 rounded-full bg-white transition-transform ${profileStatus.profileMode && hasProfileAccess ? 'translate-x-4' : 'translate-x-0'}`} />
+  609 |                                                             </div>
+  610 |                                                         </div>
+  611 |                                                     </div>
+  612 |                                                 </div>
+  613 |                                             </div>
+  614 | 
+  615 |                                             {/* Data Metrics & Extracted Skills */}
+  616 |                                             <div className="p-5 pt-0 mt-auto">
+  617 |                                                 <div className="flex items-center justify-between bg-bg-input border border-border-subtle py-4 px-6 rounded-2xl shadow-sm">
+  618 |                                                     <div className="flex flex-col items-center justify-center flex-1">
+  619 |                                                         <span className="text-[20px] font-bold text-text-primary tracking-tight leading-none mb-1">{profileData?.experienceCount || 0}</span>
+  620 |                                                         <div className="flex items-center gap-1.5">
+  621 |                                                             <div className="w-1.5 h-1.5 rounded-full bg-green-500 shadow-[0_0_8px_rgba(34,197,94,0.4)]" />
+  622 |                                                             <span className="text-[10px] font-semibold text-text-secondary uppercase tracking-widest">Experience</span>
+  623 |                                                         </div>
+  624 |                                                     </div>
+  625 | 
+  626 |                                                     <div className="h-8 w-px bg-border-subtle/60" />
+  627 | 
+  628 |                                                     <div className="flex flex-col items-center justify-center flex-1">
+  629 |                                                         <span className="text-[20px] font-bold text-text-primary tracking-tight leading-none mb-1">{profileData?.projectCount || 0}</span>
+  630 |                                                         <div className="flex items-center gap-1.5">
+  631 |                                                             <div className="w-1.5 h-1.5 rounded-full bg-blue-500 shadow-[0_0_8px_rgba(59,130,246,0.4)]" />
+  632 |                                                             <span className="text-[10px] font-semibold text-text-secondary uppercase tracking-widest">Projects</span>
+  633 |                                                         </div>
+  634 |                                                     </div>
+  635 | 
+  636 |                                                     <div className="h-8 w-px bg-border-subtle/60" />
+  637 | 
+  638 |                                                     <div className="flex flex-col items-center justify-center flex-1">
+  639 |                                                         <span className="text-[20px] font-bold text-text-primary tracking-tight leading-none mb-1">{profileData?.nodeCount || 0}</span>
+  640 |                                                         <div className="flex items-center gap-1.5">
+  641 |                                                             <div className="w-1.5 h-1.5 rounded-full bg-purple-500 shadow-[0_0_8px_rgba(168,85,247,0.4)]" />
+  642 |                                                             <span className="text-[10px] font-semibold text-text-secondary uppercase tracking-widest">Nodes</span>
+  643 |                                                         </div>
+  644 |                                                     </div>
+  645 |                                                 </div>
+  646 | 
+  647 |                                                 {profileData?.skills && profileData.skills.length > 0 && (
+  648 |                                                     <div className="mt-5">
+  649 |                                                         <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-2">
+  650 |                                                             Top Skills
+  651 |                                                         </div>
+  652 |                                                         <div className="flex flex-wrap gap-1.5">
+  653 |                                                             {profileData.skills.slice(0, 15).map((skill: string, i: number) => (
+  654 |                                                                 <span key={i} className="text-[10px] font-medium text-text-secondary px-2 py-1 rounded-md border border-border-subtle bg-bg-input">
+  655 |                                                                     {skill}
+  656 |                                                                 </span>
+  657 |                                                             ))}
+  658 |                                                         </div>
+  659 |                                                     </div>
+  660 |                                                 )}
+  661 |                                             </div>
+  662 |                                         </div>
+  663 |                                     </BezelCard>
+  664 | 
+  665 |                                     <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
+  666 |                                         <BezelCard delay={0.3}>
+  667 |                                         <div className="transition-all h-full">
+  668 |                                             <div className="p-5 flex flex-col gap-5 h-full">
+  669 |                                                 <div className="flex items-start gap-4 min-w-0">
+  670 |                                                     <div className="w-10 h-10 rounded-lg bg-bg-input border border-border-subtle flex items-center justify-center text-text-tertiary shrink-0 mt-0.5 shadow-sm">
+  671 |                                                         <Upload size={20} />
+  672 |                                                     </div>
+  673 |                                                     <div className="min-w-0">
+  674 |                                                         <h4 className="text-[15px] font-bold text-text-primary mb-1 tracking-tight">
+  675 |                                                             {profileStatus.hasProfile ? 'Overwrite Source Document' : 'Initialize Knowledge Base'}
+  676 |                                                         </h4>
+  677 |                                                         <p className="text-xs text-text-secondary leading-relaxed pr-2">
+  678 |                                                             Provide a resume file to seed the intelligence engine.
+  679 |                                                         </p>
+  680 |                                                     </div>
+  681 |                                                 </div>
+  682 | 
+  683 |                                                 <button
+  684 |                                                     style={{ marginTop: 'auto' }}
+  685 |                                                     onClick={async () => {
+  686 |                                                         setProfileError('');
+  687 |                                                         try {
+  688 |                                                             const fileResult = await window.electronAPI?.profileSelectFile?.();
+  689 |                                                             if (fileResult?.cancelled || !fileResult?.filePath) return;
+  690 | 
+  691 |                                                             setProfileUploading(true);
+  692 |                                                             const result = await window.electronAPI?.profileUploadResume?.(fileResult.filePath);
+  693 |                                                             if (result?.success) {
+  694 |                                                                 const status = await window.electronAPI?.profileGetStatus?.();
+  695 |                                                                 if (status) setProfileStatus(status);
+  696 |                                                                 const data = await window.electronAPI?.profileGetProfile?.();
+  697 |                                                                 if (data) setProfileData(data);
+  698 |                                                             } else {
+  699 |                                                                 setProfileError(result?.error || 'Upload failed');
+  700 |                                                             }
+  701 |                                                         } catch (e: any) {
+  702 |                                                             setProfileError(e.message || 'Upload failed');
+  703 |                                                         } finally {
+  704 |                                                             setProfileUploading(false);
+  705 |                                                         }
+  706 |                                                     }}
+  707 |                                                     disabled={profileUploading}
+  708 |                                                     className={`pi-upload-pill${profileStatus.hasProfile ? ' pi-upload-pill--secondary' : ''}`}
+  709 |                                                     aria-busy={profileUploading}
+  710 |                                                     aria-label={profileUploading ? 'Ingesting resume' : 'Select resume file'}
+  711 |                                                 >
+  712 |                                                     {profileUploading && <span className="pi-upload-pill__fill" aria-hidden="true" />}
+  713 |                                                     <span className="pi-upload-pill__content">
+  714 |                                                         {profileUploading
+  715 |                                                             ? <RefreshCw size={14} className="pi-upload-spinner" strokeWidth={2.5} />
+  716 |                                                             : <Upload size={14} strokeWidth={2.5} />}
+  717 |                                                         <span className="pi-upload-pill__label">
+  718 |                                                             {profileUploading
+  719 |                                                                 ? 'Ingesting · Processing structural semantics…'
+  720 |                                                                 : profileStatus.hasProfile ? 'Replace resume file' : 'Select resume file'}
+  721 |                                                         </span>
+  722 |                                                     </span>
+  723 |                                                     <span className="pi-upload-pill__ring">
+  724 |                                                         <ArrowUpRight size={14} strokeWidth={2.5} />
+  725 |                                                     </span>
+  726 |                                                 </button>
+  727 |                                             </div>
+  728 | 
+  729 |                                             {profileError && (
+  730 |                                                 <div className="px-5 pb-4">
+  731 |                                                     <div className="px-3 py-2 bg-red-500/10 border border-red-500/20 rounded-lg flex items-center gap-2 text-[11px] text-red-500 font-medium">
+  732 |                                                         <X size={12} /> {profileError}
+  733 |                                                     </div>
+  734 |                                                 </div>
+  735 |                                             )}
+  736 |                                         </div>
+  737 |                                     </BezelCard>
+  738 | 
+  739 |                                     <BezelCard delay={0.4}>
+  740 |                                         <div className="transition-all h-full">
+  741 |                                             <div className="p-5 flex flex-col gap-5 h-full">
+  742 |                                                 <div className="flex items-start gap-4 min-w-0">
+  743 |                                                     <div className="w-10 h-10 rounded-lg bg-bg-input border border-border-subtle flex items-center justify-center text-text-tertiary shrink-0 mt-0.5 shadow-sm">
+  744 |                                                         <Briefcase size={20} />
+  745 |                                                     </div>
+  746 |                                                     <div className="min-w-0 flex-1">
+  747 |                                                         <h4 className="text-[15px] font-bold text-text-primary mb-1 tracking-tight">
+  748 |                                                             {profileData?.hasActiveJD ? `${profileData.activeJD?.title} @ ${profileData.activeJD?.company}` : 'Upload Job Description'}
+  749 |                                                         </h4>
+  750 |                                                         {profileData?.hasActiveJD ? (
+  751 |                                                             <div className="flex items-center gap-3 mt-1 flex-wrap">
+  752 |                                                                 <span className="text-[9px] font-bold text-blue-500 px-1.5 py-0.5 bg-blue-500/10 rounded uppercase tracking-wide border border-blue-500/20">
+  753 |                                                                     {profileData.activeJD?.level || 'mid'}-level
+  754 |                                                                 </span>
+  755 |                                                                 <div className="flex gap-1.5 flex-wrap">
+  756 |                                                                     {profileData.activeJD?.technologies?.slice(0, 3).map((t: string, i: number) => (
+  757 |                                                                         <span key={i} className="text-[10px] text-text-secondary">{t}</span>
+  758 |                                                                     ))}
+  759 |                                                                 </div>
+  760 |                                                             </div>
+  761 |                                                         ) : (
+  762 |                                                             <p className="text-xs text-text-secondary leading-relaxed pr-2">
+  763 |                                                                 Upload a JD to enable persona tuning and company research.
+  764 |                                                             </p>
+  765 |                                                         )}
+  766 |                                                     </div>
+  767 |                                                     {profileData?.hasActiveJD && !jdUploading && (
+  768 |                                                         <button
+  769 |                                                             onClick={async () => {
+  770 |                                                                 await window.electronAPI?.profileDeleteJD?.();
+  771 |                                                                 const data = await window.electronAPI?.profileGetProfile?.();
+  772 |                                                                 if (data) setProfileData(data);
+  773 |                                                                 setCompanyDossier(null);
+  774 |                                                             }}
+  775 |                                                             className="shrink-0 mt-0.5 px-2.5 py-2 rounded-full text-xs text-text-tertiary hover:text-red-500 hover:bg-red-500/10 transition-all border border-transparent hover:border-red-500/20"
+  776 |                                                             aria-label="Remove job description"
+  777 |                                                         >
+  778 |                                                             <Trash2 size={14} />
+  779 |                                                         </button>
+  780 |                                                     )}
+  781 |                                                 </div>
+  782 | 
+  783 |                                                 <button
+  784 |                                                     style={{ marginTop: 'auto' }}
+  785 |                                                     onClick={async () => {
+  786 |                                                         setJdError('');
+  787 |                                                         try {
+  788 |                                                             const fileResult = await window.electronAPI?.profileSelectFile?.();
+  789 |                                                             if (fileResult?.cancelled || !fileResult?.filePath) return;
+  790 | 
+  791 |                                                             setJdUploading(true);
+  792 |                                                             const result = await window.electronAPI?.profileUploadJD?.(fileResult.filePath);
+  793 |                                                             if (result?.success) {
+  794 |                                                                 const data = await window.electronAPI?.profileGetProfile?.();
+  795 |                                                                 if (data) setProfileData(data);
+  796 |                                                             } else {
+  797 |                                                                 setJdError(result?.error || 'JD upload failed');
+  798 |                                                             }
+  799 |                                                         } catch (e: any) {
+  800 |                                                             setJdError(e.message || 'JD upload failed');
+  801 |                                                         } finally {
+  802 |                                                             setJdUploading(false);
+  803 |                                                         }
+  804 |                                                     }}
+  805 |                                                     disabled={jdUploading}
+  806 |                                                     className={`pi-upload-pill${profileData?.hasActiveJD ? ' pi-upload-pill--secondary' : ''}`}
+  807 |                                                     data-accent="blue"
+  808 |                                                     aria-busy={jdUploading}
+  809 |                                                     aria-label={jdUploading ? 'Parsing job description' : (profileData?.hasActiveJD ? 'Replace job description' : 'Upload job description')}
+  810 |                                                 >
+  811 |                                                     {jdUploading && <span className="pi-upload-pill__fill" aria-hidden="true" />}
+  812 |                                                     <span className="pi-upload-pill__content">
+  813 |                                                         {jdUploading
+  814 |                                                             ? <RefreshCw size={14} className="pi-upload-spinner" strokeWidth={2.5} />
+  815 |                                                             : <Briefcase size={14} strokeWidth={2.5} />}
+  816 |                                                         <span className="pi-upload-pill__label">
+  817 |                                                             {jdUploading
+  818 |                                                                 ? 'Parsing · Decoding JD structure…'
+  819 |                                                                 : profileData?.hasActiveJD ? 'Replace job description' : 'Upload job description'}
+  820 |                                                         </span>
+  821 |                                                     </span>
+  822 |                                                     <span className="pi-upload-pill__ring">
+  823 |                                                         <ArrowUpRight size={14} strokeWidth={2.5} />
+  824 |                                                     </span>
+  825 |                                                 </button>
+  826 |                                             </div>
+  827 | 
+  828 |                                             {jdError && (
+  829 |                                                 <div className="px-5 pb-4">
+  830 |                                                     <div className="px-3 py-2 bg-red-500/10 border border-red-500/20 rounded-lg flex items-center gap-2 text-[11px] text-red-500 font-medium">
+  831 |                                                         <X size={12} /> {jdError}
+  832 |                                                     </div>
+  833 |                                                 </div>
+  834 |                                             )}
+  835 |                                         </div>
+  836 |                                     </BezelCard>
+  837 |                                     </div>
+  838 | 
+  839 |                                     <BezelCard delay={0.3}>
+  840 |                                             <div className="p-5">
+  841 |                                                 <div className="flex items-center gap-4 mb-4">
+  842 |                                                     <div className="w-10 h-10 rounded-lg bg-bg-input border border-border-subtle flex items-center justify-center text-text-tertiary shrink-0">
+  843 |                                                         <Pencil size={20} />
+  844 |                                                     </div>
+  845 |                                                     <div className="flex-1 min-w-0">
+  846 |                                                         <div className="flex items-center gap-2">
+  847 |                                                             <h4 className="text-sm font-bold text-text-primary">Custom Context</h4>
+  848 |                                                             {customNotesSaved && (
+  849 |                                                                 <span className="text-[9px] font-bold text-emerald-500 px-1.5 py-0.5 bg-emerald-500/10 rounded-full border border-emerald-500/20 uppercase tracking-wide flex items-center gap-1">
+  850 |                                                                     <Check size={8} /> Saved
+  851 |                                                                 </span>
+  852 |                                                             )}
+  853 |                                                         </div>
+  854 |                                                         <p className="text-[11px] text-text-secondary mt-0.5">
+  855 |                                                             Add any context the AI should know about you — saved across all sessions.
+  856 |                                                         </p>
+  857 |                                                     </div>
+  858 |                                                 </div>
+  859 |                                                 <div className="space-y-3">
+  860 |                                                     <textarea
+  861 |                                                         value={customNotes}
+  862 |                                                         onChange={(e) => {
+  863 |                                                             const val = e.target.value;
+  864 |                                                             if (val.length > 4000) return;
+  865 |                                                             setCustomNotes(val);
+  866 |                                                             setCustomNotesSaved(false);
+  867 |                                                             if (customNotesDebounceRef.current) clearTimeout(customNotesDebounceRef.current);
+  868 |                                                             customNotesDebounceRef.current = setTimeout(async () => {
+  869 |                                                                 try {
+  870 |                                                                     await window.electronAPI?.profileSaveNotes?.(val);
+  871 |                                                                     setCustomNotesSaved(true);
+  872 |                                                                     setTimeout(() => setCustomNotesSaved(false), 2000);
+  873 |                                                                 } catch (_) {}
+  874 |                                                             }, 800);
+  875 |                                                         }}
+  876 |                                                         placeholder={`Examples:\n• Q4 ARR was $2.1M, grew 40% YoY — use when pitching growth story\n• Solved LRU Cache (LeetCode 146) with O(1) get/put using HashMap + doubly linked list\n• I prefer concise, direct answers without filler phrases\n• My target salary is $180k base — don't go below $160k`}
+  877 |                                                         rows={6}
+  878 |                                                         className="w-full bg-bg-input border border-border-subtle rounded-lg px-3 py-2.5 text-xs text-text-primary placeholder-text-tertiary focus:outline-none focus:border-accent-primary/50 focus:ring-1 focus:ring-accent-primary/20 transition-all resize-none leading-relaxed"
+  879 |                                                     />
+  880 |                                                     <div className="flex items-center justify-between px-0.5">
+  881 |                                                         <p className="text-[10px] text-text-tertiary">
+  882 |                                                             Auto-saved · Works with all modes and providers
+  883 |                                                         </p>
+  884 |                                                         <span className={`text-[10px] tabular-nums ${customNotes.length > 3600 ? 'text-amber-500' : 'text-text-tertiary'}`}>
+  885 |                                                             {customNotes.length}/4000
+  886 |                                                         </span>
+  887 |                                                     </div>
+  888 |                                                 </div>
+  889 |                                             </div>
+  890 |                                         </BezelCard>
+  891 | 
+  892 |                                     <BezelCard delay={0.4}>
+  893 |                                             <div className="p-5">
+  894 |                                                 <div className="flex items-center gap-4 mb-4">
+  895 |                                                     <div className="w-10 h-10 rounded-lg bg-bg-input border border-border-subtle flex items-center justify-center text-emerald-500 shrink-0">
+  896 |                                                         <Globe size={20} />
+  897 |                                                     </div>
+  898 |                                                     <div>
+  899 |                                                         <div className="flex items-center gap-2">
+  900 |                                                             <h4 className="text-sm font-bold text-text-primary">Tavily Search API</h4>
+  901 |                                                             {hasStoredTavilyKey && (
+  902 |                                                                 <span className="text-[9px] font-bold text-emerald-500 px-1.5 py-0.5 bg-emerald-500/10 rounded-full border border-emerald-500/20 uppercase tracking-wide">Connected</span>
+  903 |                                                             )}
+  904 |                                                         </div>
+  905 |                                                         <p className="text-[11px] text-text-secondary mt-0.5">
+  906 |                                                             Powers live web search for company research.
+  907 |                                                         </p>
+  908 |                                                     </div>
+  909 |                                                 </div>
+  910 | 
+  911 |                                                 <div className="space-y-3">
+  912 |                                                     <div>
+  913 |                                                         <div className="flex justify-between items-center mb-1.5">
+  914 |                                                             <label className="text-[10px] font-semibold text-text-secondary uppercase tracking-wide block">API Key</label>
+  915 |                                                             {hasStoredTavilyKey && (
+  916 |                                                                 <button
+  917 |                                                                     onClick={handleRemoveTavilyKey}
+  918 |                                                                     className="text-[10px] flex items-center gap-1 text-red-400 hover:text-red-300 transition-colors bg-red-500/10 hover:bg-red-500/20 px-1.5 py-0.5 rounded"
+  919 |                                                                     title="Remove API Key"
+  920 |                                                                 >
+  921 |                                                                     <Trash2 size={10} strokeWidth={2} /> Remove
+  922 |                                                                 </button>
+  923 |                                                             )}
+  924 |                                                         </div>
+  925 |                                                         <input
+  926 |                                                             type="password"
+  927 |                                                             value={tavilyApiKey}
+  928 |                                                             onChange={(e) => { setTavilyApiKey(e.target.value); setTavilyError(''); }}
+  929 |                                                             placeholder={hasStoredTavilyKey ? '••••••••••••' : 'Enter Tavily API key (tvly-...)'}
+  930 |                                                             className="w-full bg-bg-input border border-border-subtle rounded-lg px-3 py-2 text-xs text-text-primary placeholder-text-tertiary focus:outline-none focus:border-accent-primary/50 focus:ring-1 focus:ring-accent-primary/20 transition-all"
+  931 |                                                         />
+  932 |                                                     </div>
+  933 |                                                     {tavilyError && (
+  934 |                                                         <p className="text-[10px] text-red-400 px-1">{tavilyError}</p>
+  935 |                                                     )}
+  936 |                                                     <MagneticButton
+  937 |                                                         onClick={async () => {
+  938 |                                                             if (!tavilyApiKey.trim()) return;
+  939 |                                                             setTavilyError('');
+  940 |                                                             setTavilySaving(true);
+  941 |                                                             try {
+  942 |                                                                 const result = await window.electronAPI?.setTavilyApiKey?.(tavilyApiKey.trim());
+  943 |                                                                 if (result && !result.success) {
+  944 |                                                                     setTavilyError(result.error ?? 'Failed to save API key.');
+  945 |                                                                 } else {
+  946 |                                                                     setHasStoredTavilyKey(true);
+  947 |                                                                     setTavilyApiKey('');
+  948 |                                                                 }
+  949 |                                                             } catch (e: any) {
+  950 |                                                                 setTavilyError(e?.message ?? 'Unexpected error saving API key.');
+  951 |                                                             } finally {
+  952 |                                                                 setTavilySaving(false);
+  953 |                                                             }
+  954 |                                                         }}
+  955 |                                                         disabled={tavilySaving || !tavilyApiKey.trim()}
+  956 |                                                         primary={true}
+  957 |                                                         className="w-full"
+  958 |                                                     >
+  959 |                                                         {tavilySaving ? 'Saving...' : 'Save API Key'}
+  960 |                                                     </MagneticButton>
+  961 |                                                 </div>
+  962 | 
+  963 |                                                 <div className="mt-3 flex items-start gap-2 px-3 py-2.5 bg-bg-input/50 rounded-lg">
+  964 |                                                     <Info size={12} className="text-text-tertiary shrink-0 mt-0.5" />
+  965 |                                                     <p className="text-[10px] text-text-tertiary leading-relaxed">
+  966 |                                                         If not provided, LLM general knowledge is used for company research, which may be outdated. Get your free API key at <span className="text-emerald-500/80 hover:text-emerald-400 underline underline-offset-2 cursor-pointer" onClick={() => window.electronAPI?.openExternal?.('https://app.tavily.com/home')}>app.tavily.com</span>. Keys start with <code className="text-emerald-500/80">tvly-</code>.
+  967 |                                                     </p>
+  968 |                                                 </div>
+  969 |                                             </div>
+  970 |                                         </BezelCard>
+  971 | 
+  972 |                                     {profileData?.hasActiveJD && profileData?.activeJD?.company && (
+  973 |                                         <BezelCard delay={0.5}>
+  974 |                                             <div className="p-5">
+  975 |                                                 <div className="flex items-center justify-between mb-4">
+  976 |                                                     <div className="flex items-center gap-4">
+  977 |                                                         <div className="w-10 h-10 rounded-lg bg-bg-input border border-border-subtle flex items-center justify-center text-purple-500">
+  978 |                                                             <Building2 size={20} />
+  979 |                                                         </div>
+  980 |                                                         <div>
+  981 |                                                             <div className="flex items-center gap-2">
+  982 |                                                                 <h4 className="text-sm font-bold text-text-primary">
+  983 |                                                                     Company Intel: <span className="text-purple-400">{profileData.activeJD.company}</span>
+  984 |                                                                 </h4>
+  985 |                                                                 <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full tracking-widest uppercase bg-purple-500/15 text-purple-400 border border-purple-500/25">Beta</span>
+  986 |                                                             </div>
+  987 |                                                             <p className="text-[11px] text-text-secondary mt-0.5">
+  988 |                                                                 {companyDossier ? 'Research complete' : 'Run research to get hiring strategy, salaries & competitors'}
+  989 |                                                             </p>
+  990 |                                                         </div>
+  991 |                                                     </div>
+  992 | 
+  993 |                                                     <MagneticButton
+  994 |                                                         onClick={async () => {
+  995 |                                                             setCompanyResearching(true);
+  996 |                                                             setCompanySearchQuotaExhausted(false);
+  997 |                                                             try {
+  998 |                                                                 const result = await window.electronAPI?.profileResearchCompany?.(profileData.activeJD.company);
+  999 |                                                                 if (result?.success && result.dossier) {
+ 1000 |                                                                     setCompanyDossier(result.dossier);
+ 1001 |                                                                 }
+ 1002 |                                                                 if (result?.searchQuotaExhausted) {
+ 1003 |                                                                     setCompanySearchQuotaExhausted(true);
+ 1004 |                                                                 }
+ 1005 |                                                             } catch (e) {
+ 1006 |                                                                 console.error('Research failed:', e);
+ 1007 |                                                             } finally {
+ 1008 |                                                                 setCompanyResearching(false);
+ 1009 |                                                             }
+ 1010 |                                                         }}
+ 1011 |                                                         disabled={companyResearching}
+ 1012 |                                                     >
+ 1013 |                                                         {companyResearching ? <RefreshCw size={14} className="animate-spin" /> : <Search size={14} />}
+ 1014 |                                                         {companyResearching ? 'Researching...' : companyDossier ? 'Refresh' : 'Research Now'}
+ 1015 |                                                     </MagneticButton>
+ 1016 |                                                 </div>
+ 1017 | 
+ 1018 |                                                 {/* Search quota exhausted notice */}
+ 1019 |                                                 {companySearchQuotaExhausted && (
+ 1020 |                                                     <div className="flex items-start gap-2.5 px-3 py-2.5 rounded-xl bg-amber-500/8 border border-amber-500/20 text-[11px] text-amber-400 leading-relaxed">
+ 1021 |                                                         <span className="shrink-0 mt-[1px]">⚠</span>
+ 1022 |                                                         <span>
+ 1023 |                                                             Web search credits exhausted for this month — showing AI-only research instead.
+ 1024 |                                                             Resets next billing cycle or <span className="underline cursor-pointer" onClick={() => (window.electronAPI as any)?.openExternal?.('https://checkout.dodopayments.com/buy/pdt_0NbFixGmD8CSeawb5qvVl')}>upgrade your plan</span>.
+ 1025 |                                                         </span>
+ 1026 |                                                     </div>
+ 1027 |                                                 )}
+ 1028 | 
+ 1029 |                                                 {/* Dossier Results */}
+ 1030 |                                                 {companyDossier && (
+ 1031 |                                                     <div className="space-y-4 border-t border-border-subtle pt-4 mt-2">
+ 1032 | 
+ 1033 |                                                         {/* Hiring Strategy */}
+ 1034 |                                                         {companyDossier.hiring_strategy && (
+ 1035 |                                                             <div>
+ 1036 |                                                                 <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-1">Hiring Strategy</div>
+ 1037 |                                                                 <p className="text-xs text-text-secondary leading-relaxed bg-bg-input p-3 rounded-lg">{companyDossier.hiring_strategy}</p>
+ 1038 |                                                             </div>
+ 1039 |                                                         )}
+ 1040 | 
+ 1041 |                                                         {/* Interview Focus + Difficulty badge */}
+ 1042 |                                                         {companyDossier.interview_focus && (
+ 1043 |                                                             <div>
+ 1044 |                                                                 <div className="flex items-center gap-2 mb-1">
+ 1045 |                                                                     <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide">Interview Focus</div>
+ 1046 |                                                                     {companyDossier.interview_difficulty && (
+ 1047 |                                                                         <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+ 1048 |                                                                             companyDossier.interview_difficulty === 'easy' ? 'bg-green-500/10 text-green-500 border-green-500/20' :
+ 1049 |                                                                             companyDossier.interview_difficulty === 'medium' ? 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20' :
+ 1050 |                                                                             companyDossier.interview_difficulty === 'hard' ? 'bg-orange-500/10 text-orange-400 border-orange-500/20' :
+ 1051 |                                                                             'bg-red-500/10 text-red-400 border-red-500/20'
+ 1052 |                                                                         }`}>
+ 1053 |                                                                             {companyDossier.interview_difficulty.replace('_', ' ').toUpperCase()}
+ 1054 |                                                                         </span>
+ 1055 |                                                                     )}
+ 1056 |                                                                 </div>
+ 1057 |                                                                 <p className="text-xs text-text-secondary leading-relaxed bg-bg-input p-3 rounded-lg">{companyDossier.interview_focus}</p>
+ 1058 |                                                             </div>
+ 1059 |                                                         )}
+ 1060 | 
+ 1061 |                                                         {/* Salary Estimates */}
+ 1062 |                                                         {companyDossier.salary_estimates?.length > 0 && (
+ 1063 |                                                             <div>
+ 1064 |                                                                 <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-1">Salary Estimates</div>
+ 1065 |                                                                 <div className="space-y-2 bg-bg-input p-3 rounded-lg">
+ 1066 |                                                                     {companyDossier.salary_estimates.map((s: any, i: number) => (
+ 1067 |                                                                         <div key={i} className="flex items-center justify-between pb-2 mb-2 border-b border-border-subtle last:border-0 last:pb-0 last:mb-0">
+ 1068 |                                                                             <span className="text-xs text-text-primary font-medium">{s.title} <span className="text-text-tertiary">({s.location})</span></span>
+ 1069 |                                                                             <div className="flex items-center gap-2">
+ 1070 |                                                                                 <span className="text-xs font-bold text-green-400">
+ 1071 |                                                                                     {s.currency} {s.min?.toLocaleString()} – {s.max?.toLocaleString()}
+ 1072 |                                                                                 </span>
+ 1073 |                                                                                 <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${s.confidence === 'high' ? 'bg-green-500/10 text-green-500 border-green-500/20' : s.confidence === 'medium' ? 'bg-yellow-500/10 text-yellow-500 border-yellow-500/20' : 'bg-red-500/10 text-red-500 border-red-500/20'}`}>
+ 1074 |                                                                                     {s.confidence?.toUpperCase()}
+ 1075 |                                                                                 </span>
+ 1076 |                                                                             </div>
+ 1077 |                                                                         </div>
+ 1078 |                                                                     ))}
+ 1079 |                                                                 </div>
+ 1080 |                                                             </div>
+ 1081 |                                                         )}
+ 1082 | 
+ 1083 |                                                         {/* Work Culture — 5-star ratings */}
+ 1084 |                                                         {companyDossier.culture_ratings && typeof companyDossier.culture_ratings === 'object' &&
+ 1085 |                                                           Object.values(companyDossier.culture_ratings).some(v => typeof v === 'number' && (v as number) > 0) && (
+ 1086 |                                                             <div>
+ 1087 |                                                                 <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-2">Work Culture</div>
+ 1088 |                                                                 <div className="bg-bg-input p-3 rounded-lg">
+ 1089 |                                                                     {/* Overall score hero */}
+ 1090 |                                                                     <div className="flex items-center justify-between mb-3 pb-3 border-b border-border-subtle">
+ 1091 |                                                                         <div>
+ 1092 |                                                                             <span className="text-2xl font-bold text-text-primary">{companyDossier.culture_ratings.overall.toFixed(1)}</span>
+ 1093 |                                                                             <span className="text-xs text-text-tertiary"> / 5</span>
+ 1094 |                                                                             {companyDossier.culture_ratings.review_count && (
+ 1095 |                                                                                 <div className="text-[10px] text-text-tertiary mt-0.5">{companyDossier.culture_ratings.review_count}</div>
+ 1096 |                                                                             )}
+ 1097 |                                                                         </div>
+ 1098 |                                                                         <div className="text-right">
+ 1099 |                                                                             <StarRating value={companyDossier.culture_ratings.overall} size={14} />
+ 1100 |                                                                             {companyDossier.culture_ratings.data_sources?.length > 0 && (
+ 1101 |                                                                                 <div className="flex gap-1 mt-1 justify-end">
+ 1102 |                                                                                     {companyDossier.culture_ratings.data_sources.map((src: string, i: number) => (
+ 1103 |                                                                                         <span key={i} className="text-[9px] text-text-tertiary bg-bg-input px-1.5 py-0.5 rounded">{src}</span>
+ 1104 |                                                                                     ))}
+ 1105 |                                                                                 </div>
+ 1106 |                                                                             )}
+ 1107 |                                                                         </div>
+ 1108 |                                                                     </div>
+ 1109 |                                                                     {/* Sub-ratings grid */}
+ 1110 |                                                                     <div className="grid grid-cols-2 gap-x-4 gap-y-2">
+ 1111 |                                                                         {[
+ 1112 |                                                                             { label: 'Work-Life Balance', key: 'work_life_balance' },
+ 1113 |                                                                             { label: 'Career Growth', key: 'career_growth' },
+ 1114 |                                                                             { label: 'Compensation', key: 'compensation' },
+ 1115 |                                                                             { label: 'Management', key: 'management' },
+ 1116 |                                                                             { label: 'Diversity & Inclusion', key: 'diversity' },
+ 1117 |                                                                         ].map(({ label, key }) => {
+ 1118 |                                                                             const raw = (companyDossier.culture_ratings as any)[key];
+ 1119 |                                                                             const val: number = typeof raw === 'number' ? raw : 0;
+ 1120 |                                                                             return val > 0 ? (
+ 1121 |                                                                                 <div key={key} className="flex items-center justify-between gap-2">
+ 1122 |                                                                                     <span className="text-[10px] text-text-tertiary truncate">{label}</span>
+ 1123 |                                                                                     <div className="flex items-center gap-1 shrink-0">
+ 1124 |                                                                                         <StarRating value={val} size={9} />
+ 1125 |                                                                                         <span className="text-[10px] text-text-secondary font-medium">{val.toFixed(1)}</span>
+ 1126 |                                                                                     </div>
+ 1127 |                                                                                 </div>
+ 1128 |                                                                             ) : null;
+ 1129 |                                                                         })}
+ 1130 |                                                                     </div>
+ 1131 |                                                                 </div>
+ 1132 |                                                             </div>
+ 1133 |                                                         )}
+ 1134 | 
+ 1135 |                                                         {/* Employee Reviews */}
+ 1136 |                                                         {companyDossier.employee_reviews?.length > 0 && (
+ 1137 |                                                             <div>
+ 1138 |                                                                 <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-2">Employee Reviews</div>
+ 1139 |                                                                 <div className="space-y-2">
+ 1140 |                                                                     {companyDossier.employee_reviews.map((r: any, i: number) => (
+ 1141 |                                                                         <div key={i} className="bg-bg-input p-3 rounded-lg">
+ 1142 |                                                                             <div className="flex items-start gap-2">
+ 1143 |                                                                                 <span className={`mt-0.5 shrink-0 w-2 h-2 rounded-full ${r.sentiment === 'positive' ? 'bg-green-400' : r.sentiment === 'mixed' ? 'bg-yellow-400' : 'bg-red-400'}`} />
+ 1144 |                                                                                 <p className="text-xs text-text-secondary leading-relaxed italic">"{r.quote}"</p>
+ 1145 |                                                                             </div>
+ 1146 |                                                                             <div className="flex items-center gap-2 mt-2 ml-4">
+ 1147 |                                                                                 {r.role && <span className="text-[10px] text-text-tertiary">{r.role}</span>}
+ 1148 |                                                                                 {r.role && r.source && <span className="text-text-tertiary/40 text-[10px]">·</span>}
+ 1149 |                                                                                 {r.source && <span className="text-[10px] text-text-tertiary/70 bg-bg-input px-1.5 py-0.5 rounded">{r.source}</span>}
+ 1150 |                                                                             </div>
+ 1151 |                                                                         </div>
+ 1152 |                                                                     ))}
+ 1153 |                                                                 </div>
+ 1154 |                                                             </div>
+ 1155 |                                                         )}
+ 1156 | 
+ 1157 |                                                         {/* Critics — common complaints */}
+ 1158 |                                                         {companyDossier.critics?.length > 0 && (
+ 1159 |                                                             <div>
+ 1160 |                                                                 <div className="flex items-center gap-1.5 mb-2">
+ 1161 |                                                                     <AlertCircle size={11} className="text-orange-400" />
+ 1162 |                                                                     <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide">Common Complaints</div>
+ 1163 |                                                                 </div>
+ 1164 |                                                                 <div className="space-y-2">
+ 1165 |                                                                     {companyDossier.critics.map((c: any, i: number) => (
+ 1166 |                                                                         <div key={i} className="bg-bg-input p-3 rounded-lg">
+ 1167 |                                                                             <div className="flex items-center justify-between mb-1">
+ 1168 |                                                                                 <span className="text-[10px] font-semibold text-orange-400/90">{c.category}</span>
+ 1169 |                                                                                 <span className={`text-[9px] font-bold px-1.5 py-0.5 rounded border ${
+ 1170 |                                                                                     c.frequency === 'widespread' ? 'bg-red-500/10 text-red-400 border-red-500/20' :
+ 1171 |                                                                                     c.frequency === 'frequently' ? 'bg-orange-500/10 text-orange-400 border-orange-500/20' :
+ 1172 |                                                                                     'bg-yellow-500/10 text-yellow-500 border-yellow-500/20'
+ 1173 |                                                                                 }`}>
+ 1174 |                                                                                     {c.frequency?.toUpperCase()}
+ 1175 |                                                                                 </span>
+ 1176 |                                                                             </div>
+ 1177 |                                                                             <p className="text-xs text-text-secondary leading-relaxed">{c.complaint}</p>
+ 1178 |                                                                         </div>
+ 1179 |                                                                     ))}
+ 1180 |                                                                 </div>
+ 1181 |                                                             </div>
+ 1182 |                                                         )}
+ 1183 | 
+ 1184 |                                                         {/* Benefits */}
+ 1185 |                                                         {companyDossier.benefits?.length > 0 && (
+ 1186 |                                                             <div>
+ 1187 |                                                                 <div className="flex items-center gap-1.5 mb-2">
+ 1188 |                                                                     <Gift size={11} className="text-emerald-400" />
+ 1189 |                                                                     <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide">Benefits & Perks</div>
+ 1190 |                                                                 </div>
+ 1191 |                                                                 <div className="flex flex-wrap gap-1.5">
+ 1192 |                                                                     {companyDossier.benefits.map((b: string, i: number) => (
+ 1193 |                                                                         <span key={i} className="text-[11px] text-emerald-400/90 px-2.5 py-1 rounded-full bg-emerald-500/10 border border-emerald-500/20">{b}</span>
+ 1194 |                                                                     ))}
+ 1195 |                                                                 </div>
+ 1196 |                                                             </div>
+ 1197 |                                                         )}
+ 1198 | 
+ 1199 |                                                         {/* Core Values */}
+ 1200 |                                                         {companyDossier.core_values?.length > 0 && (
+ 1201 |                                                             <div>
+ 1202 |                                                                 <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-2">Core Values</div>
+ 1203 |                                                                 <div className="flex flex-wrap gap-1.5">
+ 1204 |                                                                     {companyDossier.core_values.map((v: string, i: number) => (
+ 1205 |                                                                         <span key={i} className="text-[11px] text-purple-400/90 px-2.5 py-1 rounded-full bg-purple-500/10 border border-purple-500/20">{v}</span>
+ 1206 |                                                                     ))}
+ 1207 |                                                                 </div>
+ 1208 |                                                             </div>
+ 1209 |                                                         )}
+ 1210 | 
+ 1211 |                                                         {/* Recent News */}
+ 1212 |                                                         {companyDossier.recent_news && (
+ 1213 |                                                             <div>
+ 1214 |                                                                 <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-1">Recent News</div>
+ 1215 |                                                                 <p className="text-xs text-text-secondary leading-relaxed bg-bg-input p-3 rounded-lg">{companyDossier.recent_news}</p>
+ 1216 |                                                             </div>
+ 1217 |                                                         )}
+ 1218 | 
+ 1219 |                                                         {/* Competitors */}
+ 1220 |                                                         {companyDossier.competitors?.length > 0 && (
+ 1221 |                                                             <div>
+ 1222 |                                                                 <div className="text-[10px] font-bold text-text-primary uppercase tracking-wide mb-2">Competitors</div>
+ 1223 |                                                                 <div className="flex flex-wrap gap-2">
+ 1224 |                                                                     {companyDossier.competitors.map((c: string, i: number) => (
+ 1225 |                                                                         <span key={i} className="text-[11px] text-text-secondary px-2.5 py-1 rounded-full bg-bg-input flex items-center gap-1.5">
+ 1226 |                                                                             <Building2 size={10} className="text-text-tertiary" /> {c}
+ 1227 |                                                                         </span>
+ 1228 |                                                                     ))}
+ 1229 |                                                                 </div>
+ 1230 |                                                             </div>
+ 1231 |                                                         )}
+ 1232 | 
+ 1233 |                                                         {/* Sources count */}
+ 1234 |                                                         {companyDossier.sources?.length > 0 && (
+ 1235 |                                                             <div className="text-[10px] text-text-tertiary mt-2">
+ 1236 |                                                                 Sources: {companyDossier.sources.filter(Boolean).length} references
+ 1237 |                                                             </div>
+ 1238 |                                                         )}
+ 1239 | 
+ 1240 |                                                         {/* Beta disclaimer */}
+ 1241 |                                                         <div className="mt-4 flex items-start gap-2 px-3 py-2.5 rounded-lg bg-purple-500/5 border border-purple-500/15">
+ 1242 |                                                             <span className="text-purple-400/70 mt-px shrink-0">⚠</span>
+ 1243 |                                                             <p className="text-[10px] text-text-tertiary leading-relaxed">
+ 1244 |                                                                 <span className="font-semibold text-purple-400/80">Beta feature.</span> Company research is AI-generated and may contain inaccuracies. Verify salary figures and hiring details independently before use.
+ 1245 |                                                             </p>
+ 1246 |                                                         </div>
+ 1247 |                                                     </div>
+ 1248 |                                                 )}
+ 1249 |                                             </div>
+ 1250 |                                         </BezelCard>
+ 1251 |                                     )}
+ 1252 |                                     <div className="pt-4">
+ 1253 |                                         <ProfileVisualizer profileData={profileData} />
+ 1254 |                                     </div>
+ 1255 | 
+ 1256 |                                     {profileData?.hasActiveJD && (
+ 1257 |                                         <BezelCard delay={0.6}>
+ 1258 | 
+ 1259 |                                                 <div className="p-5">
+ 1260 |                                                     {/* Header row */}
+ 1261 |                                                     <div className="flex items-center justify-between mb-5">
+ 1262 |                                                         <div className="flex items-center gap-3">
+ 1263 |                                                             <div className="relative">
+ 1264 |                                                                 <div className="w-9 h-9 rounded-lg flex items-center justify-center" style={{ background: 'linear-gradient(135deg, rgba(16,185,129,0.15) 0%, rgba(6,182,212,0.1) 100%)', border: '1px solid rgba(16,185,129,0.25)' }}>
+ 1265 |                                                                     <Briefcase size={15} className="text-emerald-400" />
+ 1266 |                                                                 </div>
+ 1267 |                                                                 {negotiationScript && (
+ 1268 |                                                                     <div className="absolute -top-1 -right-1 w-3 h-3 rounded-full bg-emerald-500 border-2 border-bg-item-surface" />
+ 1269 |                                                                 )}
+ 1270 |                                                             </div>
+ 1271 |                                                             <div>
+ 1272 |                                                                 <h3 className="text-[13px] font-bold text-text-primary tracking-tight">Negotiation Script</h3>
+ 1273 |                                                                 <p className="text-[10px] text-text-tertiary mt-0.5 tracking-wide uppercase">
+ 1274 |                                                                     {negotiationScript ? `Tailored for ${profileData?.activeJD?.company || 'this role'}` : 'AI-powered salary coaching'}
+ 1275 |                                                                 </p>
+ 1276 |                                                             </div>
+ 1277 |                                                         </div>
+ 1278 |                                                         <div className="flex items-center gap-2">
+ 1279 |                                                             {negotiationScript && (
+ 1280 |                                                                 <button
+ 1281 |                                                                     onClick={async () => {
+ 1282 |                                                                         setNegotiationGenerating(true);
+ 1283 |                                                                         setNegotiationError('');
+ 1284 |                                                                         try {
+ 1285 |                                                                             const result = await window.electronAPI?.profileGenerateNegotiation?.(true);
+ 1286 |                                                                             if (result?.success && result.script) {
+ 1287 |                                                                                 setNegotiationScript(result.script);
+ 1288 |                                                                             } else {
+ 1289 |                                                                                 setNegotiationError(result?.error || 'Failed to regenerate');
+ 1290 |                                                                             }
+ 1291 |                                                                         } catch { setNegotiationError('Generation failed'); }
+ 1292 |                                                                         finally { setNegotiationGenerating(false); }
+ 1293 |                                                                     }}
+ 1294 |                                                                     disabled={negotiationGenerating}
+ 1295 |                                                                     title="Regenerate script"
+ 1296 |                                                                     className="w-7 h-7 rounded-lg flex items-center justify-center text-text-tertiary hover:text-text-primary hover:bg-bg-input transition-all border border-border-subtle"
+ 1297 |                                                                 >
+ 1298 |                                                                     <RefreshCw size={12} className={negotiationGenerating ? 'animate-spin' : ''} />
+ 1299 |                                                                 </button>
+ 1300 |                                                             )}
+ 1301 |                                                             {!negotiationScript && (
+ 1302 |                                                                 <MagneticButton
+ 1303 |                                                                     onClick={async () => {
+ 1304 |                                                                         setNegotiationGenerating(true);
+ 1305 |                                                                         setNegotiationError('');
+ 1306 |                                                                         try {
+ 1307 |                                                                             const result = await window.electronAPI?.profileGenerateNegotiation?.(false);
+ 1308 |                                                                             if (result?.success && result.script) {
+ 1309 |                                                                                 setNegotiationScript(result.script);
+ 1310 |                                                                             } else {
+ 1311 |                                                                                 setNegotiationError(result?.error || 'Failed to generate');
+ 1312 |                                                                             }
+ 1313 |                                                                         } catch { setNegotiationError('Generation failed'); }
+ 1314 |                                                                         finally { setNegotiationGenerating(false); }
+ 1315 |                                                                     }}
+ 1316 |                                                                     disabled={negotiationGenerating}
+ 1317 |                                                                     primary={true}
+ 1318 |                                                                     style={{ background: 'linear-gradient(135deg, rgba(16,185,129,0.2) 0%, rgba(6,182,212,0.15) 100%)', border: '1px solid rgba(16,185,129,0.3)', color: '#34d399' }}
+ 1319 |                                                                 >
+ 1320 |                                                                     {negotiationGenerating ? <RefreshCw size={11} className="animate-spin" /> : <Sparkles size={11} />}
+ 1321 |                                                                     {negotiationGenerating ? 'Generating…' : 'Generate Script'}
+ 1322 |                                                                 </MagneticButton>
+ 1323 |                                                             )}
+ 1324 |                                                         </div>
+ 1325 |                                                     </div>
+ 1326 | 
+ 1327 |                                                     {negotiationError && (
+ 1328 |                                                         <div className="flex items-center gap-2 mb-4 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/20">
+ 1329 |                                                             <AlertCircle size={12} className="text-red-400 shrink-0" />
+ 1330 |                                                             <p className="text-[11px] text-red-400">{negotiationError}</p>
+ 1331 |                                                         </div>
+ 1332 |                                                     )}
+ 1333 | 
+ 1334 |                                                     {/* Empty state */}
+ 1335 |                                                     {!negotiationScript && !negotiationGenerating && !negotiationError && (
+ 1336 |                                                         <div className="flex flex-col items-center justify-center py-8 gap-3">
+ 1337 |                                                             <div className="w-12 h-12 rounded-2xl flex items-center justify-center" style={{ background: 'linear-gradient(135deg, rgba(16,185,129,0.08) 0%, rgba(6,182,212,0.06) 100%)', border: '1px solid rgba(16,185,129,0.15)' }}>
+ 1338 |                                                                 <Briefcase size={20} className="text-emerald-500/50" />
+ 1339 |                                                             </div>
+ 1340 |                                                             <div className="text-center">
+ 1341 |                                                                 <p className="text-[12px] font-medium text-text-secondary">No script yet</p>
+ 1342 |                                                                 <p className="text-[10px] text-text-tertiary mt-0.5">Generate a personalized opening, justification &amp; counter-offer</p>
+ 1343 |                                                             </div>
+ 1344 |                                                         </div>
+ 1345 |                                                     )}
+ 1346 | 
+ 1347 |                                                     {/* First-time generation skeleton — only when no prior script exists */}
+ 1348 |                                                     {negotiationGenerating && !negotiationScript && (
+ 1349 |                                                         <div className="space-y-3 py-2">
+ 1350 |                                                             {[40, 70, 55].map((w, i) => (
+ 1351 |                                                                 <div key={i} className="h-3 rounded-full bg-bg-input animate-pulse" style={{ width: `${w}%`, animationDelay: `${i * 150}ms` }} />
+ 1352 |                                                             ))}
+ 1353 |                                                             <div className="h-12 rounded-lg bg-bg-input animate-pulse mt-2" style={{ animationDelay: '450ms' }} />
+ 1354 |                                                         </div>
+ 1355 |                                                     )}
+ 1356 | 
+ 1357 |                                                     {/* Existing script stays visible during regeneration to avoid a layout
+ 1358 |                                                         collapse → re-expand jump (which Framer's layout animation amplifies).
+ 1359 |                                                         We just dim it and let the spinner in the refresh button signal work. */}
+ 1360 |                                                     {negotiationScript && (
+ 1361 |                                                         <div
+ 1362 |                                                             className="space-y-3 transition-opacity duration-300"
+ 1363 |                                                             style={{
+ 1364 |                                                                 opacity: negotiationGenerating ? 0.45 : 1,
+ 1365 |                                                                 pointerEvents: negotiationGenerating ? 'none' : 'auto',
+ 1366 |                                                             }}>
+ 1367 |                                                             {/* Salary Range Hero */}
+ 1368 |                                                             {negotiationScript.salary_range && (
+ 1369 |                                                                 <div className="rounded-xl p-4 flex items-center justify-between" style={{ background: 'linear-gradient(135deg, rgba(16,185,129,0.08) 0%, rgba(6,182,212,0.06) 100%)', border: '1px solid rgba(16,185,129,0.18)' }}>
+ 1370 |                                                                     <div>
+ 1371 |                                                                         <div className="text-[9px] font-bold uppercase tracking-widest text-emerald-500/70 mb-1">Target Compensation</div>
+ 1372 |                                                                         <div className="text-xl font-bold tracking-tight" style={{ color: '#34d399' }}>
+ 1373 |                                                                             {negotiationScript.salary_range.currency} {negotiationScript.salary_range.min.toLocaleString()}
+ 1374 |                                                                             <span className="text-text-tertiary font-normal mx-2">–</span>
+ 1375 |                                                                             {negotiationScript.salary_range.max.toLocaleString()}
+ 1376 |                                                                         </div>
+ 1377 |                                                                         {negotiationScript.sources?.length > 0 && (
+ 1378 |                                                                             <div className="text-[9px] text-text-tertiary mt-1">{negotiationScript.sources.length} market source{negotiationScript.sources.length > 1 ? 's' : ''}</div>
+ 1379 |                                                                         )}
+ 1380 |                                                                     </div>
+ 1381 |                                                                     <span className={`text-[9px] font-bold px-2 py-1 rounded-full tracking-wide ${
+ 1382 |                                                                         negotiationScript.salary_range.confidence === 'high' ? 'text-emerald-400 bg-emerald-500/15 border border-emerald-500/25' :
+ 1383 |                                                                         negotiationScript.salary_range.confidence === 'medium' ? 'text-yellow-400 bg-yellow-500/15 border border-yellow-500/25' :
+ 1384 |                                                                         'text-text-tertiary bg-bg-input border border-border-subtle'
+ 1385 |                                                                     }`}>
+ 1386 |                                                                         {(negotiationScript.salary_range.confidence || 'low').toUpperCase()}
+ 1387 |                                                                     </span>
+ 1388 |                                                                 </div>
+ 1389 |                                                             )}
+ 1390 | 
+ 1391 |                                                             {/* Step cards */}
+ 1392 |                                                             {[
+ 1393 |                                                                 {
+ 1394 |                                                                     step: '01',
+ 1395 |                                                                     label: 'Opening',
+ 1396 |                                                                     sublabel: 'When asked about salary expectations',
+ 1397 |                                                                     content: negotiationScript.opening_line,
+ 1398 |                                                                     accent: '#10b981',
+ 1399 |                                                                     accentBg: 'rgba(16,185,129,0.07)',
+ 1400 |                                                                     accentBorder: 'rgba(16,185,129,0.2)',
+ 1401 |                                                                     quote: true,
+ 1402 |                                                                 },
+ 1403 |                                                                 {
+ 1404 |                                                                     step: '02',
+ 1405 |                                                                     label: 'Justify Your Ask',
+ 1406 |                                                                     sublabel: 'Link your track record to the number',
+ 1407 |                                                                     content: negotiationScript.justification,
+ 1408 |                                                                     accent: '#60a5fa',
+ 1409 |                                                                     accentBg: 'rgba(96,165,250,0.07)',
+ 1410 |                                                                     accentBorder: 'rgba(96,165,250,0.2)',
+ 1411 |                                                                     quote: false,
+ 1412 |                                                                 },
+ 1413 |                                                                 {
+ 1414 |                                                                     step: '03',
+ 1415 |                                                                     label: 'Counter & Hold',
+ 1416 |                                                                     sublabel: 'If they come back lower',
+ 1417 |                                                                     content: negotiationScript.counter_offer_fallback,
+ 1418 |                                                                     accent: '#fb923c',
+ 1419 |                                                                     accentBg: 'rgba(251,146,60,0.07)',
+ 1420 |                                                                     accentBorder: 'rgba(251,146,60,0.2)',
+ 1421 |                                                                     quote: true,
+ 1422 |                                                                 },
+ 1423 |                                                             ].filter(s => s.content).map((s) => ({ ...s, content: s.content.replace(/^["'"']+|["'"']+$/g, '').trim() })).map((s) => (
+ 1424 |                                                                 <div key={s.step} className="rounded-xl overflow-hidden" style={{ border: `1px solid ${s.accentBorder}`, background: s.accentBg }}>
+ 1425 |                                                                     <div className="flex items-center justify-between px-3.5 pt-3 pb-2">
+ 1426 |                                                                         <div className="flex items-center gap-2">
+ 1427 |                                                                             <span className="text-[10px] font-black tracking-widest" style={{ color: s.accent, opacity: 0.6 }}>STEP {s.step}</span>
+ 1428 |                                                                             <span className="text-[11px] font-bold text-text-primary">{s.label}</span>
+ 1429 |                                                                         </div>
+ 1430 |                                                                         <button
+ 1431 |                                                                             onClick={() => navigator.clipboard?.writeText(s.content)}
+ 1432 |                                                                             title="Copy to clipboard"
+ 1433 |                                                                             className="flex items-center gap-1 px-2 py-0.5 rounded-md text-[9px] font-medium transition-all hover:bg-bg-input text-text-tertiary hover:text-text-secondary"
+ 1434 |                                                                         >
+ 1435 |                                                                             <Check size={9} />
+ 1436 |                                                                             Copy
+ 1437 |                                                                         </button>
+ 1438 |                                                                     </div>
+ 1439 |                                                                     <p className="text-[10px] text-text-tertiary px-3.5 pb-2 -mt-1 tracking-wide">{s.sublabel}</p>
+ 1440 |                                                                     <div className="mx-3.5 mb-3.5">
+ 1441 |                                                                         <p className={`text-[12px] leading-relaxed text-text-primary ${s.quote ? 'pl-3 italic' : ''}`}>
+ 1442 |                                                                             {s.content}
+ 1443 |                                                                         </p>
+ 1444 |                                                                     </div>
+ 1445 |                                                                 </div>
+ 1446 |                                                             ))}
+ 1447 |                                                         </div>
+ 1448 |                                                     )}
+ 1449 |                                                 </div>
+ 1450 |                                         </BezelCard>
+ 1451 |                                     )}
+ 1452 | 
+ 1453 |                     </div>
+ 1454 |                 </div>
+ 1455 |             </div>
+ 1456 | 
+ 1457 |             <PremiumUpgradeModal
+ 1458 |                 isOpen={isPremiumModalOpen}
+ 1459 |                 onClose={() => setIsPremiumModalOpen(false)}
+ 1460 |                 isPremium={isPremium}
+ 1461 |                 onActivated={async () => {
+ 1462 |                     setIsPremium(true);
+ 1463 |                     // Refresh plan + cache from the canonical source so the
+ 1464 |                     // header reflects the new state on every subsequent mount.
+ 1465 |                     try {
+ 1466 |                         const details = await window.electronAPI?.licenseGetDetails?.();
+ 1467 |                         const plan = details?.plan ?? '';
+ 1468 |                         if (plan) setPremiumPlan(plan);
+ 1469 |                         writePremiumCache(true, plan);
+ 1470 |                     } catch {
+ 1471 |                         writePremiumCache(true, premiumPlan);
+ 1472 |                     }
+ 1473 |                     const status = await window.electronAPI?.profileGetStatus?.();
+ 1474 |                     if (status) setProfileStatus(status);
+ 1475 |                 }}
+ 1476 |                 onDeactivated={() => {
+ 1477 |                     setIsPremium(false);
+ 1478 |                     setPremiumPlan('');
+ 1479 |                     writePremiumCache(false, '');
+ 1480 |                     // Auto-disable profile mode in UI when license is removed
+ 1481 |                     setProfileStatus(prev => ({ ...prev, profileMode: false }));
+ 1482 |                 }}
+ 1483 |             />
+ 1484 |         </div>
+ 1485 |     );
+ 1486 | }
+

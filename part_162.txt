@@ -1,0 +1,1481 @@
+===== FILE: scripts/VectorStoreRebuild.js | total lines: 704 =====
+    1 | const fs = require('fs');
+    2 | const path = require('path');
+    3 | const content = `// electron/rag/VectorStore.ts
+    4 | // SQLite-based vector storage with native sqlite-vec search (fallback to JS cosine similarity)
+    5 | // JS fallback is offloaded to a worker_threads Worker to avoid blocking the Electron main thread.
+    6 | 
+    7 | import Database from 'better-sqlite3';
+    8 | import { Worker } from 'worker_threads';
+    9 | import path from 'path';
+   10 | import { Chunk } from './SemanticChunker';
+   11 | 
+   12 | export interface StoredChunk extends Chunk {
+   13 |     id: number;
+   14 |     embedding?: number[];
+   15 | }
+   16 | 
+   17 | export interface ScoredChunk extends StoredChunk {
+   18 |     similarity: number;
+   19 |     finalScore?: number;
+   20 | }
+   21 | 
+   22 | /**
+   23 |  * VectorStore - SQLite-backed vector storage
+   24 |  * 
+   25 |  * Uses sqlite-vec extension for native vector similarity search (O(1) per query via ANN).
+   26 |  * Falls back to pure JS cosine similarity if sqlite-vec is unavailable.
+   27 |  */
+   28 | export class VectorStore {
+   29 |     private db: Database.Database;
+   30 |     private useNativeVec: boolean;
+   31 |     private worker: Worker | null = null;
+   32 |     private requestId = 0;
+   33 |     private pendingRequests = new Map<number, { resolve: (v: any) => void; reject: (e: any) => void; timer: ReturnType<typeof setTimeout> }>();
+   34 | 
+   35 |     private static readonly WORKER_TIMEOUT_MS = 30_000; // 30s deadman switch
+   36 | 
+   37 |     constructor(db: Database.Database) {
+   38 |         this.db = db;
+   39 |         this.useNativeVec = this.detectVecSupport();
+   40 |     }
+   41 | 
+   42 |     /**
+   43 |      * Lazily initialize the worker thread for JS fallback searches.
+   44 |      * The worker is reused across all search calls.
+   45 |      */
+   46 |     private getWorker(): Worker {
+   47 |         if (!this.worker) {
+   48 |             // Resolve the compiled worker script path (dist-electron output)
+   49 |             const workerPath = path.join(__dirname, 'vectorSearchWorker.js');
+   50 |             this.worker = new Worker(workerPath);
+   51 | 
+   52 |             this.worker.on('message', (msg: { type: string; requestId: number; data?: any; error?: string }) => {
+   53 |                 const pending = this.pendingRequests.get(msg.requestId);
+   54 |                 if (!pending) return;
+   55 |                 clearTimeout(pending.timer);
+   56 |                 this.pendingRequests.delete(msg.requestId);
+   57 | 
+   58 |                 if (msg.type === 'error') {
+   59 |                     pending.reject(new Error(msg.error || 'Worker error'));
+   60 |                 } else {
+   61 |                     pending.resolve(msg.data);
+   62 |                 }
+   63 |             });
+   64 | 
+   65 |             this.worker.on('error', (err) => {
+   66 |                 console.error('[VectorStore] Worker error:', err);
+   67 |                 this.rejectAllPending(err);
+   68 |             });
+   69 | 
+   70 |             this.worker.on('exit', (code) => {
+   71 |                 if (code !== 0) {
+   72 |                     console.warn(\`[VectorStore] Worker exited with code \${code}\`);
+   73 |                 }
+   74 |                 this.worker = null;
+   75 |                 this.rejectAllPending(new Error(\`Worker exited with code \${code}\`));
+   76 |             });
+   77 |         }
+   78 |         return this.worker;
+   79 |     }
+   80 | 
+   81 |     /**
+   82 |      * Reject all pending requests (used on worker crash or exit).
+   83 |      */
+   84 |     private rejectAllPending(err: Error): void {
+   85 |         for (const [id, pending] of this.pendingRequests) {
+   86 |             clearTimeout(pending.timer);
+   87 |             pending.reject(err);
+   88 |         }
+   89 |         this.pendingRequests.clear();
+   90 |     }
+   91 | 
+   92 |     /**
+   93 |      * Send a message to the worker with Transferable buffers.
+   94 |      * Returns a Promise with a timeout deadman switch.
+   95 |      */
+   96 |     private postToWorker<T>(message: any, transferList: ArrayBuffer[] = []): Promise<T> {
+   97 |         // Safe requestId wrap-around
+   98 |         this.requestId = (this.requestId + 1) % Number.MAX_SAFE_INTEGER;
+   99 |         const id = this.requestId;
+  100 |         message.requestId = id;
+  101 | 
+  102 |         return new Promise<T>((resolve, reject) => {
+  103 |             const timer = setTimeout(() => {
+  104 |                 this.pendingRequests.delete(id);
+  105 |                 reject(new Error(\`[VectorStore] Worker request \${id} timed out after \${VectorStore.WORKER_TIMEOUT_MS}ms\`));
+  106 |             }, VectorStore.WORKER_TIMEOUT_MS);
+  107 | 
+  108 |             this.pendingRequests.set(id, { resolve, reject, timer });
+  109 |             this.getWorker().postMessage(message, transferList);
+  110 |         });
+  111 |     }
+  112 | 
+  113 |     /**
+  114 |      * Terminate the worker thread. Call this when the VectorStore is no longer needed.
+  115 |      */
+  116 |     async destroy(): Promise<void> {
+  117 |         if (this.worker) {
+  118 |             await this.worker.terminate();
+  119 |             this.worker = null;
+  120 |         }
+  121 |         this.rejectAllPending(new Error('VectorStore destroyed'));
+  122 |     }
+  123 | 
+  124 |     /**
+  125 |      * Detect if sqlite-vec vec0 tables are available
+  126 |      */
+  127 |     private detectVecSupport(): boolean {
+  128 |         try {
+  129 |             this.db.prepare("SELECT count(*) as cnt FROM vec_chunks LIMIT 1").get();
+  130 |             console.log('[VectorStore] Using native sqlite-vec for vector search');
+  131 |             return true;
+  132 |         } catch (e: any) {
+  133 |             console.warn('[VectorStore] sqlite-vec not available, using JS cosine similarity fallback. Reason:', e.message);
+  134 |             return false;
+  135 |         }
+  136 |     }
+  137 | 
+  138 |     /**
+  139 |      * Save chunks to database (without embeddings)
+  140 |      */
+  141 |     saveChunks(chunks: Chunk[]): number[] {
+  142 |         const insert = this.db.prepare(\`
+  143 |             INSERT INTO chunks (meeting_id, chunk_index, speaker, start_timestamp_ms, end_timestamp_ms, cleaned_text, token_count)
+  144 |             VALUES (?, ?, ?, ?, ?, ?, ?)
+  145 |         \`);
+  146 | 
+  147 |         const ids: number[] = [];
+  148 | 
+  149 |         const insertAll = this.db.transaction(() => {
+  150 |             for (const chunk of chunks) {
+  151 |                 const result = insert.run(
+  152 |                     chunk.meetingId,
+  153 |                     chunk.chunkIndex,
+  154 |                     chunk.speaker,
+  155 |                     chunk.startMs,
+  156 |                     chunk.endMs,
+  157 |                     chunk.text,
+  158 |                     chunk.tokenCount
+  159 |                 );
+  160 |                 ids.push(result.lastInsertRowid as number);
+  161 |             }
+  162 |         });
+  163 | 
+  164 |         insertAll();
+  165 |         return ids;
+  166 |     }
+  167 | 
+  168 |     /**
+  169 |      * Store embedding for a chunk (dual-write: BLOB column + vec0 table)
+  170 |      */
+  171 |     storeEmbedding(chunkId: number, embedding: number[]): void {
+  172 |         const blob = this.embeddingToBlob(embedding);
+  173 |         this.db.prepare('UPDATE chunks SET embedding = ? WHERE id = ?').run(blob, chunkId);
+  174 | 
+  175 |         // Also insert into vec0 virtual table for native search
+  176 |         if (this.useNativeVec) {
+  177 |             try {
+  178 |                 // sqlite-vec requires primary key to be a strict integer
+  179 |                 this.db.prepare(
+  180 |                     'INSERT OR REPLACE INTO vec_chunks(chunk_id, embedding) VALUES (?, ?)'
+  181 |                 ).run(BigInt(chunkId), blob);
+  182 |             } catch (e) {
+  183 |                 console.warn('[VectorStore] Failed to insert into vec_chunks:', e);
+  184 |             }
+  185 |         }
+  186 |     }
+  187 | 
+  188 |     /**
+  189 |      * Get chunks without embeddings for a meeting
+  190 |      */
+  191 |     getChunksWithoutEmbeddings(meetingId: string): StoredChunk[] {
+  192 |         const rows = this.db.prepare(\`
+  193 |             SELECT * FROM chunks 
+  194 |             WHERE meeting_id = ? AND embedding IS NULL
+  195 |             ORDER BY chunk_index ASC
+  196 |         \`).all(meetingId) as any[];
+  197 | 
+  198 |         return rows.map(r => this.rowToChunk(r));
+  199 |     }
+  200 | 
+  201 |     /**
+  202 |      * Get all chunks for a meeting
+  203 |      */
+  204 |     getChunksForMeeting(meetingId: string): StoredChunk[] {
+  205 |         const rows = this.db.prepare(\`
+  206 |             SELECT * FROM chunks 
+  207 |             WHERE meeting_id = ?
+  208 |             ORDER BY chunk_index ASC
+  209 |         \`).all(meetingId) as any[];
+  210 | 
+  211 |         return rows.map(r => this.rowToChunk(r));
+  212 |     }
+  213 | 
+  214 |     /**
+  215 |      * Search for similar chunks using native sqlite-vec or JS fallback (worker thread)
+  216 |      */
+  217 |     async searchSimilar(
+  218 |         queryEmbedding: number[],
+  219 |         options: {
+  220 |             meetingId?: string;
+  221 |             limit?: number;
+  222 |             minSimilarity?: number;
+  223 |             providerName?: string;
+  224 |         } = {}
+  225 |     ): Promise<ScoredChunk[]> {
+  226 |         const { meetingId, limit = 8, minSimilarity = 0.25, providerName } = options;
+  227 | 
+  228 |         if (this.useNativeVec) {
+  229 |             return this.searchSimilarNative(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+  230 |         }
+  231 |         return this.searchSimilarJSWorker(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+  232 |     }
+  233 | 
+  234 |     /**
+  235 |      * Native vec0 search — pushes similarity math into SQLite's C layer
+  236 |      */
+  237 |     private async searchSimilarNative(
+  238 |         queryEmbedding: number[],
+  239 |         meetingId: string | undefined,
+  240 |         limit: number,
+  241 |         minSimilarity: number,
+  242 |         providerName?: string
+  243 |     ): Promise<ScoredChunk[]> {
+  244 |         const queryBlob = this.embeddingToBlob(queryEmbedding);
+  245 | 
+  246 |         try {
+  247 |             // Fetch top-K from vec0, then join with chunks for metadata
+  248 |             // We fetch more than limit to allow post-filtering by meetingId, minSimilarity, and provider
+  249 |             const fetchLimit = (meetingId || providerName) ? limit * 4 : limit;
+  250 | 
+  251 |             const vecRows = this.db.prepare(\`
+  252 |                 SELECT chunk_id, distance
+  253 |                 FROM vec_chunks
+  254 |                 WHERE embedding MATCH ?
+  255 |                 ORDER BY distance
+  256 |                 LIMIT ?
+  257 |             \`).all(queryBlob, fetchLimit) as any[];
+  258 | 
+  259 |             if (vecRows.length === 0) return [];
+  260 | 
+  261 |             // Batch-fetch chunk metadata for matched IDs
+  262 |             const chunkIds = vecRows.map(r => r.chunk_id);
+  263 |             const placeholders = chunkIds.map(() => '?').join(',');
+  264 | 
+  265 |             let chunkQuery = \`
+  266 |                 SELECT c.* 
+  267 |                 FROM chunks c
+  268 |                 JOIN meetings m ON c.meeting_id = m.id
+  269 |                 WHERE c.id IN (\${placeholders})
+  270 |             \`;
+  271 |             const params: any[] = [...chunkIds];
+  272 | 
+  273 |             if (meetingId) {
+  274 |                 chunkQuery += ' AND c.meeting_id = ?';
+  275 |                 params.push(meetingId);
+  276 |             }
+  277 |             if (providerName) {
+  278 |                 chunkQuery += ' AND m.embedding_provider = ?';
+  279 |                 params.push(providerName);
+  280 |             }
+  281 | 
+  282 |             const chunkRows = this.db.prepare(chunkQuery).all(...params) as any[];
+  283 | 
+  284 |             // Build a lookup map for chunk data
+  285 |             const chunkMap = new Map<number, any>();
+  286 |             for (const row of chunkRows) {
+  287 |                 chunkMap.set(row.id, row);
+  288 |             }
+  289 | 
+  290 |             // Combine distance scores with chunk data
+  291 |             const scored: ScoredChunk[] = [];
+  292 |             for (const vecRow of vecRows) {
+  293 |                 const chunkData = chunkMap.get(vecRow.chunk_id);
+  294 |                 if (!chunkData) continue;
+  295 | 
+  296 |                 const similarity = 1 - vecRow.distance;
+  297 |                 if (similarity >= minSimilarity) {
+  298 |                     scored.push({
+  299 |                         ...this.rowToChunk(chunkData),
+  300 |                         similarity
+  301 |                     });
+  302 |                 }
+  303 |             }
+  304 | 
+  305 |             // Already ordered by distance (ascending = best first)
+  306 |             return scored.slice(0, limit);
+  307 | 
+  308 |         } catch (e) {
+  309 |             console.error('[VectorStore] Native vec search failed, falling back to JS:', e);
+  310 |             return this.searchSimilarJSWorker(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+  311 |         }
+  312 |     }
+  313 | 
+  314 |     /**
+  315 |      * JS fallback — Offloaded to worker thread for performance
+  316 |      */
+  317 |     private async searchSimilarJSWorker(
+  318 |         queryEmbedding: number[],
+  319 |         meetingId: string | undefined,
+  320 |         limit: number,
+  321 |         minSimilarity: number,
+  322 |         providerName?: string
+  323 |     ): Promise<ScoredChunk[]> {
+  324 |         let query = \`
+  325 |             SELECT c.* 
+  326 |             FROM chunks c
+  327 |             JOIN meetings m ON c.meeting_id = m.id
+  328 |             WHERE c.embedding IS NOT NULL
+  329 |         \`;
+  330 |         const params: any[] = [];
+  331 | 
+  332 |         if (meetingId) {
+  333 |             query += ' AND c.meeting_id = ?';
+  334 |             params.push(meetingId);
+  335 |         }
+  336 |         if (providerName) {
+  337 |             query += ' AND m.embedding_provider = ?';
+  338 |             params.push(providerName);
+  339 |         }
+  340 | 
+  341 |         const rows = this.db.prepare(query).all(...params) as any[];
+  342 |         if (rows.length === 0) return [];
+  343 | 
+  344 |         const dim = queryEmbedding.length;
+  345 |         const expectedByteLength = dim * 4; // Float32 = 4 bytes
+  346 | 
+  347 |         const rowsWithEmbeddingBuffer = rows
+  348 |             .filter(r => r.embedding)
+  349 |             .map(r => ({ ...r, buffer: r.embedding as Buffer }))
+  350 |             .filter(r => r.buffer.byteLength === expectedByteLength); // Drop chunks from providers with different dimensions
+  351 | 
+  352 |         if (rowsWithEmbeddingBuffer.length === 0) return [];
+  353 | 
+  354 |         // Pack all embeddings into a single flat Float32Array for zero-copy transfer
+  355 |         const flatEmbeddings = new Float32Array(rowsWithEmbeddingBuffer.length * dim);
+  356 |         for (let i = 0; i < rowsWithEmbeddingBuffer.length; i++) {
+  357 |             const blob = rowsWithEmbeddingBuffer[i].buffer;
+  358 |             for (let j = 0; j < dim; j++) {
+  359 |                 flatEmbeddings[i * dim + j] = blob.readFloatLE(j * 4);
+  360 |             }
+  361 |         }
+  362 | 
+  363 |         const rowMeta = rowsWithEmbeddingBuffer.map(r => ({
+  364 |             id: r.id,
+  365 |             meeting_id: r.meeting_id,
+  366 |             chunk_index: r.chunk_index,
+  367 |             speaker: r.speaker,
+  368 |             start_timestamp_ms: r.start_timestamp_ms,
+  369 |             end_timestamp_ms: r.end_timestamp_ms,
+  370 |             cleaned_text: r.cleaned_text,
+  371 |             token_count: r.token_count
+  372 |         }));
+  373 | 
+  374 |         try {
+  375 |             return await this.postToWorker<ScoredChunk[]>({
+  376 |                 type: 'searchChunks',
+  377 |                 queryEmbedding: new Float32Array(queryEmbedding),
+  378 |                 rowCount: rowsWithEmbeddingBuffer.length,
+  379 |                 embeddingDim: dim,
+  380 |                 embeddings: flatEmbeddings,
+  381 |                 rowMeta,
+  382 |                 minSimilarity,
+  383 |                 limit
+  384 |             }, [flatEmbeddings.buffer]); // Transfer buffer to avoid copy
+  385 |         } catch (e) {
+  386 |             console.error('[VectorStore] JS worker search failed:', e);
+  387 |             throw e;
+  388 |         }
+  389 |     }
+  390 | 
+  391 |     /**
+  392 |      * Delete all chunks for a meeting
+  393 |      */
+  394 |     deleteChunksForMeeting(meetingId: string): void {
+  395 |         // Delete from vec0 first (need to get IDs)
+  396 |         if (this.useNativeVec) {
+  397 |             try {
+  398 |                 const ids = this.db.prepare(
+  399 |                     'SELECT id FROM chunks WHERE meeting_id = ?'
+  400 |                 ).all(meetingId) as any[];
+  401 | 
+  402 |                 if (ids.length > 0) {
+  403 |                     const placeholders = ids.map(() => '?').join(',');
+  404 |                     this.db.prepare(
+  405 |                         \`DELETE FROM vec_chunks WHERE chunk_id IN (\${placeholders})\`
+  406 |                     ).run(...ids.map(r => r.id));
+  407 |                 }
+  408 |             } catch (e) {
+  409 |                 console.warn('[VectorStore] Failed to delete from vec_chunks:', e);
+  410 |             }
+  411 |         }
+  412 | 
+  413 |         this.db.prepare('DELETE FROM chunks WHERE meeting_id = ?').run(meetingId);
+  414 |     }
+  415 | 
+  416 |     /**
+  417 |      * Check if meeting has embeddings
+  418 |      */
+  419 |     hasEmbeddings(meetingId: string): boolean {
+  420 |         const row = this.db.prepare(\`
+  421 |             SELECT COUNT(*) as count FROM chunks 
+  422 |             WHERE meeting_id = ? AND embedding IS NOT NULL
+  423 |         \`).get(meetingId) as any;
+  424 | 
+  425 |         return row.count > 0;
+  426 |     }
+  427 | 
+  428 |     // ============================================
+  429 |     // Summary Methods (for global search)
+  430 |     // ============================================
+  431 | 
+  432 |     /**
+  433 |      * Save or update meeting summary
+  434 |      */
+  435 |     saveSummary(meetingId: string, summaryText: string): void {
+  436 |         this.db.prepare(\`
+  437 |             INSERT OR REPLACE INTO chunk_summaries (meeting_id, summary_text)
+  438 |             VALUES (?, ?)
+  439 |         \`).run(meetingId, summaryText);
+  440 |     }
+  441 | 
+  442 |     /**
+  443 |      * Store embedding for meeting summary (dual-write: BLOB + vec0)
+  444 |      */
+  445 |     storeSummaryEmbedding(meetingId: string, embedding: number[]): void {
+  446 |         const blob = this.embeddingToBlob(embedding);
+  447 |         this.db.prepare('UPDATE chunk_summaries SET embedding = ? WHERE meeting_id = ?').run(blob, meetingId);
+  448 | 
+  449 |         // Also insert into vec0 virtual table
+  450 |         if (this.useNativeVec) {
+  451 |             try {
+  452 |                 // Get the summary's integer ID for vec0
+  453 |                 const row = this.db.prepare(
+  454 |                     'SELECT id FROM chunk_summaries WHERE meeting_id = ?'
+  455 |                 ).get(meetingId) as any;
+  456 | 
+  457 |                 if (row) {
+  458 |                     // sqlite-vec requires primary key to be a strict integer
+  459 |                     this.db.prepare(
+  460 |                         'INSERT OR REPLACE INTO vec_summaries(summary_id, embedding) VALUES (?, ?)'
+  461 |                     ).run(BigInt(row.id), blob);
+  462 |                 }
+  463 |             } catch (e) {
+  464 |                 console.warn('[VectorStore] Failed to insert into vec_summaries:', e);
+  465 |             }
+  466 |         }
+  467 |     }
+  468 | 
+  469 |     /**
+  470 |      * Search summaries for global queries using native vec0 or JS fallback
+  471 |      */
+  472 |     async searchSummaries(
+  473 |         queryEmbedding: number[],
+  474 |         limit: number = 5,
+  475 |         providerName?: string
+  476 |     ): Promise<{ meetingId: string; summaryText: string; similarity: number }[]> {
+  477 |         if (this.useNativeVec) {
+  478 |             return this.searchSummariesNative(queryEmbedding, limit, providerName);
+  479 |         }
+  480 |         return this.searchSummariesJSWorker(queryEmbedding, limit, providerName);
+  481 |     }
+  482 | 
+  483 |     /**
+  484 |      * Native vec0 summary search
+  485 |      */
+  486 |     private async searchSummariesNative(
+  487 |         queryEmbedding: number[],
+  488 |         limit: number,
+  489 |         providerName?: string
+  490 |     ): Promise<{ meetingId: string; summaryText: string; similarity: number }[]> {
+  491 |         const queryBlob = this.embeddingToBlob(queryEmbedding);
+  492 | 
+  493 |         try {
+  494 |             const fetchLimit = providerName ? limit * 4 : limit;
+  495 |             const vecRows = this.db.prepare(\`
+  496 |                 SELECT summary_id, distance
+  497 |                 FROM vec_summaries
+  498 |                 WHERE embedding MATCH ?
+  499 |                 ORDER BY distance
+  500 |                 LIMIT ?
+  501 |             \`).all(queryBlob, fetchLimit) as any[];
+  502 | 
+  503 |             if (vecRows.length === 0) return [];
+  504 | 
+  505 |             const ids = vecRows.map(r => r.summary_id);
+  506 |             const placeholders = ids.map(() => '?').join(',');
+  507 | 
+  508 |             let summaryQuery = \`
+  509 |                 SELECT s.* 
+  510 |                 FROM chunk_summaries s
+  511 |                 JOIN meetings m ON s.meeting_id = m.id
+  512 |                 WHERE s.id IN (\${placeholders})
+  513 |             \`;
+  514 |             const params: any[] = [...ids];
+  515 | 
+  516 |             if (providerName) {
+  517 |                 summaryQuery += ' AND m.embedding_provider = ?';
+  518 |                 params.push(providerName);
+  519 |             }
+  520 | 
+  521 |             const summaryRows = this.db.prepare(summaryQuery).all(...params) as any[];
+  522 | 
+  523 |             const summaryMap = new Map<number, any>();
+  524 |             for (const row of summaryRows) {
+  525 |                 summaryMap.set(row.id, row);
+  526 |             }
+  527 | 
+  528 |             const results: { meetingId: string; summaryText: string; similarity: number }[] = [];
+  529 |             for (const vecRow of vecRows) {
+  530 |                 const summaryData = summaryMap.get(vecRow.summary_id);
+  531 |                 if (!summaryData) continue;
+  532 | 
+  533 |                 results.push({
+  534 |                     meetingId: summaryData.meeting_id,
+  535 |                     summaryText: summaryData.summary_text,
+  536 |                     similarity: 1 - vecRow.distance
+  537 |                 });
+  538 |             }
+  539 | 
+  540 |             return results.slice(0, limit);
+  541 | 
+  542 |         } catch (e) {
+  543 |             console.error('[VectorStore] Native summary search failed, falling back to JS:', e);
+  544 |             return this.searchSummariesJSWorker(queryEmbedding, limit, providerName);
+  545 |         }
+  546 |     }
+  547 | 
+  548 |     /**
+  549 |      * JS fallback summary search (Worker)
+  550 |      */
+  551 |     private async searchSummariesJSWorker(
+  552 |         queryEmbedding: number[],
+  553 |         limit: number,
+  554 |         providerName?: string
+  555 |     ): Promise<{ meetingId: string; summaryText: string; similarity: number }[]> {
+  556 |         let query = \`
+  557 |             SELECT s.* 
+  558 |             FROM chunk_summaries s
+  559 |             JOIN meetings m ON s.meeting_id = m.id
+  560 |             WHERE s.embedding IS NOT NULL
+  561 |         \`;
+  562 |         const params: any[] = [];
+  563 |         
+  564 |         if (providerName) {
+  565 |             query += ' AND m.embedding_provider = ?';
+  566 |             params.push(providerName);
+  567 |         }
+  568 | 
+  569 |         const rows = this.db.prepare(query).all(...params) as any[];
+  570 | 
+  571 |         const dim = queryEmbedding.length;
+  572 |         const expectedByteLength = dim * 4;
+  573 | 
+  574 |         const rowsWithEmbeddingBuffer = rows
+  575 |             .filter(r => r.embedding)
+  576 |             .map(r => ({ ...r, buffer: r.embedding as Buffer }))
+  577 |             .filter(r => r.buffer.byteLength === expectedByteLength);
+  578 | 
+  579 |         if (rowsWithEmbeddingBuffer.length === 0) return [];
+  580 | 
+  581 |         const flatEmbeddings = new Float32Array(rowsWithEmbeddingBuffer.length * dim);
+  582 |         for (let i = 0; i < rowsWithEmbeddingBuffer.length; i++) {
+  583 |             const blob = rowsWithEmbeddingBuffer[i].buffer;
+  584 |             for (let j = 0; j < dim; j++) {
+  585 |                 flatEmbeddings[i * dim + j] = blob.readFloatLE(j * 4);
+  586 |             }
+  587 |         }
+  588 | 
+  589 |         const rowMeta = rowsWithEmbeddingBuffer.map(r => ({
+  590 |             id: r.id,
+  591 |             meeting_id: r.meeting_id,
+  592 |             summary_text: r.summary_text
+  593 |         }));
+  594 | 
+  595 |         try {
+  596 |             return await this.postToWorker<{ meetingId: string; summaryText: string; similarity: number }[]>({
+  597 |                 type: 'searchSummaries',
+  598 |                 queryEmbedding: new Float32Array(queryEmbedding),
+  599 |                 rowCount: rowsWithEmbeddingBuffer.length,
+  600 |                 embeddingDim: dim,
+  601 |                 embeddings: flatEmbeddings,
+  602 |                 rowMeta,
+  603 |                 limit
+  604 |             }, [flatEmbeddings.buffer]);
+  605 |         } catch (e) {
+  606 |              console.error('[VectorStore] JS worker summary search failed:', e);
+  607 |              throw e;
+  608 |         }
+  609 |     }
+  610 | 
+  611 |     // ============================================
+  612 |     // Re-indexing Utilities
+  613 |     // ============================================
+  614 | 
+  615 |     /**
+  616 |      * Get count of meetings with incompatible embeddings
+  617 |      */
+  618 |     getIncompatibleMeetingsCount(providerName: string): number {
+  619 |         const row = this.db.prepare(\`
+  620 |             SELECT COUNT(*) as count FROM meetings 
+  621 |             WHERE embedding_provider IS NOT NULL 
+  622 |             AND embedding_provider != ?
+  623 |             AND is_processed = 1
+  624 |         \`).get(providerName) as any;
+  625 | 
+  626 |         return row.count || 0;
+  627 |     }
+  628 | 
+  629 |     /**
+  630 |      * Delete embeddings for meetings to prep for re-indexer
+  631 |      */
+  632 |     deleteEmbeddingsForMeetings(providerName: string): string[] {
+  633 |         // Find incompatible meetings
+  634 |         const rows = this.db.prepare(\`
+  635 |             SELECT id FROM meetings 
+  636 |             WHERE embedding_provider IS NOT NULL 
+  637 |             AND embedding_provider != ?
+  638 |             AND is_processed = 1
+  639 |         \`).all(providerName) as any[];
+  640 | 
+  641 |         const meetingIds = rows.map(r => r.id);
+  642 |         if (meetingIds.length === 0) return [];
+  643 | 
+  644 |         for (const id of meetingIds) {
+  645 |             // Nullify embeddings
+  646 |             this.db.prepare('UPDATE chunks SET embedding = NULL WHERE meeting_id = ?').run(id);
+  647 |             this.db.prepare('UPDATE chunk_summaries SET embedding = NULL WHERE meeting_id = ?').run(id);
+  648 |             this.db.prepare('UPDATE meetings SET embedding_provider = NULL, embedding_dimensions = NULL WHERE id = ?').run(id);
+  649 | 
+  650 |             // Delete from vec0 tables
+  651 |             if (this.useNativeVec) {
+  652 |                 try {
+  653 |                     const cIds = this.db.prepare('SELECT id FROM chunks WHERE meeting_id = ?').all(id) as any[];
+  654 |                     if (cIds.length > 0) {
+  655 |                         const placeholders = cIds.map(() => '?').join(',');
+  656 |                         this.db.prepare(\`DELETE FROM vec_chunks WHERE chunk_id IN (\${placeholders})\`).run(...cIds.map(r => r.id));
+  657 |                     }
+  658 | 
+  659 |                     const sIds = this.db.prepare('SELECT id FROM chunk_summaries WHERE meeting_id = ?').get(id) as any;
+  660 |                     if (sIds) {
+  661 |                          this.db.prepare(\`DELETE FROM vec_summaries WHERE summary_id = ?\`).run(sIds.id);
+  662 |                     }
+  663 |                 } catch (e) {}
+  664 |             }
+  665 |         }
+  666 |         return meetingIds;
+  667 |     }
+  668 | 
+  669 | 
+  670 |     // ============================================
+  671 |     // Private Helpers
+  672 |     // ============================================
+  673 | 
+  674 |     private rowToChunk(row: any): StoredChunk {
+  675 |         return {
+  676 |             id: row.id,
+  677 |             meetingId: row.meeting_id,
+  678 |             chunkIndex: row.chunk_index,
+  679 |             speaker: row.speaker,
+  680 |             startMs: row.start_timestamp_ms,
+  681 |             endMs: row.end_timestamp_ms,
+  682 |             text: row.cleaned_text,
+  683 |             tokenCount: row.token_count,
+  684 |             embedding: undefined // Explicitly avoiding buffer parsing unless needed
+  685 |         };
+  686 |     }
+  687 | 
+  688 |     /**
+  689 |      * Convert embedding array to binary BLOB (Float32)
+  690 |      */
+  691 |     private embeddingToBlob(embedding: number[]): Buffer {
+  692 |         const buffer = Buffer.alloc(embedding.length * 4);
+  693 |         for (let i = 0; i < embedding.length; i++) {
+  694 |             buffer.writeFloatLE(embedding[i], i * 4);
+  695 |         }
+  696 |         return buffer;
+  697 |     }
+  698 | 
+  699 | }
+  700 | `;
+  701 | 
+  702 | const outputPath = path.join(__dirname, '../electron/rag/VectorStore.ts');
+  703 | fs.writeFileSync(outputPath, content, 'utf8');
+  704 | console.log('[VectorStoreRebuild] Written to', outputPath);
+
+===== FILE: scripts/ad-hoc-sign.js | total lines: 115 =====
+    1 | const { execSync } = require('child_process');
+    2 | const fs = require('fs');
+    3 | const path = require('path');
+    4 | 
+    5 | // ─── Helper Disguise Configuration ───
+    6 | // Display name used for helper processes in Activity Monitor
+    7 | const DISGUISE_BASE = 'CoreServices';
+    8 | 
+    9 | const HELPER_SUFFIXES = ['', ' (GPU)', ' (Renderer)', ' (Plugin)'];
+   10 | 
+   11 | /**
+   12 |  * Update the display names inside each helper's Info.plist so Activity Monitor
+   13 |  * shows "CoreServices Helper" instead of "Natively Helper".
+   14 |  *
+   15 |  * IMPORTANT: We only modify CFBundleDisplayName and CFBundleName.
+   16 |  * We do NOT rename the .app folders or the executable binaries — doing so
+   17 |  * would break Electron's internal process spawning (Chromium hardcodes the
+   18 |  * helper paths based on productName).
+   19 |  */
+   20 | function disguiseHelperPlists(appOutDir, appName) {
+   21 |     const frameworksDir = path.join(appOutDir, `${appName}.app`, 'Contents', 'Frameworks');
+   22 | 
+   23 |     if (!fs.existsSync(frameworksDir)) {
+   24 |         console.log('[Helper Disguise] Frameworks directory not found, skipping.');
+   25 |         return;
+   26 |     }
+   27 | 
+   28 |     for (const suffix of HELPER_SUFFIXES) {
+   29 |         const helperName = `${appName} Helper${suffix}`;
+   30 |         const disguisedName = `${DISGUISE_BASE} Helper${suffix}`;
+   31 |         const helperAppPath = path.join(frameworksDir, `${helperName}.app`);
+   32 |         const plistPath = path.join(helperAppPath, 'Contents', 'Info.plist');
+   33 | 
+   34 |         if (!fs.existsSync(plistPath)) {
+   35 |             console.log(`[Helper Disguise] Skipping (not found): ${helperName}.app`);
+   36 |             continue;
+   37 |         }
+   38 | 
+   39 |         console.log(`[Helper Disguise] ${helperName} → display as "${disguisedName}"`);
+   40 | 
+   41 |         try {
+   42 |             // Update CFBundleDisplayName (Activity Monitor display)
+   43 |             execSync(`/usr/libexec/PlistBuddy -c "Set :CFBundleDisplayName '${disguisedName}'" "${plistPath}"`, { stdio: 'pipe' });
+   44 |             // Update CFBundleName (Dock / menu bar fallback)
+   45 |             execSync(`/usr/libexec/PlistBuddy -c "Set :CFBundleName '${disguisedName}'" "${plistPath}"`, { stdio: 'pipe' });
+   46 |         } catch (err) {
+   47 |             console.warn(`[Helper Disguise] PlistBuddy warning for ${helperName}:`, err.message);
+   48 |         }
+   49 |     }
+   50 | 
+   51 |     console.log('[Helper Disguise] All helper plists updated successfully.');
+   52 | }
+   53 | 
+   54 | exports.default = async function (context) {
+   55 |     // Only process on macOS
+   56 |     if (process.platform !== 'darwin') {
+   57 |         return;
+   58 |     }
+   59 | 
+   60 |     const appOutDir = context.appOutDir;
+   61 |     const appName = context.packager.appInfo.productFilename;
+   62 |     const appPath = path.join(appOutDir, `${appName}.app`);
+   63 | 
+   64 |     // ── Step 1: Disguise helper display names (before signing) ──
+   65 |     try {
+   66 |         disguiseHelperPlists(appOutDir, appName);
+   67 |     } catch (error) {
+   68 |         console.error('[Helper Disguise] Failed to update helper plists:', error);
+   69 |         // Non-fatal: continue to signing
+   70 |     }
+   71 | 
+   72 |     // ── Step 2: Ad-hoc sign the application ──
+   73 |     // Resolve the path to the entitlements file so V8 gets JIT memory permissions
+   74 |     const entitlementsPath = path.join(context.packager.info.projectDir, 'assets', 'entitlements.mac.plist');
+   75 |     
+   76 |     // ── Step 2a: Sign the main app bundle with --deep first ──
+   77 |     // --deep recurses into nested Mach-O binaries (frameworks, helpers, .node files).
+   78 |     // It signs them with --sign - only (no custom entitlements on nested items).
+   79 |     // We MUST do this before signing the .node files with entitlements, because
+   80 |     // --deep would otherwise overwrite the entitlement-signed .node files.
+   81 |     console.log(`[Ad-Hoc Signing] Signing main app ${appPath} with entitlements...`);
+   82 | 
+   83 |     try {
+   84 |         // --force: replace existing signature
+   85 |         // --deep: sign nested code (frameworks, helpers, .dylib, .node)
+   86 |         // --entitlements: attach entitlements to the top-level app bundle
+   87 |         // --sign -: ad-hoc signature
+   88 |         execSync(`codesign --force --deep --entitlements "${entitlementsPath}" --sign - "${appPath}"`, { stdio: 'inherit' });
+   89 |         console.log('[Ad-Hoc Signing] Successfully signed the application with entitlements.');
+   90 |     } catch (error) {
+   91 |         console.error('[Ad-Hoc Signing] Failed to sign the application:', error);
+   92 |         throw error;
+   93 |     }
+   94 | 
+   95 |     // ── Step 2b: Re-sign .node binaries with entitlements AFTER --deep ──
+   96 |     // codesign --deep re-signs nested .node binaries without entitlements (it only
+   97 |     // applies entitlements to the top-level item). We re-sign them here AFTER --deep
+   98 |     // so the entitlements are not stripped. This ensures the screen-capture entitlement
+   99 |     // is present on the native module binary for CoreAudio Tap TCC checks.
+  100 |     const unpackedNativeDir = path.join(appPath, 'Contents', 'Resources', 'app.asar.unpacked', 'native-module');
+  101 |     if (fs.existsSync(unpackedNativeDir)) {
+  102 |         const files = fs.readdirSync(unpackedNativeDir);
+  103 |         for (const file of files) {
+  104 |             if (file.endsWith('.node')) {
+  105 |                 const nodePath = path.join(unpackedNativeDir, file);
+  106 |                 console.log(`[Ad-Hoc Signing] Re-signing ${file} with entitlements (post --deep)...`);
+  107 |                 try {
+  108 |                     execSync(`codesign --force --entitlements "${entitlementsPath}" --sign - "${nodePath}"`, { stdio: 'inherit' });
+  109 |                 } catch (error) {
+  110 |                     console.error(`[Ad-Hoc Signing] Failed to sign ${file}:`, error);
+  111 |                 }
+  112 |             }
+  113 |         }
+  114 |     }
+  115 | };
+
+===== FILE: scripts/build-electron - Backup.js | total lines: 99 =====
+    1 | #!/usr/bin/env node
+    2 | /**
+    3 |  * Fast electron build using esbuild (transpile-only, no type checking).
+    4 |  * ~10-50x faster than `tsc` for dev builds.
+    5 |  * Run `npm run typecheck:electron` separately for type safety.
+    6 |  */
+    7 | 
+    8 | const { build } = require('esbuild');
+    9 | const path = require('path');
+   10 | const fs = require('fs');
+   11 | 
+   12 | const rootDir = path.resolve(__dirname, '..');
+   13 | const outDir = path.resolve(rootDir, 'dist-electron');
+   14 | 
+   15 | const entryPoints = [];
+   16 | 
+   17 | // Function to recursively find all .ts files in a directory
+   18 | const findTs = (dir) => {
+   19 |   const results = [];
+   20 |   for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+   21 |     const full = path.join(dir, f.name);
+   22 |     if (f.isDirectory()) results.push(...findTs(full));
+   23 |     else if (f.name.endsWith('.ts') && !f.name.endsWith('.d.ts')) results.push(full);
+   24 |   }
+   25 |   return results;
+   26 | };
+   27 | 
+   28 | const electronDir = path.resolve(rootDir, 'electron');
+   29 | if (fs.existsSync(electronDir)) {
+   30 |   entryPoints.push(...findTs(electronDir).map(f => path.relative(rootDir, f)));
+   31 | }
+   32 | 
+   33 | // Also include premium electron files if they exist
+   34 | const premiumDir = path.resolve(rootDir, 'premium/electron');
+   35 | if (fs.existsSync(premiumDir)) {
+   36 |   entryPoints.push(...findTs(premiumDir).map(f => path.relative(rootDir, f)));
+   37 | }
+   38 | 
+   39 | const start = Date.now();
+   40 | 
+   41 | build({
+   42 |   entryPoints,
+   43 |   bundle: true,           // resolve all static + dynamic imports so postProcessor
+   44 |                          // is inlined and the path rewrite works (vs bundle:false
+   45 |                          // which copies files as-is and leaves unresolved relative paths)
+   46 |   outdir: outDir,
+   47 |   outbase: rootDir,       // preserve directory structure (electron/main.ts → dist-electron/electron/main.js)
+   48 |   platform: 'node',
+   49 |   target: 'node20',
+   50 |   format: 'cjs',          // Electron loads package.json main as CommonJS in this repo
+   51 |                           // (package.json has no "type": "module").
+   52 |   external: ['electron', 'better-sqlite3', 'keytar', 'sqlite-vec', 'onnxruntime-node'],
+   53 |   sourcemap: true,
+   54 |   jsx: 'automatic',
+   55 |   loader: {
+   56 |     '.ts': 'ts',
+   57 |     '.js': 'js',
+   58 |     '.node': 'copy',
+   59 |   },
+   60 |   logLevel: 'warning',
+   61 | }).then(() => {
+   62 |   // Copy non-TS assets (capture.py, etc.) from electron/ to dist-electron/
+   63 |   const copyAssets = (srcDir, destDir) => {
+   64 |     for (const f of fs.readdirSync(srcDir, { withFileTypes: true })) {
+   65 |       const srcPath = path.join(srcDir, f.name);
+   66 |       const destPath = path.join(destDir, f.name);
+   67 |       if (f.isDirectory()) {
+   68 |         if (!fs.existsSync(destPath)) fs.mkdirSync(destPath, { recursive: true });
+   69 |         copyAssets(srcPath, destPath);
+   70 |       } else if (!f.name.endsWith('.ts') && !f.name.endsWith('.js') && !f.name.endsWith('.mts') && !f.name.endsWith('.mjs')) {
+   71 |         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+   72 |         fs.copyFileSync(srcPath, destPath);
+   73 |       }
+   74 |     }
+   75 |   };
+   76 |   copyAssets(electronDir, outDir + '/electron');
+   77 | 
+   78 |   // Copy root ./assets/ to ./dist-electron/assets/ for local ONNX model etc.
+   79 |   const rootAssetsDir = path.resolve(rootDir, 'assets');
+   80 |   const destAssetsDir = path.resolve(outDir, 'assets');
+   81 |   if (fs.existsSync(rootAssetsDir)) {
+   82 |     if (!fs.existsSync(destAssetsDir)) fs.mkdirSync(destAssetsDir, { recursive: true });
+   83 |     for (const f of fs.readdirSync(rootAssetsDir, { withFileTypes: true })) {
+   84 |       const srcPath = path.join(rootAssetsDir, f.name);
+   85 |       const destPath = path.join(destAssetsDir, f.name);
+   86 |       if (f.isDirectory()) {
+   87 |         // Skip icon subdirectories; only copy flat files
+   88 |         continue;
+   89 |       }
+   90 |       fs.copyFileSync(srcPath, destPath);
+   91 |     }
+   92 |     console.log(`[build-electron] Copied assets/ -> ${destAssetsDir}`);
+   93 |   }
+   94 | 
+   95 |   console.log(`[build-electron] Done in ${Date.now() - start}ms`);
+   96 | }).catch((err) => {
+   97 |   console.error('[build-electron] Build failed:', err.message);
+   98 |   process.exit(1);
+   99 | });
+
+===== FILE: scripts/build-electron.js | total lines: 133 =====
+    1 | #!/usr/bin/env node
+    2 | /**
+    3 |  * Fast electron build using esbuild (transpile-only, no type checking).
+    4 |  * ~10-50x faster than `tsc` for dev builds.
+    5 |  * Run `npm run typecheck:electron` separately for type safety.
+    6 |  * 
+    7 |  * Incremental asset copying: only copies files that are missing or newer than
+    8 |  * the destination. Heavy assets (Python scripts, models) are skipped in dev
+    9 |  * mode to keep startup fast.
+   10 |  */
+   11 | 
+   12 | const { build } = require('esbuild');
+   13 | const path = require('path');
+   14 | const fs = require('fs');
+   15 | 
+   16 | const rootDir = path.resolve(__dirname, '..');
+   17 | const outDir = path.resolve(rootDir, 'dist-electron');
+   18 | const isDev = process.env.NODE_ENV === 'development' || !process.env.NODE_ENV;
+   19 | 
+   20 | const entryPoints = [];
+   21 | 
+   22 | // Function to recursively find all .ts files in a directory
+   23 | const findTs = (dir) => {
+   24 |   const results = [];
+   25 |   for (const f of fs.readdirSync(dir, { withFileTypes: true })) {
+   26 |     const full = path.join(dir, f.name);
+   27 |     if (f.isDirectory()) results.push(...findTs(full));
+   28 |     else if (f.name.endsWith('.ts') && !f.name.endsWith('.d.ts')) results.push(full);
+   29 |   }
+   30 |   return results;
+   31 | };
+   32 | 
+   33 | const electronDir = path.resolve(rootDir, 'electron');
+   34 | if (fs.existsSync(electronDir)) {
+   35 |   entryPoints.push(...findTs(electronDir).map(f => path.relative(rootDir, f)));
+   36 | }
+   37 | 
+   38 | // Also include premium electron files if they exist
+   39 | const premiumDir = path.resolve(rootDir, 'premium/electron');
+   40 | if (fs.existsSync(premiumDir)) {
+   41 |   entryPoints.push(...findTs(premiumDir).map(f => path.relative(rootDir, f)));
+   42 | }
+   43 | 
+   44 | const start = Date.now();
+   45 | 
+   46 | // Helper: copy file only if dest missing or src newer than dest
+   47 | const copyIfChanged = (srcPath, destPath) => {
+   48 |   try {
+   49 |     if (!fs.existsSync(destPath)) {
+   50 |       fs.copyFileSync(srcPath, destPath);
+   51 |       return true;
+   52 |     }
+   53 |     const srcMtime = fs.statSync(srcPath).mtimeMs;
+   54 |     const destMtime = fs.statSync(destPath).mtimeMs;
+   55 |     if (srcMtime > destMtime) {
+   56 |       fs.copyFileSync(srcPath, destPath);
+   57 |       return true;
+   58 |     }
+   59 |   } catch (e) {
+   60 |     // If stat fails, try copying anyway
+   61 |     try { fs.copyFileSync(srcPath, destPath); return true; } catch {}
+   62 |   }
+   63 |   return false;
+   64 | };
+   65 | 
+   66 | build({
+   67 |   entryPoints,
+   68 |   bundle: true,
+   69 |   outdir: outDir,
+   70 |   outbase: rootDir,
+   71 |   platform: 'node',
+   72 |   target: 'node20',
+   73 |   format: 'cjs',
+   74 |   external: ['electron', 'sharp', 'better-sqlite3', 'keytar', 'sqlite-vec', 'onnxruntime-node', 'sherpa-onnx-node', 'pdf-parse', '*.node'],
+   75 |   sourcemap: true,
+   76 |   jsx: 'automatic',
+   77 |   loader: {
+   78 |     '.ts': 'ts',
+   79 |     '.js': 'js',
+   80 |   },
+   81 |   logLevel: 'warning',
+   82 | }).then(() => {
+   83 |   // Copy non-TS assets (capture.py, etc.) from electron/ to dist-electron/
+   84 |   // In dev mode, skip heavy Python/model files; only copy small config/scripts
+   85 |   const copyAssets = (srcDir, destDir) => {
+   86 |     for (const f of fs.readdirSync(srcDir, { withFileTypes: true })) {
+   87 |       const srcPath = path.join(srcDir, f.name);
+   88 |       const destPath = path.join(destDir, f.name);
+   89 |       if (f.isDirectory()) {
+   90 |         if (!fs.existsSync(destPath)) fs.mkdirSync(destPath, { recursive: true });
+   91 |         copyAssets(srcPath, destPath);
+   92 |       } else if (!f.name.endsWith('.ts') && !f.name.endsWith('.js') && !f.name.endsWith('.mts') && !f.name.endsWith('.mjs')) {
+   93 |         // In dev mode, skip heavy binary/model files
+   94 |         if (isDev && (f.name.endsWith('.onnx') || f.name.endsWith('.bin') || f.name.endsWith('.pb') || f.name.endsWith('.pt'))) {
+   95 |           console.log(`[build-electron] Skipping heavy asset in dev: ${f.name}`);
+   96 |           continue;
+   97 |         }
+   98 |         if (!fs.existsSync(destDir)) fs.mkdirSync(destDir, { recursive: true });
+   99 |         copyIfChanged(srcPath, destPath);
+  100 |       }
+  101 |     }
+  102 |   };
+  103 |   copyAssets(electronDir, outDir + '/electron');
+  104 |   console.log('[build-electron] Synced Electron assets (incremental)');
+  105 | 
+  106 |   // Copy root ./assets/ to ./dist-electron/assets/ for local ONNX model etc.
+  107 |   // In dev mode, skip heavy model files; only copy small config/icons
+  108 |   const rootAssetsDir = path.resolve(rootDir, 'assets');
+  109 |   const destAssetsDir = path.resolve(outDir, 'assets');
+  110 |   if (fs.existsSync(rootAssetsDir)) {
+  111 |     if (!fs.existsSync(destAssetsDir)) fs.mkdirSync(destAssetsDir, { recursive: true });
+  112 |     for (const f of fs.readdirSync(rootAssetsDir, { withFileTypes: true })) {
+  113 |       const srcPath = path.join(rootAssetsDir, f.name);
+  114 |       const destPath = path.join(destAssetsDir, f.name);
+  115 |       if (f.isDirectory()) {
+  116 |         // Skip icon subdirectories; only copy flat files
+  117 |         continue;
+  118 |       }
+  119 |       // In dev mode, skip heavy model files
+  120 |       if (isDev && (f.name.endsWith('.onnx') || f.name.endsWith('.bin') || f.name.endsWith('.pb') || f.name.endsWith('.pt'))) {
+  121 |         console.log(`[build-electron] Skipping heavy asset in dev: ${f.name}`);
+  122 |         continue;
+  123 |       }
+  124 |       copyIfChanged(srcPath, destPath);
+  125 |     }
+  126 |     console.log(`[build-electron] Synced assets/ -> ${destAssetsDir}`);
+  127 |   }
+  128 | 
+  129 |   console.log(`[build-electron] Done in ${Date.now() - start}ms`);
+  130 | }).catch((err) => {
+  131 |   console.error('[build-electron] Build failed:', err.message);
+  132 |   process.exit(1);
+  133 | });
+
+===== FILE: scripts/build-native.js | total lines: 151 =====
+    1 | const { execSync } = require('child_process');
+    2 | const fs = require('fs');
+    3 | const os = require('os');
+    4 | const path = require('path');
+    5 | 
+    6 | const nativeModulePath = path.join(__dirname, '..', 'native-module');
+    7 | const buildAllMacTargets = process.env.NATIVELY_BUILD_ALL_MAC_ARCHES === '1';
+    8 | 
+    9 | function verifyArtifacts(expectedArtifacts) {
+   10 |   const missing = expectedArtifacts.filter((file) => !fs.existsSync(path.join(nativeModulePath, file)));
+   11 | 
+   12 |   if (missing.length > 0) {
+   13 |     throw new Error(`Missing native artifacts after build: ${missing.join(', ')}`);
+   14 |   }
+   15 | 
+   16 |   console.log('Verified native artifacts:');
+   17 |   for (const file of expectedArtifacts) {
+   18 |     console.log(`- ${file}`);
+   19 |   }
+   20 | }
+   21 | 
+   22 | function runCommand(command, extraEnv = {}) {
+   23 |   console.log(`> ${command}`);
+   24 |   execSync(command, { stdio: 'inherit', cwd: nativeModulePath, env: { ...process.env, ...extraEnv } });
+   25 | }
+   26 | 
+   27 | // Resolve the actual clang runtime lib path (Xcode version changes across machines).
+   28 | // Rust's cross-compilation toolchain embeds a stale version number; we override with LIBRARY_PATH.
+   29 | function getClangLibPath() {
+   30 |   // Prefer clang -print-resource-dir — works with both Xcode.app and Command Line Tools.
+   31 |   try {
+   32 |     const resourceDir = execSync('clang -print-resource-dir', { encoding: 'utf8' }).trim();
+   33 |     const candidate = path.join(resourceDir, 'lib', 'darwin');
+   34 |     if (fs.existsSync(candidate)) return candidate;
+   35 |   } catch {}
+   36 | 
+   37 |   // Fallback: scan Xcode.app toolchain (original behaviour)
+   38 |   try {
+   39 |     const clangBase = '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/clang';
+   40 |     const versions = fs.readdirSync(clangBase).filter(d => /^\d/.test(d)).sort();
+   41 |     if (versions.length > 0) {
+   42 |       return path.join(clangBase, versions[versions.length - 1], 'lib', 'darwin');
+   43 |     }
+   44 |   } catch {}
+   45 | 
+   46 |   return null;
+   47 | }
+   48 | 
+   49 | // Fix hardcoded absolute paths to .dylib files in macOS native modules.
+   50 | // When built on macOS, the linker embeds absolute paths to dependencies.
+   51 | // We rewrite them to @loader_path so the .node file is portable.
+   52 | function fixMacOSDylibPaths(nodeFilePath) {
+   53 |   try {
+   54 |     // List all dependent libraries
+   55 |     const otoolOutput = execSync(`otool -L "${nodeFilePath}"`, { encoding: 'utf8' });
+   56 |     const lines = otoolOutput.split('\n').slice(1); // Skip first line (filename)
+   57 | 
+   58 |     for (const line of lines) {
+   59 |       const trimmed = line.trim();
+   60 |       if (!trimmed) continue;
+   61 | 
+   62 |       // Extract the path (first token before whitespace)
+   63 |       const dylibPath = trimmed.split(/\s+/)[0];
+   64 | 
+   65 |       // Skip system frameworks and @-prefixed paths (already relative)
+   66 |       if (dylibPath.startsWith('/System/') ||
+   67 |           dylibPath.startsWith('/usr/lib/') ||
+   68 |           dylibPath.startsWith('@')) {
+   69 |         continue;
+   70 |       }
+   71 | 
+   72 |       // Extract just the filename from the absolute path
+   73 |       const dylibName = path.basename(dylibPath);
+   74 |       const relativePath = `@loader_path/${dylibName}`;
+   75 | 
+   76 |       console.log(`  Fixing dylib path: ${dylibPath} -> ${relativePath}`);
+   77 | 
+   78 |       // Rewrite the path in the .node file
+   79 |       execSync(`install_name_tool -change "${dylibPath}" "${relativePath}" "${nodeFilePath}"`);
+   80 |     }
+   81 | 
+   82 |     console.log(`Fixed dylib paths in: ${path.basename(nodeFilePath)}`);
+   83 |   } catch (err) {
+   84 |     console.warn(`Warning: Could not fix dylib paths for ${path.basename(nodeFilePath)}: ${err.message}`);
+   85 |   }
+   86 | }
+   87 | 
+   88 | if (os.platform() === 'darwin') {
+   89 |   const macTargets = buildAllMacTargets
+   90 |     ? ['x86_64-apple-darwin', 'aarch64-apple-darwin']
+   91 |     : [os.arch() === 'arm64' ? 'aarch64-apple-darwin' : 'x86_64-apple-darwin'];
+   92 | 
+   93 |   console.log(
+   94 |     buildAllMacTargets
+   95 |       ? 'Building for macOS (darwin) for both x64 and arm64...'
+   96 |       : `Building for macOS (darwin) for current architecture only: ${macTargets[0]}`
+   97 |   );
+   98 | 
+   99 |   const artifactMap = {
+  100 |     'x86_64-apple-darwin': 'index.darwin-x64.node',
+  101 |     'aarch64-apple-darwin': 'index.darwin-arm64.node',
+  102 |   };
+  103 | 
+  104 |   const clangLibPath = getClangLibPath();
+  105 |   if (clangLibPath) {
+  106 |     console.log(`Using clang runtime path: ${clangLibPath}`);
+  107 |   }
+  108 | 
+  109 |   for (const target of macTargets) {
+  110 |     try {
+  111 |       runCommand(`rustup target add ${target}`);
+  112 |     } catch (err) {
+  113 |       console.warn(`Warning: Could not configure rust target ${target}. Continuing anyway.`);
+  114 |     }
+  115 | 
+  116 |     console.log(`\n--- Building for ${target} ---`);
+  117 |     const extraEnv = clangLibPath ? { LIBRARY_PATH: clangLibPath } : {};
+  118 |     runCommand(`npx napi build --platform --target ${target} --release`, extraEnv);
+  119 |   }
+  120 | 
+  121 |   // Fix hardcoded absolute paths in .node binaries
+  122 |   for (const target of macTargets) {
+  123 |     const artifact = artifactMap[target];
+  124 |     const artifactPath = path.join(nativeModulePath, artifact);
+  125 |     fixMacOSDylibPaths(artifactPath);
+  126 |   }
+  127 | 
+  128 |   verifyArtifacts(macTargets.map((target) => artifactMap[target]));
+  129 | 
+  130 | } else {
+  131 |   console.log(`Building for current platform: ${os.platform()}`);
+  132 |   runCommand('npx napi build --platform --release');
+  133 | 
+  134 |   const artifactMap = {
+  135 |     win32: {
+  136 |       x64: ['index.win32-x64-msvc.node'],
+  137 |       ia32: ['index.win32-ia32-msvc.node'],
+  138 |       arm64: ['index.win32-arm64-msvc.node'],
+  139 |     },
+  140 |     linux: {
+  141 |       x64: ['index.linux-x64-gnu.node'],
+  142 |       arm64: ['index.linux-arm64-gnu.node'],
+  143 |       arm: ['index.linux-arm-gnueabihf.node'],
+  144 |     },
+  145 |   };
+  146 | 
+  147 |   const expectedArtifacts = artifactMap[os.platform()]?.[os.arch()];
+  148 |   if (expectedArtifacts) {
+  149 |     verifyArtifacts(expectedArtifacts);
+  150 |   }
+  151 | }
+
+===== FILE: scripts/download-models.js | total lines: 38 =====
+    1 | const path = require('path');
+    2 | const fs = require('fs');
+    3 | 
+    4 | async function downloadModels() {
+    5 |     const { pipeline, env } = await import('@huggingface/transformers');
+    6 |     const modelsDir = path.join(__dirname, '../resources/models');
+    7 |     
+    8 |     // Ensure the directory exists
+    9 |     if (!fs.existsSync(modelsDir)) {
+   10 |         fs.mkdirSync(modelsDir, { recursive: true });
+   11 |     }
+   12 | 
+   13 |     // Let Transformers.js handle the download but specify the local directory cache
+   14 |     env.cacheDir = modelsDir;
+   15 |     
+   16 |     try {
+   17 |         // 1. Embedding model (RAG)
+   18 |         console.log('[download-models] Downloading Xenova/all-MiniLM-L6-v2...');
+   19 |         await pipeline('feature-extraction', 'Xenova/all-MiniLM-L6-v2');
+   20 |         console.log('[download-models] all-MiniLM-L6-v2 downloaded.');
+   21 | 
+   22 |         // 2. Zero-shot classification model (Intent Classifier)
+   23 |         console.log('[download-models] Downloading Xenova/mobilebert-uncased-mnli...');
+   24 |         await pipeline('zero-shot-classification', 'Xenova/mobilebert-uncased-mnli');
+   25 |         console.log('[download-models] mobilebert-uncased-mnli downloaded.');
+   26 | 
+   27 |         console.log('[download-models] All models downloaded successfully!');
+   28 |     } catch (e) {
+   29 |         console.error('[download-models] Error downloading model:', e);
+   30 |         process.exit(1);
+   31 |     }
+   32 | }
+   33 | 
+   34 | downloadModels().catch((e) => {
+   35 |     console.error('[download-models] Fatal error:', e);
+   36 |     process.exit(1);
+   37 | });
+   38 | 
+
+===== FILE: scripts/ensure-sharp-mac-deps.js | total lines: 77 =====
+    1 | #!/usr/bin/env node
+    2 | const { execFileSync } = require('child_process');
+    3 | const fs = require('fs');
+    4 | const os = require('os');
+    5 | const path = require('path');
+    6 | 
+    7 | const rootDir = path.resolve(__dirname, '..');
+    8 | const lockfile = JSON.parse(fs.readFileSync(path.join(rootDir, 'package-lock.json'), 'utf8'));
+    9 | const sharpOptionalDeps = lockfile.packages?.['node_modules/sharp']?.optionalDependencies;
+   10 | 
+   11 | if (process.platform !== 'darwin') {
+   12 |   console.log('[ensure-sharp-mac-deps] Skipping; macOS packages are only needed on darwin builds.');
+   13 |   process.exit(0);
+   14 | }
+   15 | 
+   16 | if (!sharpOptionalDeps) {
+   17 |   throw new Error('Could not find sharp optionalDependencies in package-lock.json.');
+   18 | }
+   19 | 
+   20 | const nodeModulesDir = path.join(rootDir, 'node_modules');
+   21 | const requiredPackages = [
+   22 |   '@img/sharp-darwin-arm64',
+   23 |   '@img/sharp-libvips-darwin-arm64',
+   24 |   '@img/sharp-darwin-x64',
+   25 |   '@img/sharp-libvips-darwin-x64',
+   26 | ];
+   27 | 
+   28 | function packageDir(packageName) {
+   29 |   return path.join(nodeModulesDir, ...packageName.split('/'));
+   30 | }
+   31 | 
+   32 | function isInstalled(packageName) {
+   33 |   return fs.existsSync(path.join(packageDir(packageName), 'package.json'));
+   34 | }
+   35 | 
+   36 | function installPackage(packageName) {
+   37 |   const version = sharpOptionalDeps[packageName];
+   38 |   if (!version) {
+   39 |     throw new Error(`Missing ${packageName} in sharp optionalDependencies.`);
+   40 |   }
+   41 | 
+   42 |   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sharp-darwin-dep-'));
+   43 |   try {
+   44 |     const tarball = execFileSync('npm', ['pack', `${packageName}@${version}`, '--silent', '--pack-destination', tempDir], {
+   45 |       cwd: rootDir,
+   46 |       encoding: 'utf8',
+   47 |     }).trim().split('\n').pop();
+   48 | 
+   49 |     const destination = packageDir(packageName);
+   50 |     fs.rmSync(destination, { recursive: true, force: true });
+   51 |     fs.mkdirSync(destination, { recursive: true });
+   52 | 
+   53 |     execFileSync('tar', ['-xzf', path.join(tempDir, tarball), '-C', destination, '--strip-components=1'], {
+   54 |       cwd: rootDir,
+   55 |       stdio: 'inherit',
+   56 |     });
+   57 |   } finally {
+   58 |     fs.rmSync(tempDir, { recursive: true, force: true });
+   59 |   }
+   60 | }
+   61 | 
+   62 | const missingPackages = requiredPackages.filter((packageName) => !isInstalled(packageName));
+   63 | 
+   64 | if (missingPackages.length === 0) {
+   65 |   console.log('[ensure-sharp-mac-deps] sharp packages for darwin arm64 and x64 are installed.');
+   66 |   process.exit(0);
+   67 | }
+   68 | 
+   69 | console.log(`[ensure-sharp-mac-deps] Installing missing sharp packages: ${missingPackages.join(', ')}`);
+   70 | missingPackages.forEach(installPackage);
+   71 | 
+   72 | const stillMissing = missingPackages.filter((packageName) => !isInstalled(packageName));
+   73 | if (stillMissing.length > 0) {
+   74 |   throw new Error(`Failed to install sharp packages: ${stillMissing.join(', ')}`);
+   75 | }
+   76 | 
+   77 | console.log('[ensure-sharp-mac-deps] sharp packages for darwin arm64 and x64 are installed.');
+
+===== FILE: scripts/ensure-sqlite-vec.js | total lines: 41 =====
+    1 | /**
+    2 |  * Ensures all sqlite-vec platform packages are present in node_modules,
+    3 |  * even when the current CPU doesn't match (e.g. building x64 release on arm64).
+    4 |  * npm skips optional deps with non-matching "cpu" constraints, so we force-install them.
+    5 |  */
+    6 | const { execSync } = require('child_process');
+    7 | const path = require('path');
+    8 | const fs = require('fs');
+    9 | 
+   10 | const SQLITE_VEC_VERSION = '0.1.7-alpha.2';
+   11 | 
+   12 | const packages = [
+   13 |   'sqlite-vec-darwin-arm64',
+   14 |   'sqlite-vec-darwin-x64',
+   15 | ];
+   16 | 
+   17 | for (const pkg of packages) {
+   18 |   const pkgDir = path.join(__dirname, '..', 'node_modules', pkg);
+   19 |   if (fs.existsSync(pkgDir)) {
+   20 |     console.log(`[ensure-sqlite-vec] ${pkg} already present, skipping.`);
+   21 |     continue;
+   22 |   }
+   23 | 
+   24 |   console.log(`[ensure-sqlite-vec] ${pkg} missing — fetching...`);
+   25 |   try {
+   26 |     // Use npm pack to download the tarball, then extract it into node_modules
+   27 |     const tarball = execSync(`npm pack ${pkg}@${SQLITE_VEC_VERSION} --pack-destination /tmp`, {
+   28 |       cwd: path.join(__dirname, '..'),
+   29 |       encoding: 'utf-8',
+   30 |     }).trim();
+   31 |     const tarPath = path.join('/tmp', tarball);
+   32 | 
+   33 |     fs.mkdirSync(pkgDir, { recursive: true });
+   34 |     execSync(`tar xzf "${tarPath}" --strip-components=1 -C "${pkgDir}"`, { stdio: 'inherit' });
+   35 |     fs.unlinkSync(tarPath);
+   36 | 
+   37 |     console.log(`[ensure-sqlite-vec] ${pkg} installed successfully.`);
+   38 |   } catch (e) {
+   39 |     console.warn(`[ensure-sqlite-vec] Warning: could not install ${pkg}:`, e.message);
+   40 |   }
+   41 | }
+
+===== FILE: scripts/patch-electron-plist.js | total lines: 67 =====
+    1 | #!/usr/bin/env node
+    2 | /**
+    3 |  * patch-electron-plist.js
+    4 |  *
+    5 |  * Patches the development Electron.app Info.plist to add the required
+    6 |  * NSScreenCaptureUsageDescription and NSMicrophoneUsageDescription keys.
+    7 |  *
+    8 |  * Without NSScreenCaptureUsageDescription in the Info.plist, macOS silently
+    9 |  * refuses to show the TCC screen recording permission prompt — or grants it
+   10 |  * under the generic "com.github.Electron" bundle ID, which means the entry
+   11 |  * is lost the next time electron is reinstalled / node_modules is cleared.
+   12 |  *
+   13 |  * Run this script after every `npm install` via `postinstall` in package.json.
+   14 |  * It is idempotent — safe to run multiple times.
+   15 |  */
+   16 | 
+   17 | const fs = require('fs');
+   18 | const path = require('path');
+   19 | 
+   20 | const plistPath = path.join(
+   21 |   __dirname,
+   22 |   '..',
+   23 |   'node_modules',
+   24 |   'electron',
+   25 |   'dist',
+   26 |   'Electron.app',
+   27 |   'Contents',
+   28 |   'Info.plist'
+   29 | );
+   30 | 
+   31 | if (!fs.existsSync(plistPath)) {
+   32 |   console.log('[patch-electron-plist] Info.plist not found — skipping (non-macOS or missing dist).');
+   33 |   process.exit(0);
+   34 | }
+   35 | 
+   36 | let content = fs.readFileSync(plistPath, 'utf8');
+   37 | 
+   38 | let modified = false;
+   39 | 
+   40 | // Patch NSScreenCaptureUsageDescription
+   41 | if (!content.includes('NSScreenCaptureUsageDescription')) {
+   42 |   content = content.replace(
+   43 |     '<key>NSMicrophoneUsageDescription</key>',
+   44 |     '<key>NSScreenCaptureUsageDescription</key>\n\t<string>Natively needs Screen Recording permission to capture system audio for meeting transcription.</string>\n\t<key>NSMicrophoneUsageDescription</key>'
+   45 |   );
+   46 |   modified = true;
+   47 |   console.log('[patch-electron-plist] Added NSScreenCaptureUsageDescription.');
+   48 | } else {
+   49 |   console.log('[patch-electron-plist] NSScreenCaptureUsageDescription already present — skipping.');
+   50 | }
+   51 | 
+   52 | // Patch NSMicrophoneUsageDescription if it has the generic stock text
+   53 | if (content.includes('This app needs access to the microphone')) {
+   54 |   content = content.replace(
+   55 |     '<string>This app needs access to the microphone</string>',
+   56 |     '<string>Natively needs microphone access to transcribe your voice during meetings.</string>'
+   57 |   );
+   58 |   modified = true;
+   59 |   console.log('[patch-electron-plist] Updated NSMicrophoneUsageDescription text.');
+   60 | }
+   61 | 
+   62 | if (modified) {
+   63 |   fs.writeFileSync(plistPath, content, 'utf8');
+   64 |   console.log('[patch-electron-plist] Info.plist patched successfully.');
+   65 | } else {
+   66 |   console.log('[patch-electron-plist] No changes needed.');
+   67 | }
+
+===== FILE: scripts/raw-to-wav.js | total lines: 36 =====
+    1 | const fs = require('fs');
+    2 | const path = require('path');
+    3 | const os = require('os');
+    4 | 
+    5 | const rawPath = path.join(os.homedir(), 'elevenlabs_debug.raw');
+    6 | const wavPath = path.join(os.homedir(), 'elevenlabs_debug.wav');
+    7 | 
+    8 | if (!fs.existsSync(rawPath)) {
+    9 |     console.error(`File not found: ${rawPath}`);
+   10 |     process.exit(1);
+   11 | }
+   12 | 
+   13 | const rawBuffer = fs.readFileSync(rawPath);
+   14 | const sampleRate = 16000;
+   15 | const numChannels = 1;
+   16 | const bitsPerSample = 16;
+   17 | 
+   18 | const wavHeader = Buffer.alloc(44);
+   19 | wavHeader.write('RIFF', 0);
+   20 | wavHeader.writeUInt32LE(36 + rawBuffer.length, 4);
+   21 | wavHeader.write('WAVE', 8);
+   22 | wavHeader.write('fmt ', 12);
+   23 | wavHeader.writeUInt32LE(16, 16); // Subchunk1Size
+   24 | wavHeader.writeUInt16LE(1, 20);  // AudioFormat (PCM)
+   25 | wavHeader.writeUInt16LE(numChannels, 22);
+   26 | wavHeader.writeUInt32LE(sampleRate, 24);
+   27 | wavHeader.writeUInt32LE(sampleRate * numChannels * (bitsPerSample / 8), 28);
+   28 | wavHeader.writeUInt16LE(numChannels * (bitsPerSample / 8), 32);
+   29 | wavHeader.writeUInt16LE(bitsPerSample, 34);
+   30 | wavHeader.write('data', 36);
+   31 | wavHeader.writeUInt32LE(rawBuffer.length, 40);
+   32 | 
+   33 | const finalBuffer = Buffer.concat([wavHeader, rawBuffer]);
+   34 | fs.writeFileSync(wavPath, finalBuffer);
+   35 | 
+   36 | console.log(`Successfully created WAV file: ${wavPath}`);
+

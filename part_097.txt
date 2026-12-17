@@ -1,0 +1,1648 @@
+===== FILE: electron/services/CodexCliService.ts | total lines: 420 =====
+    1 | import { spawn } from 'child_process';
+    2 | import * as fs from 'fs';
+    3 | import * as os from 'os';
+    4 | import * as path from 'path';
+    5 | 
+    6 | export type CodexSandboxMode = 'read-only' | 'workspace-write' | 'danger-full-access';
+    7 | 
+    8 | export const CODEX_SANDBOX_MODES: readonly CodexSandboxMode[] = ['read-only', 'workspace-write', 'danger-full-access'] as const;
+    9 | 
+   10 | export interface CodexCliConfig {
+   11 |   enabled: boolean;
+   12 |   path: string;
+   13 |   model: string;
+   14 |   fastModel: string;
+   15 |   timeoutMs: number;
+   16 |   sandboxMode: CodexSandboxMode;
+   17 | }
+   18 | 
+   19 | export interface CodexCliRunOptions {
+   20 |   prompt: string;
+   21 |   model: string;
+   22 |   timeoutMs: number;
+   23 |   imagePaths?: string[];
+   24 |   sandboxMode?: CodexSandboxMode;
+   25 |   signal?: AbortSignal;
+   26 | }
+   27 | 
+   28 | // Default fast model: gpt-5.3-codex works with both ChatGPT-account and API-key
+   29 | // auth. The faster gpt-5.3-codex-spark is API-key-only and 400s on ChatGPT auth.
+   30 | export const DEFAULT_CODEX_CLI_CONFIG: CodexCliConfig = {
+   31 |   enabled: false,
+   32 |   path: 'codex',
+   33 |   model: 'gpt-5.4',
+   34 |   fastModel: 'gpt-5.3-codex',
+   35 |   timeoutMs: 60_000,
+   36 |   sandboxMode: 'read-only',
+   37 | };
+   38 | 
+   39 | export class CodexCliService {
+   40 |   public static buildArgs(model: string, imagePaths: string[] = [], sandboxMode: CodexSandboxMode = 'read-only'): string[] {
+   41 |     const args = [
+   42 |       'exec',
+   43 |       '--json',
+   44 |       '--color',
+   45 |       'never',
+   46 |       '--sandbox',
+   47 |       sandboxMode,
+   48 |       '--skip-git-repo-check',
+   49 |       '--model',
+   50 |       model,
+   51 |     ];
+   52 |     for (const imagePath of imagePaths) {
+   53 |       if (!imagePath) continue;
+   54 |       args.push('--image', imagePath);
+   55 |     }
+   56 |     return args;
+   57 |   }
+   58 | 
+   59 |   public static normalizeConfig(config: Partial<CodexCliConfig> = {}): CodexCliConfig {
+   60 |     const timeoutMs = Number(config.timeoutMs);
+   61 |     const sandboxMode = (config.sandboxMode && (CODEX_SANDBOX_MODES as readonly string[]).includes(config.sandboxMode))
+   62 |       ? config.sandboxMode
+   63 |       : DEFAULT_CODEX_CLI_CONFIG.sandboxMode;
+   64 |     return {
+   65 |       enabled: !!config.enabled,
+   66 |       path: (config.path || DEFAULT_CODEX_CLI_CONFIG.path).trim() || DEFAULT_CODEX_CLI_CONFIG.path,
+   67 |       model: (config.model || DEFAULT_CODEX_CLI_CONFIG.model).trim() || DEFAULT_CODEX_CLI_CONFIG.model,
+   68 |       fastModel: (config.fastModel || DEFAULT_CODEX_CLI_CONFIG.fastModel).trim() || DEFAULT_CODEX_CLI_CONFIG.fastModel,
+   69 |       timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_CODEX_CLI_CONFIG.timeoutMs,
+   70 |       sandboxMode,
+   71 |     };
+   72 |   }
+   73 | 
+   74 |   // Common install locations checked when the configured path doesn't resolve.
+   75 |   // Order matters: explicit installs (npm/brew/cargo) outrank app-bundled CLIs
+   76 |   // because the latter ship inside an app the user may not realize is "Codex".
+   77 |   public static getCandidatePaths(): string[] {
+   78 |     const home = os.homedir();
+   79 |     if (process.platform === 'win32') {
+   80 |       const local = process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+   81 |       const programs = process.env['ProgramFiles'] || 'C:\\Program Files';
+   82 |       return [
+   83 |         path.join(local, 'Programs', 'Codex', 'codex.exe'),
+   84 |         path.join(programs, 'Codex', 'codex.exe'),
+   85 |         path.join(home, '.cargo', 'bin', 'codex.exe'),
+   86 |         path.join(home, 'AppData', 'Roaming', 'npm', 'codex.cmd'),
+   87 |       ];
+   88 |     }
+   89 |     return [
+   90 |       '/opt/homebrew/bin/codex',
+   91 |       '/usr/local/bin/codex',
+   92 |       path.join(home, '.cargo', 'bin', 'codex'),
+   93 |       path.join(home, '.local', 'bin', 'codex'),
+   94 |       path.join(home, '.bun', 'bin', 'codex'),
+   95 |       // Codex desktop app bundles the CLI inside Resources/.
+   96 |       '/Applications/Codex.app/Contents/Resources/codex',
+   97 |       path.join(home, 'Applications', 'Codex.app', 'Contents', 'Resources', 'codex'),
+   98 |     ];
+   99 |   }
+  100 | 
+  101 |   // Returns the first candidate that exists on disk and is executable.
+  102 |   // Does NOT shell out — purely a filesystem check, safe to call frequently.
+  103 |   public static autoDetectPath(): string | null {
+  104 |     for (const candidate of this.getCandidatePaths()) {
+  105 |       try {
+  106 |         const stat = fs.statSync(candidate);
+  107 |         if (stat.isFile()) {
+  108 |           // On POSIX, also check exec bit; on Windows, presence is enough.
+  109 |           if (process.platform === 'win32') return candidate;
+  110 |           // eslint-disable-next-line no-bitwise
+  111 |           if ((stat.mode & 0o111) !== 0) return candidate;
+  112 |         }
+  113 |       } catch { /* not present, continue */ }
+  114 |     }
+  115 |     return null;
+  116 |   }
+  117 | 
+  118 |   // Validate the given path; if it ENOENTs and looks bare (no path separator,
+  119 |   // i.e. depends on $PATH), fall back to auto-detection and validate that.
+  120 |   // Returns the resolved path on success so callers can persist it.
+  121 |   public static async validateExecutable(input: string, timeoutMs = 10_000): Promise<{ success: boolean; error?: string; resolvedPath?: string }> {
+  122 |     const tryOne = (binPath: string): Promise<{ success: boolean; error?: string }> => new Promise((resolve) => {
+  123 |       const child = spawn(binPath, ['--version'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  124 |       let stderr = '';
+  125 |       const timer = setTimeout(() => {
+  126 |         child.kill('SIGTERM');
+  127 |         resolve({ success: false, error: `Codex CLI validation timed out for "${binPath}".` });
+  128 |       }, timeoutMs);
+  129 |       child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+  130 |       child.on('error', error => {
+  131 |         clearTimeout(timer);
+  132 |         resolve({ success: false, error: `Codex CLI was not found at "${binPath}". ${error.message}` });
+  133 |       });
+  134 |       child.on('close', code => {
+  135 |         clearTimeout(timer);
+  136 |         if (code === 0) resolve({ success: true });
+  137 |         else resolve({ success: false, error: `Codex CLI validation failed for "${binPath}"${stderr ? `: ${this.sanitize(stderr)}` : '.'}` });
+  138 |       });
+  139 |     });
+  140 | 
+  141 |     const first = await tryOne(input);
+  142 |     if (first.success) return { success: true, resolvedPath: input };
+  143 | 
+  144 |     // Bare command (relies on $PATH) or empty — try filesystem auto-detection.
+  145 |     const looksBare = !input || !input.includes(path.sep);
+  146 |     if (looksBare) {
+  147 |       const detected = this.autoDetectPath();
+  148 |       if (detected && detected !== input) {
+  149 |         const second = await tryOne(detected);
+  150 |         if (second.success) return { success: true, resolvedPath: detected };
+  151 |       }
+  152 |     }
+  153 |     return { success: false, error: first.error };
+  154 |   }
+  155 | 
+  156 |   public static async run(path: string, options: CodexCliRunOptions): Promise<string> {
+  157 |     const result = await this.collect(path, options);
+  158 |     const normalized = this.extractText(result.stdout);
+  159 |     if (normalized) return normalized;
+  160 |     const codexError = this.extractCodexError(result.stdout);
+  161 |     throw new Error(codexError || result.stderr || 'Codex CLI returned an empty response.');
+  162 |   }
+  163 | 
+  164 |   public static async *stream(path: string, options: CodexCliRunOptions): AsyncGenerator<string, void, unknown> {
+  165 |     if (options.signal?.aborted) throw new Error('Codex CLI request aborted before start.');
+  166 | 
+  167 |     const args = this.buildArgs(options.model, options.imagePaths, options.sandboxMode);
+  168 |     const child = spawn(path, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+  169 |     let stdout = '';
+  170 |     let stderr = '';
+  171 |     let lineBuffer = '';
+  172 |     let emitted = false;
+  173 |     let aborted = false;
+  174 | 
+  175 |     const timer = setTimeout(() => child.kill('SIGTERM'), options.timeoutMs);
+  176 | 
+  177 |     const queue: string[] = [];
+  178 |     let finished = false;
+  179 |     let failure: Error | null = null;
+  180 |     let notify: (() => void) | null = null;
+  181 |     const wake = () => {
+  182 |       if (notify) {
+  183 |         notify();
+  184 |         notify = null;
+  185 |       }
+  186 |     };
+  187 | 
+  188 |     const onAbort = () => {
+  189 |       aborted = true;
+  190 |       child.kill('SIGTERM');
+  191 |       if (!failure) failure = new Error('Codex CLI request aborted.');
+  192 |       wake();
+  193 |     };
+  194 |     options.signal?.addEventListener('abort', onAbort, { once: true });
+  195 | 
+  196 |     child.stdout.on('data', chunk => {
+  197 |       const text = chunk.toString();
+  198 |       stdout += text;
+  199 |       lineBuffer += text;
+  200 |       const lines = lineBuffer.split(/\r?\n/);
+  201 |       lineBuffer = lines.pop() || '';
+  202 |       for (const line of lines) {
+  203 |         const extracted = this.extractText(line);
+  204 |         if (extracted) {
+  205 |           emitted = true;
+  206 |           queue.push(extracted);
+  207 |         }
+  208 |       }
+  209 |       wake();
+  210 |     });
+  211 | 
+  212 |     child.stderr.on('data', chunk => {
+  213 |       stderr += chunk.toString();
+  214 |     });
+  215 | 
+  216 |     child.stdin.on('error', error => {
+  217 |       if (!failure) {
+  218 |         failure = new Error(`Codex CLI stdin failed for "${path}". ${error.message}`);
+  219 |       }
+  220 |       wake();
+  221 |     });
+  222 | 
+  223 |     child.on('error', error => {
+  224 |       clearTimeout(timer);
+  225 |       failure = new Error(`Codex CLI was not found at "${path}". ${error.message}`);
+  226 |       finished = true;
+  227 |       wake();
+  228 |     });
+  229 | 
+  230 |     child.on('close', code => {
+  231 |       clearTimeout(timer);
+  232 |       if (code !== 0 && !failure && !aborted) {
+  233 |         const codexError = this.extractCodexError(stdout);
+  234 |         const detail = codexError || (stderr ? this.sanitize(stderr) : '');
+  235 |         failure = new Error(detail ? `Codex CLI: ${detail}` : `Codex CLI exited with code ${code}.`);
+  236 |       }
+  237 |       finished = true;
+  238 |       wake();
+  239 |     });
+  240 | 
+  241 |     try {
+  242 |       child.stdin.write(options.prompt);
+  243 |       child.stdin.end();
+  244 |     } catch (error: any) {
+  245 |       failure = new Error(`Codex CLI stdin failed for "${path}". ${error.message}`);
+  246 |       wake();
+  247 |     }
+  248 | 
+  249 |     try {
+  250 |       while (!finished || queue.length > 0) {
+  251 |         while (queue.length > 0) yield queue.shift()!;
+  252 |         if (finished) break;
+  253 |         await new Promise<void>(resolve => { notify = resolve; });
+  254 |       }
+  255 |     } finally {
+  256 |       options.signal?.removeEventListener('abort', onAbort);
+  257 |     }
+  258 | 
+  259 |     if (aborted) {
+  260 |       // Caller asked us to stop; surface partials as-is, do not throw.
+  261 |       return;
+  262 |     }
+  263 |     if (failure) {
+  264 |       if (emitted) {
+  265 |         console.warn('[CodexCliService] Codex CLI stream ended after emitting partial output:', failure.message);
+  266 |         return;
+  267 |       }
+  268 |       throw failure;
+  269 |     }
+  270 |     if (!emitted) {
+  271 |       const normalized = this.extractText(stdout);
+  272 |       if (normalized) { yield normalized; return; }
+  273 |       const codexError = this.extractCodexError(stdout);
+  274 |       throw new Error(codexError || (stderr ? this.sanitize(stderr) : 'Codex CLI returned an empty response.'));
+  275 |     }
+  276 |   }
+  277 | 
+  278 |   private static async collect(path: string, options: CodexCliRunOptions): Promise<{ stdout: string; stderr: string }> {
+  279 |     if (options.signal?.aborted) throw new Error('Codex CLI request aborted before start.');
+  280 | 
+  281 |     return new Promise((resolve, reject) => {
+  282 |       const child = spawn(path, this.buildArgs(options.model, options.imagePaths, options.sandboxMode), { stdio: ['pipe', 'pipe', 'pipe'] });
+  283 |       let stdout = '';
+  284 |       let stderr = '';
+  285 |       let settled = false;
+  286 |       const settle = (fn: () => void) => {
+  287 |         if (settled) return;
+  288 |         settled = true;
+  289 |         clearTimeout(timer);
+  290 |         options.signal?.removeEventListener('abort', onAbort);
+  291 |         fn();
+  292 |       };
+  293 |       const onAbort = () => {
+  294 |         child.kill('SIGTERM');
+  295 |         settle(() => reject(new Error('Codex CLI request aborted.')));
+  296 |       };
+  297 |       options.signal?.addEventListener('abort', onAbort, { once: true });
+  298 | 
+  299 |       const timer = setTimeout(() => {
+  300 |         child.kill('SIGTERM');
+  301 |         settle(() => reject(new Error(`Codex CLI timed out after ${options.timeoutMs}ms.`)));
+  302 |       }, options.timeoutMs);
+  303 | 
+  304 |       child.stdout.on('data', chunk => {
+  305 |         stdout += chunk.toString();
+  306 |       });
+  307 |       child.stderr.on('data', chunk => {
+  308 |         stderr += chunk.toString();
+  309 |       });
+  310 |       child.on('error', error => {
+  311 |         settle(() => reject(new Error(`Codex CLI was not found at "${path}". ${error.message}`)));
+  312 |       });
+  313 |       child.on('close', code => {
+  314 |         settle(() => {
+  315 |           if (code === 0) {
+  316 |             resolve({ stdout, stderr: this.sanitize(stderr) });
+  317 |           } else {
+  318 |             // Prefer codex's own JSON error event over the bare exit code.
+  319 |             const codexError = this.extractCodexError(stdout);
+  320 |             const detail = codexError || (stderr ? this.sanitize(stderr) : '');
+  321 |             reject(new Error(detail ? `Codex CLI: ${detail}` : `Codex CLI exited with code ${code}.`));
+  322 |           }
+  323 |         });
+  324 |       });
+  325 |       child.stdin.on('error', error => {
+  326 |         settle(() => reject(new Error(`Codex CLI stdin failed for "${path}". ${error.message}`)));
+  327 |       });
+  328 | 
+  329 |       try {
+  330 |         child.stdin.write(options.prompt);
+  331 |         child.stdin.end();
+  332 |       } catch (error: any) {
+  333 |         settle(() => reject(new Error(`Codex CLI stdin failed for "${path}". ${error.message}`)));
+  334 |       }
+  335 |     });
+  336 |   }
+  337 | 
+  338 |   public static extractText(raw: string): string {
+  339 |     const text = raw.trim();
+  340 |     if (!text) return '';
+  341 | 
+  342 |     const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  343 |     let sawJson = false;
+  344 |     const extracted = lines.map(line => {
+  345 |       const parsed = this.tryParseJson(line);
+  346 |       if (parsed.ok) {
+  347 |         sawJson = true;
+  348 |         return this.findText(parsed.value);
+  349 |       }
+  350 |       return '';
+  351 |     }).filter(Boolean).join('');
+  352 |     if (extracted.trim()) return extracted.trim();
+  353 |     if (sawJson && lines.every(line => this.tryParseJson(line).ok)) return '';
+  354 | 
+  355 |     return text
+  356 |       .replace(/^\s*```(?:json)?/i, '')
+  357 |       .replace(/```\s*$/i, '')
+  358 |       .trim();
+  359 |   }
+  360 | 
+  361 |   private static tryParseJson(line: string): { ok: true; value: any } | { ok: false } {
+  362 |     try {
+  363 |       return { ok: true, value: JSON.parse(line) };
+  364 |     } catch {
+  365 |       return { ok: false };
+  366 |     }
+  367 |   }
+  368 | 
+  369 |   // Walks the JSON event stream for error/turn.failed events and pulls the
+  370 |   // human-readable message. Used to surface server-side rejections (e.g.
+  371 |   // "model not supported when using Codex with a ChatGPT account") instead
+  372 |   // of a generic "empty response" fallback.
+  373 |   public static extractCodexError(raw: string): string {
+  374 |     if (!raw) return '';
+  375 |     for (const line of raw.split(/\r?\n/)) {
+  376 |       const trimmed = line.trim();
+  377 |       if (!trimmed) continue;
+  378 |       const parsed = this.tryParseJson(trimmed);
+  379 |       if (!parsed.ok) continue;
+  380 |       const v = parsed.value;
+  381 |       if (!v || typeof v !== 'object') continue;
+  382 |       const isError = v.type === 'error' || v.type === 'turn.failed' || v.item?.type === 'error';
+  383 |       if (!isError) continue;
+  384 |       const candidates = [v.error?.message, v.error?.error?.message, v.message, v.item?.message];
+  385 |       for (const c of candidates) {
+  386 |         if (typeof c !== 'string' || !c) continue;
+  387 |         // The message is often a stringified JSON envelope; try to peel it.
+  388 |         const inner = this.tryParseJson(c);
+  389 |         if (inner.ok && inner.value?.error?.message) return this.sanitize(inner.value.error.message);
+  390 |         return this.sanitize(c);
+  391 |       }
+  392 |     }
+  393 |     return '';
+  394 |   }
+  395 | 
+  396 |   private static findText(value: any): string {
+  397 |     if (!value) return '';
+  398 |     if (typeof value === 'string') return value;
+  399 |     if (Array.isArray(value)) return value.map(item => this.findText(item)).filter(Boolean).join('');
+  400 |     if (typeof value !== 'object') return '';
+  401 | 
+  402 |     if (value.type === 'error' || value.type === 'thread.started' || value.type === 'turn.started' || value.type === 'turn.completed' || value.type === 'turn.failed') return '';
+  403 |     if (value.item?.type === 'error') return '';
+  404 |     if (value.item?.type === 'agent_message') return this.findText(value.item.text);
+  405 |     if (value.type === 'agent_message') return this.findText(value.text);
+  406 | 
+  407 |     for (const key of ['delta', 'text', 'content', 'output_text', 'output', 'response']) {
+  408 |       const candidate = this.findText(value[key]);
+  409 |       if (candidate) return candidate;
+  410 |     }
+  411 |     if (value.message) return this.findText(value.message);
+  412 |     if (value.item) return this.findText(value.item);
+  413 |     if (value.data) return this.findText(value.data);
+  414 |     return '';
+  415 |   }
+  416 | 
+  417 |   private static sanitize(text: string): string {
+  418 |     return text.replace(/\s+/g, ' ').trim().slice(0, 1000);
+  419 |   }
+  420 | }
+
+===== FILE: electron/services/CredentialsManager.ts | total lines: 615 =====
+    1 | /**
+    2 |  * CredentialsManager - Secure storage for API keys and service account paths
+    3 |  * Uses Electron's safeStorage API for encryption at rest
+    4 |  */
+    5 | 
+    6 | import { app, safeStorage } from 'electron';
+    7 | import fs from 'fs';
+    8 | import path from 'path';
+    9 | 
+   10 | const CREDENTIALS_PATH = path.join(app.getPath('userData'), 'credentials.enc');
+   11 | 
+   12 | export interface CustomProvider {
+   13 |     id: string;
+   14 |     name: string;
+   15 |     curlCommand: string;
+   16 | }
+   17 | 
+   18 | export interface CurlProvider {
+   19 |     id: string;
+   20 |     name: string;
+   21 |     curlCommand: string;
+   22 |     responsePath: string; // e.g. "choices[0].message.content"
+   23 | }
+   24 | 
+   25 | export interface StoredCredentials {
+   26 |     geminiApiKey?: string;
+   27 |     groqApiKey?: string;
+   28 |     openaiApiKey?: string;
+   29 |     claudeApiKey?: string;
+   30 |     googleServiceAccountPath?: string;
+   31 |     customProviders?: CustomProvider[];
+   32 |     curlProviders?: CurlProvider[];
+   33 |     defaultModel?: string;
+   34 |     nativelyApiKey?: string;
+   35 |     // STT Provider settings
+   36 |     sttProvider?: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'speechmatics' | 'natively' | 'local-whisper' | 'sherpa';
+   37 |     groqSttApiKey?: string;
+   38 |     groqSttModel?: string;
+   39 |     openAiSttApiKey?: string;
+   40 |     /** Custom OpenAI-compatible STT base URL (e.g. self-hosted Speaches).
+   41 |      *  Empty / unset → use https://api.openai.com. */
+   42 |     openAiSttBaseUrl?: string;
+   43 |     deepgramApiKey?: string;
+   44 |     elevenLabsApiKey?: string;
+   45 |     azureApiKey?: string;
+   46 |     azureRegion?: string;
+   47 |     ibmWatsonApiKey?: string;
+   48 |     ibmWatsonRegion?: string;
+   49 |     sonioxApiKey?: string;
+   50 |     speechmaticsApiKey?: string;
+   51 |     sttLanguage?: string;
+   52 |     aiResponseLanguage?: string;
+   53 |     // Tavily Search
+   54 |     tavilyApiKey?: string;
+   55 |     // Dynamic Model Discovery – preferred models per provider
+   56 |     geminiPreferredModel?: string;
+   57 |     groqPreferredModel?: string;
+   58 |     openaiPreferredModel?: string;
+   59 |     claudePreferredModel?: string;
+   60 |     // Free trial state
+   61 |     trialToken?: string;   // server-issued signed token (natively_trial_…)
+   62 |     trialExpiresAt?: string;   // ISO timestamp — local copy for startup check
+   63 |     trialStartedAt?: string;   // ISO timestamp
+   64 |     trialClaimed?: boolean;  // set true on first claim, never cleared — hides start card permanently
+   65 | }
+   66 | 
+   67 | export class CredentialsManager {
+   68 |     private static instance: CredentialsManager;
+   69 |     private credentials: StoredCredentials = {};
+   70 | 
+   71 |     private constructor() {
+   72 |         // Load on construction after app ready
+   73 |     }
+   74 | 
+   75 |     public static getInstance(): CredentialsManager {
+   76 |         if (!CredentialsManager.instance) {
+   77 |             CredentialsManager.instance = new CredentialsManager();
+   78 |         }
+   79 |         return CredentialsManager.instance;
+   80 |     }
+   81 | 
+   82 |     /**
+   83 |      * Initialize - load credentials from disk
+   84 |      * Must be called after app.whenReady()
+   85 |      */
+   86 |     public init(): void {
+   87 |         this.loadCredentials();
+   88 |         console.log('[CredentialsManager] Initialized');
+   89 |     }
+   90 | 
+   91 |     // =========================================================================
+   92 |     // Getters
+   93 |     // =========================================================================
+   94 | 
+   95 |     public getGeminiApiKey(): string | undefined {
+   96 |         return this.credentials.geminiApiKey;
+   97 |     }
+   98 | 
+   99 |     public getGroqApiKey(): string | undefined {
+  100 |         return this.credentials.groqApiKey;
+  101 |     }
+  102 | 
+  103 |     public getOpenaiApiKey(): string | undefined {
+  104 |         return this.credentials.openaiApiKey;
+  105 |     }
+  106 | 
+  107 |     public getClaudeApiKey(): string | undefined {
+  108 |         return this.credentials.claudeApiKey;
+  109 |     }
+  110 | 
+  111 |     public getGoogleServiceAccountPath(): string | undefined {
+  112 |         return this.credentials.googleServiceAccountPath;
+  113 |     }
+  114 | 
+  115 |     public getCustomProviders(): CustomProvider[] {
+  116 |         return this.credentials.customProviders || [];
+  117 |     }
+  118 | 
+  119 |     public getSttProvider(): 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'speechmatics' | 'natively' | 'local-whisper' | 'sherpa' {
+  120 |         const provider = this.credentials.sttProvider || 'none';
+  121 |         // Self-heal: if provider is 'none' but a Natively key exists, the user is in a
+  122 |         // broken state (key cleared then re-entered via a path that skipped auto-promote,
+  123 |         // or credentials restored from backup). Silently restore to 'natively' so STT works.
+  124 |         if (provider === 'none' && this.credentials.nativelyApiKey) {
+  125 |             this.credentials.sttProvider = 'natively';
+  126 |             this.saveCredentials();
+  127 |             console.log('[CredentialsManager] Self-healed sttProvider: none→natively (Natively key present)');
+  128 |             return 'natively';
+  129 |         }
+  130 |         return provider;
+  131 |     }
+  132 | 
+  133 |     public getDeepgramApiKey(): string | undefined {
+  134 |         return this.credentials.deepgramApiKey;
+  135 |     }
+  136 | 
+  137 |     public getGroqSttApiKey(): string | undefined {
+  138 |         return this.credentials.groqSttApiKey;
+  139 |     }
+  140 | 
+  141 |     public getGroqSttModel(): string {
+  142 |         return this.credentials.groqSttModel || 'whisper-large-v3-turbo';
+  143 |     }
+  144 | 
+  145 |     public getOpenAiSttApiKey(): string | undefined {
+  146 |         return this.credentials.openAiSttApiKey;
+  147 |     }
+  148 | 
+  149 |     public getOpenAiSttBaseUrl(): string | undefined {
+  150 |         return this.credentials.openAiSttBaseUrl;
+  151 |     }
+  152 | 
+  153 |     public getElevenLabsApiKey(): string | undefined {
+  154 |         return this.credentials.elevenLabsApiKey;
+  155 |     }
+  156 | 
+  157 |     public getAzureApiKey(): string | undefined {
+  158 |         return this.credentials.azureApiKey;
+  159 |     }
+  160 | 
+  161 |     public getAzureRegion(): string {
+  162 |         return this.credentials.azureRegion || 'eastus';
+  163 |     }
+  164 | 
+  165 |     public getIbmWatsonApiKey(): string | undefined {
+  166 |         return this.credentials.ibmWatsonApiKey;
+  167 |     }
+  168 | 
+  169 |     public getIbmWatsonRegion(): string {
+  170 |         return this.credentials.ibmWatsonRegion || 'us-south';
+  171 |     }
+  172 | 
+  173 |     public getSonioxApiKey(): string | undefined {
+  174 |         return this.credentials.sonioxApiKey;
+  175 |     }
+  176 | 
+  177 |     public getSpeechmaticsSttApiKey(): string | undefined {
+  178 |         return this.credentials.speechmaticsApiKey;
+  179 |     }
+  180 | 
+  181 |     public getTavilyApiKey(): string | undefined {
+  182 |         return this.credentials.tavilyApiKey;
+  183 |     }
+  184 | 
+  185 |     public getSttLanguage(): string {
+  186 |         return this.credentials.sttLanguage || 'english-us';
+  187 |     }
+  188 | 
+  189 |     public getAiResponseLanguage(): string {
+  190 |         return this.credentials.aiResponseLanguage || 'auto';
+  191 |     }
+  192 |     public getDefaultModel(): string {
+  193 |         return this.credentials.defaultModel || 'gemini-3.1-flash-lite-preview';
+  194 |     }
+  195 | 
+  196 |     public getNativelyApiKey(): string | undefined {
+  197 |         return this.credentials.nativelyApiKey;
+  198 |     }
+  199 | 
+  200 |     public getAllCredentials(): StoredCredentials {
+  201 |         return { ...this.credentials };
+  202 |     }
+  203 | 
+  204 |     // =========================================================================
+  205 |     // Vision provider availability — used by the vision-first screen pipeline
+  206 |     // =========================================================================
+  207 | 
+  208 |     /**
+  209 |      * True if at least one configured provider is vision-capable.
+  210 |      * Used by ScreenUnderstandingService to gate vision_only / decide fallback.
+  211 |      */
+  212 |     public anyVisionProviderConfigured(): boolean {
+  213 |         if (this.credentials.nativelyApiKey) return true;       // Natively API supports vision
+  214 |         if (this.credentials.openaiApiKey) return true;          // gpt-4o / gpt-5 vision
+  215 |         if (this.credentials.claudeApiKey) return true;          // Claude vision
+  216 |         if (this.credentials.geminiApiKey) return true;          // Gemini vision
+  217 |         if (this.credentials.groqApiKey) return true;            // Groq llama-4-scout vision
+  218 |         // Custom providers: only count if they have screenshots scope AND multimodal flag
+  219 |         const custom = this.credentials.customProviders || [];
+  220 |         if (custom.some(p => (p as any)?.multimodal === true)) return true;
+  221 |         return this.anyLocalVisionProviderConfigured();
+  222 |     }
+  223 | 
+  224 |     /**
+  225 |      * True if at least one LOCAL vision provider is configured (Ollama vision model,
+  226 |      * Codex CLI with vision support, or a local-only custom provider).
+  227 |      * Used by private_vision mode to enforce no cloud-vision calls.
+  228 |      */
+  229 |     public anyLocalVisionProviderConfigured(): boolean {
+  230 |         // Ollama: caller verifies the configured model is vision-capable via modelCapabilities.
+  231 |         // Here we only assert the runtime is configured — model gating happens in the chain.
+  232 |         const ollamaBaseUrl = (this.credentials as any).ollamaBaseUrl as string | undefined;
+  233 |         if (ollamaBaseUrl && ollamaBaseUrl.trim().length > 0) return true;
+  234 |         // Codex CLI is local in normal install — capability is verified by ProviderRouter.
+  235 |         const codexCliPath = (this.credentials as any).codexCliPath as string | undefined;
+  236 |         if (codexCliPath && codexCliPath.trim().length > 0) return true;
+  237 |         return false;
+  238 |     }
+  239 | 
+  240 |     // =========================================================================
+  241 |     // Setters (auto-save)
+  242 |     // =========================================================================
+  243 | 
+  244 |     public setGeminiApiKey(key: string): void {
+  245 |         this.credentials.geminiApiKey = key;
+  246 |         this.saveCredentials();
+  247 |         console.log('[CredentialsManager] Gemini API Key updated');
+  248 |     }
+  249 | 
+  250 |     public setGroqApiKey(key: string): void {
+  251 |         this.credentials.groqApiKey = key;
+  252 |         this.saveCredentials();
+  253 |         console.log('[CredentialsManager] Groq API Key updated');
+  254 |     }
+  255 | 
+  256 |     public setOpenaiApiKey(key: string): void {
+  257 |         this.credentials.openaiApiKey = key;
+  258 |         this.saveCredentials();
+  259 |         console.log('[CredentialsManager] OpenAI API Key updated');
+  260 |     }
+  261 | 
+  262 |     public setClaudeApiKey(key: string): void {
+  263 |         this.credentials.claudeApiKey = key;
+  264 |         this.saveCredentials();
+  265 |         console.log('[CredentialsManager] Claude API Key updated');
+  266 |     }
+  267 | 
+  268 |     public setGoogleServiceAccountPath(filePath: string): void {
+  269 |         this.credentials.googleServiceAccountPath = filePath;
+  270 |         this.saveCredentials();
+  271 |         console.log('[CredentialsManager] Google Service Account path updated');
+  272 |     }
+  273 | 
+  274 |     public setSttProvider(provider: 'none' | 'google' | 'groq' | 'openai' | 'deepgram' | 'elevenlabs' | 'azure' | 'ibmwatson' | 'soniox' | 'speechmatics' | 'natively' | 'local-whisper' | 'sherpa'): void {
+  275 |         this.credentials.sttProvider = provider;
+  276 |         this.saveCredentials();
+  277 |         console.log(`[CredentialsManager] STT Provider set to: ${provider}`);
+  278 |     }
+  279 | 
+  280 |     public setDeepgramApiKey(key: string): void {
+  281 |         this.credentials.deepgramApiKey = key;
+  282 |         this.saveCredentials();
+  283 |         console.log('[CredentialsManager] Deepgram API Key updated');
+  284 |     }
+  285 | 
+  286 |     public setGroqSttApiKey(key: string): void {
+  287 |         this.credentials.groqSttApiKey = key;
+  288 |         this.saveCredentials();
+  289 |         console.log('[CredentialsManager] Groq STT API Key updated');
+  290 |     }
+  291 | 
+  292 |     public setOpenAiSttApiKey(key: string): void {
+  293 |         this.credentials.openAiSttApiKey = key;
+  294 |         this.saveCredentials();
+  295 |         console.log('[CredentialsManager] OpenAI STT API Key updated');
+  296 |     }
+  297 | 
+  298 |     public setOpenAiSttBaseUrl(url: string): void {
+  299 |         // Store undefined (not empty string) when clearing, so callers can fall back
+  300 |         // to the default api.openai.com endpoint with a simple truthiness check.
+  301 |         const trimmed = url.trim();
+  302 |         this.credentials.openAiSttBaseUrl = trimmed || undefined;
+  303 |         this.saveCredentials();
+  304 |         console.log(`[CredentialsManager] OpenAI STT Base URL set to: ${trimmed || '(default)'}`);
+  305 |     }
+  306 | 
+  307 |     public setGroqSttModel(model: string): void {
+  308 |         this.credentials.groqSttModel = model;
+  309 |         this.saveCredentials();
+  310 |         console.log(`[CredentialsManager] Groq STT Model set to: ${model}`);
+  311 |     }
+  312 | 
+  313 |     public setElevenLabsApiKey(key: string): void {
+  314 |         this.credentials.elevenLabsApiKey = key;
+  315 |         this.saveCredentials();
+  316 |         console.log('[CredentialsManager] ElevenLabs API Key updated');
+  317 |     }
+  318 | 
+  319 |     public setAzureApiKey(key: string): void {
+  320 |         this.credentials.azureApiKey = key;
+  321 |         this.saveCredentials();
+  322 |         console.log('[CredentialsManager] Azure API Key updated');
+  323 |     }
+  324 | 
+  325 |     public setAzureRegion(region: string): void {
+  326 |         this.credentials.azureRegion = region;
+  327 |         this.saveCredentials();
+  328 |         console.log(`[CredentialsManager] Azure Region set to: ${region}`);
+  329 |     }
+  330 | 
+  331 |     public setIbmWatsonApiKey(key: string): void {
+  332 |         this.credentials.ibmWatsonApiKey = key;
+  333 |         this.saveCredentials();
+  334 |         console.log('[CredentialsManager] IBM Watson API Key updated');
+  335 |     }
+  336 | 
+  337 |     public setIbmWatsonRegion(region: string): void {
+  338 |         this.credentials.ibmWatsonRegion = region;
+  339 |         this.saveCredentials();
+  340 |         console.log(`[CredentialsManager] IBM Watson Region set to: ${region}`);
+  341 |     }
+  342 | 
+  343 |     public setSonioxApiKey(key: string): void {
+  344 |         this.credentials.sonioxApiKey = key;
+  345 |         this.saveCredentials();
+  346 |         console.log('[CredentialsManager] Soniox API Key updated');
+  347 |     }
+  348 | 
+  349 |     public setSpeechmaticsSttApiKey(key: string): void {
+  350 |         this.credentials.speechmaticsApiKey = key;
+  351 |         this.saveCredentials();
+  352 |         console.log('[CredentialsManager] Speechmatics API Key updated');
+  353 |     }
+  354 | 
+  355 |     public setTavilyApiKey(key: string): void {
+  356 |         // Store undefined (not empty string) when removing, so hasKey() checks stay consistent
+  357 |         this.credentials.tavilyApiKey = key.trim() || undefined;
+  358 |         this.saveCredentials();
+  359 |         console.log('[CredentialsManager] Tavily API Key updated');
+  360 |     }
+  361 | 
+  362 |     public setSttLanguage(language: string): void {
+  363 |         this.credentials.sttLanguage = language;
+  364 |         this.saveCredentials();
+  365 |         console.log(`[CredentialsManager] STT Language set to: ${language}`);
+  366 |     }
+  367 | 
+  368 |     public setAiResponseLanguage(language: string): void {
+  369 |         this.credentials.aiResponseLanguage = language;
+  370 |         this.saveCredentials();
+  371 |         console.log(`[CredentialsManager] AI Response Language set to: ${language}`);
+  372 |     }
+  373 |     public setDefaultModel(model: string): void {
+  374 |         this.credentials.defaultModel = model;
+  375 |         this.saveCredentials();
+  376 |         console.log(`[CredentialsManager] Default Model set to: ${model}`);
+  377 |     }
+  378 | 
+  379 |     public setNativelyApiKey(key: string): void {
+  380 |         const trimmed = key.trim();
+  381 |         this.credentials.nativelyApiKey = trimmed || undefined;
+  382 | 
+  383 |         if (trimmed) {
+  384 |             // Auto-promote natively to default model unless user already chose a non-Gemini/Groq model
+  385 |             const current = this.credentials.defaultModel || '';
+  386 |             const isAutoDefault = !current
+  387 |                 || current.startsWith('gemini-')
+  388 |                 || current.startsWith('llama-')
+  389 |                 || current.startsWith('mixtral-')
+  390 |                 || current.startsWith('gemma-')
+  391 |                 || current === 'gemini'
+  392 |                 || current === 'llama';
+  393 |             if (isAutoDefault) {
+  394 |                 this.credentials.defaultModel = 'natively';
+  395 |                 console.log('[CredentialsManager] Auto-set default model to natively');
+  396 |             }
+  397 | 
+  398 |             // Auto-promote natively STT if still on 'none' or the default Google STT
+  399 |             if (!this.credentials.sttProvider || this.credentials.sttProvider === 'none' || this.credentials.sttProvider === 'google') {
+  400 |                 this.credentials.sttProvider = 'natively';
+  401 |                 console.log('[CredentialsManager] Auto-set STT provider to natively');
+  402 |             }
+  403 |         } else {
+  404 |             // Key cleared — revert natively-auto-set defaults back to safe fallbacks
+  405 |             if (this.credentials.defaultModel === 'natively') {
+  406 |                 this.credentials.defaultModel = 'gemini-3.1-flash-lite-preview';
+  407 |                 console.log('[CredentialsManager] Natively key cleared — reset default model to Gemini Flash');
+  408 |             }
+  409 |             if (this.credentials.sttProvider === 'natively') {
+  410 |                 this.credentials.sttProvider = 'none';
+  411 |                 console.log('[CredentialsManager] Natively key cleared — reset STT provider to none');
+  412 |             }
+  413 |         }
+  414 | 
+  415 |         this.saveCredentials();
+  416 |         console.log('[CredentialsManager] Natively API Key updated');
+  417 |     }
+  418 | 
+  419 |     public getPreferredModel(provider: 'gemini' | 'groq' | 'openai' | 'claude'): string | undefined {
+  420 |         const key = `${provider}PreferredModel` as keyof StoredCredentials;
+  421 |         return this.credentials[key] as string | undefined;
+  422 |     }
+  423 | 
+  424 |     public setPreferredModel(provider: 'gemini' | 'groq' | 'openai' | 'claude', modelId: string): void {
+  425 |         const key = `${provider}PreferredModel` as keyof StoredCredentials;
+  426 |         (this.credentials as any)[key] = modelId;
+  427 |         this.saveCredentials();
+  428 |         console.log(`[CredentialsManager] ${provider} preferred model set to: ${modelId}`);
+  429 |     }
+  430 | 
+  431 |     public saveCustomProvider(provider: CustomProvider): void {
+  432 |         if (!this.credentials.customProviders) {
+  433 |             this.credentials.customProviders = [];
+  434 |         }
+  435 |         // Check if exists, update if so
+  436 |         const index = this.credentials.customProviders.findIndex(p => p.id === provider.id);
+  437 |         if (index !== -1) {
+  438 |             this.credentials.customProviders[index] = provider;
+  439 |         } else {
+  440 |             this.credentials.customProviders.push(provider);
+  441 |         }
+  442 |         this.saveCredentials();
+  443 |         console.log(`[CredentialsManager] Custom Provider '${provider.name}' saved`);
+  444 |     }
+  445 | 
+  446 |     public deleteCustomProvider(id: string): void {
+  447 |         if (!this.credentials.customProviders) return;
+  448 |         this.credentials.customProviders = this.credentials.customProviders.filter(p => p.id !== id);
+  449 |         this.saveCredentials();
+  450 |         console.log(`[CredentialsManager] Custom Provider '${id}' deleted`);
+  451 |     }
+  452 | 
+  453 |     public getCurlProviders(): CurlProvider[] {
+  454 |         return this.credentials.curlProviders || [];
+  455 |     }
+  456 | 
+  457 |     public saveCurlProvider(provider: CurlProvider): void {
+  458 |         if (!this.credentials.curlProviders) {
+  459 |             this.credentials.curlProviders = [];
+  460 |         }
+  461 |         const index = this.credentials.curlProviders.findIndex(p => p.id === provider.id);
+  462 |         if (index !== -1) {
+  463 |             this.credentials.curlProviders[index] = provider;
+  464 |         } else {
+  465 |             this.credentials.curlProviders.push(provider);
+  466 |         }
+  467 |         this.saveCredentials();
+  468 |         console.log(`[CredentialsManager] Curl Provider '${provider.name}' saved`);
+  469 |     }
+  470 | 
+  471 |     public deleteCurlProvider(id: string): void {
+  472 |         if (!this.credentials.curlProviders) return;
+  473 |         this.credentials.curlProviders = this.credentials.curlProviders.filter(p => p.id !== id);
+  474 |         this.saveCredentials();
+  475 |         console.log(`[CredentialsManager] Curl Provider '${id}' deleted`);
+  476 |     }
+  477 | 
+  478 |     // ── Free Trial ─────────────────────────────────────────────
+  479 |     public getTrialToken(): string | undefined {
+  480 |         return this.credentials.trialToken;
+  481 |     }
+  482 | 
+  483 |     public getTrialExpiresAt(): string | undefined {
+  484 |         return this.credentials.trialExpiresAt;
+  485 |     }
+  486 | 
+  487 |     public getTrialStartedAt(): string | undefined {
+  488 |         return this.credentials.trialStartedAt;
+  489 |     }
+  490 | 
+  491 |     public getTrialClaimed(): boolean {
+  492 |         return this.credentials.trialClaimed === true;
+  493 |     }
+  494 | 
+  495 |     public setTrialToken(token: string, expiresAt: string, startedAt: string): void {
+  496 |         this.credentials.trialToken = token;
+  497 |         this.credentials.trialExpiresAt = expiresAt;
+  498 |         this.credentials.trialStartedAt = startedAt;
+  499 |         this.credentials.trialClaimed = true;
+  500 |         this.saveCredentials();
+  501 |         console.log('[CredentialsManager] Trial token stored, expires:', expiresAt);
+  502 |     }
+  503 | 
+  504 |     public clearTrialToken(): void {
+  505 |         delete this.credentials.trialToken;
+  506 |         delete this.credentials.trialExpiresAt;
+  507 |         delete this.credentials.trialStartedAt;
+  508 |         // trialClaimed intentionally NOT cleared — keeps start card hidden after token wipe
+  509 |         this.saveCredentials();
+  510 |         console.log('[CredentialsManager] Trial token cleared');
+  511 |     }
+  512 | 
+  513 |     public clearAll(): void {
+  514 |         this.scrubMemory();
+  515 |         if (fs.existsSync(CREDENTIALS_PATH)) {
+  516 |             fs.unlinkSync(CREDENTIALS_PATH);
+  517 |         }
+  518 |         const plaintextPath = CREDENTIALS_PATH + '.json';
+  519 |         if (fs.existsSync(plaintextPath)) {
+  520 |             fs.unlinkSync(plaintextPath);
+  521 |         }
+  522 |         console.log('[CredentialsManager] All credentials cleared');
+  523 |     }
+  524 | 
+  525 |     /**
+  526 |      * Scrub all API keys from memory to minimize exposure window.
+  527 |      * Called on app quit and credential clear.
+  528 |      */
+  529 |     public scrubMemory(): void {
+  530 |         // Overwrite each string field with empty before discarding
+  531 |         for (const key of Object.keys(this.credentials) as (keyof StoredCredentials)[]) {
+  532 |             const val = this.credentials[key];
+  533 |             if (typeof val === 'string') {
+  534 |                 (this.credentials as any)[key] = '';
+  535 |             }
+  536 |         }
+  537 |         this.credentials = {};
+  538 |         console.log('[CredentialsManager] Memory scrubbed');
+  539 |     }
+  540 | 
+  541 |     // =========================================================================
+  542 |     // Storage (Encrypted)
+  543 |     // =========================================================================
+  544 | 
+  545 |     private saveCredentials(): void {
+  546 |         try {
+  547 |             if (!safeStorage.isEncryptionAvailable()) {
+  548 |                 console.warn('[CredentialsManager] Encryption not available; credentials kept in memory only');
+  549 |                 return;
+  550 |             }
+  551 | 
+  552 |             const data = JSON.stringify(this.credentials);
+  553 |             const encrypted = safeStorage.encryptString(data);
+  554 |             const tmpEnc = CREDENTIALS_PATH + '.tmp';
+  555 |             fs.writeFileSync(tmpEnc, encrypted);
+  556 |             fs.renameSync(tmpEnc, CREDENTIALS_PATH);
+  557 |         } catch (error) {
+  558 |             console.error('[CredentialsManager] Failed to save credentials:', error);
+  559 |         }
+  560 |     }
+  561 | 
+  562 |     private loadCredentials(): void {
+  563 |         try {
+  564 |             // Try encrypted file first
+  565 |             if (fs.existsSync(CREDENTIALS_PATH)) {
+  566 |                 if (!safeStorage.isEncryptionAvailable()) {
+  567 |                     console.warn('[CredentialsManager] Encryption not available for load');
+  568 |                     return;
+  569 |                 }
+  570 | 
+  571 |                 const encrypted = fs.readFileSync(CREDENTIALS_PATH);
+  572 |                 const decrypted = safeStorage.decryptString(encrypted);
+  573 |                 try {
+  574 |                     const parsed = JSON.parse(decrypted);
+  575 |                     if (typeof parsed === 'object' && parsed !== null) {
+  576 |                         this.credentials = parsed;
+  577 |                         console.log('[CredentialsManager] Loaded encrypted credentials');
+  578 |                     } else {
+  579 |                         throw new Error('Decrypted credentials is not a valid object');
+  580 |                     }
+  581 |                 } catch (parseError) {
+  582 |                     console.error('[CredentialsManager] Failed to parse decrypted credentials — file may be corrupted. Starting fresh:', parseError);
+  583 |                     this.credentials = {};
+  584 |                 }
+  585 | 
+  586 |                 // Clean up any leftover plaintext fallback file to eliminate the data leak
+  587 |                 const plaintextPath = CREDENTIALS_PATH + '.json';
+  588 |                 if (fs.existsSync(plaintextPath)) {
+  589 |                     try {
+  590 |                         fs.unlinkSync(plaintextPath);
+  591 |                         console.log('[CredentialsManager] Removed stale plaintext credential file');
+  592 |                     } catch (cleanupErr) {
+  593 |                         console.warn('[CredentialsManager] Could not remove stale plaintext file:', cleanupErr);
+  594 |                     }
+  595 |                 }
+  596 |                 return;
+  597 |             }
+  598 | 
+  599 |             const plaintextPath = CREDENTIALS_PATH + '.json';
+  600 |             if (fs.existsSync(plaintextPath)) {
+  601 |                 try {
+  602 |                     fs.unlinkSync(plaintextPath);
+  603 |                     console.log('[CredentialsManager] Removed plaintext credential file');
+  604 |                 } catch (cleanupErr) {
+  605 |                     console.warn('[CredentialsManager] Could not remove plaintext credential file:', cleanupErr);
+  606 |                 }
+  607 |             }
+  608 | 
+  609 |             console.log('[CredentialsManager] No stored credentials found');
+  610 |         } catch (error) {
+  611 |             console.error('[CredentialsManager] Failed to load credentials:', error);
+  612 |             this.credentials = {};
+  613 |         }
+  614 |     }
+  615 | }
+
+===== FILE: electron/services/ErrorNotificationService.ts | total lines: 341 =====
+    1 | /**
+    2 |  * Error Notification Service
+    3 |  * Displays user-friendly error notifications in the Electron app
+    4 |  */
+    5 | 
+    6 | import { BrowserWindow } from 'electron';
+    7 | import * as path from 'path';
+    8 | 
+    9 | export interface ErrorNotification {
+   10 |   id: string;
+   11 |   title: string;
+   12 |   message: string;
+   13 |   severity: 'info' | 'warning' | 'error' | 'critical';
+   14 |   actions: Array<{
+   15 |     label: string;
+   16 |     action: string;
+   17 |     primary?: boolean;
+   18 |   }>;
+   19 |   context?: Record<string, any>;
+   20 |   autoHideMs?: number;
+   21 | }
+   22 | 
+   23 | export class ErrorNotificationService {
+   24 |   private notifications: ErrorNotification[] = [];
+   25 |   private notificationWindow: BrowserWindow | null = null;
+   26 |   private isProcessing = false;
+   27 |   private maxConcurrent = 3;
+   28 | 
+   29 |   constructor() {
+   30 |     this.setupIPC();
+   31 |   }
+   32 | 
+   33 |   private setupIPC(): void {
+   34 |     // Handle notification actions from renderer
+   35 |     if (typeof window !== 'undefined' && (window as any).electronAPI) {
+   36 |       // Renderer-side IPC handling would be set up in preload script
+   37 |     }
+   38 |   }
+   39 | 
+   40 |   async show(notification: ErrorNotification): Promise<void> {
+   41 |     // Add to queue
+   42 |     this.notifications.push(notification);
+   43 | 
+   44 |     // Process queue
+   45 |     await this.processQueue();
+   46 |   }
+   47 | 
+   48 |   private async processQueue(): Promise<void> {
+   49 |     if (this.isProcessing || this.notifications.length === 0) {
+   50 |       return;
+   51 |     }
+   52 | 
+   53 |     this.isProcessing = true;
+   54 | 
+   55 |     while (this.notifications.length > 0) {
+   56 |       const notification = this.notifications.shift()!;
+   57 |       await this.displayNotification(notification);
+   58 |     }
+   59 | 
+   60 |     this.isProcessing = false;
+   61 |   }
+   62 | 
+   63 |   private async displayNotification(notification: ErrorNotification): Promise<void> {
+   64 |     return new Promise((resolve) => {
+   65 |       // Create notification window if needed
+   66 |       if (!this.notificationWindow || this.notificationWindow.isDestroyed()) {
+   67 |         this.notificationWindow = this.createNotificationWindow();
+   68 |       }
+   69 | 
+   70 |       // Send notification to window
+   71 |       this.notificationWindow.webContents.send('show-notification', notification);
+   72 | 
+   73 |       // Show window
+   74 |       this.notificationWindow.show();
+   75 | 
+   76 |       // Auto-hide based on severity
+   77 |       const autoHideMs = notification.autoHideMs || this.getAutoHideDuration(notification.severity);
+   78 |       setTimeout(() => {
+   79 |         if (this.notificationWindow && !this.notificationWindow.isDestroyed()) {
+   80 |           this.notificationWindow.hide();
+   81 |         }
+   82 |         resolve();
+   83 |       }, autoHideMs);
+   84 | 
+   85 |       // Handle window close
+   86 |       this.notificationWindow.once('hide', () => {
+   87 |         resolve();
+   88 |       });
+   89 |     });
+   90 |   }
+   91 | 
+   92 |   private createNotificationWindow(): BrowserWindow {
+   93 |     const { BrowserWindow } = require('electron');
+   94 | 
+   95 |     const window = new BrowserWindow({
+   96 |       width: 420,
+   97 |       height: 220,
+   98 |       show: false,
+   99 |       frame: false,
+  100 |       transparent: true,
+  101 |       alwaysOnTop: true,
+  102 |       skipTaskbar: true,
+  103 |       resizable: false,
+  104 |       movable: false,
+  105 |       webPreferences: {
+  106 |         nodeIntegration: false,
+  107 |         contextIsolation: true,
+  108 |         preload: path.join(__dirname, 'preload', 'notification-preload.js'),
+  109 |       },
+  110 |     });
+  111 | 
+  112 |     // Load notification HTML
+  113 |     window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(this.getNotificationHTML())}`);
+  114 | 
+  115 |     // Handle window events
+  116 |     window.on('closed', () => {
+  117 |       this.notificationWindow = null;
+  118 |     });
+  119 | 
+  120 |     return window;
+  121 |   }
+  122 | 
+  123 |   private getNotificationHTML(): string {
+  124 |     return `
+  125 | <!DOCTYPE html>
+  126 | <html>
+  127 | <head>
+  128 |   <style>
+  129 |     * {
+  130 |       margin: 0;
+  131 |       padding: 0;
+  132 |       box-sizing: border-box;
+  133 |     }
+  134 |     body {
+  135 |       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  136 |       background: rgba(31, 41, 55, 0.95);
+  137 |       backdrop-filter: blur(10px);
+  138 |       border-radius: 12px;
+  139 |       border: 1px solid rgba(59, 130, 246, 0.3);
+  140 |       box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+  141 |       overflow: hidden;
+  142 |     }
+  143 |     .notification {
+  144 |       padding: 16px;
+  145 |       color: #f9fafb;
+  146 |     }
+  147 |     .header {
+  148 |       display: flex;
+  149 |       align-items: center;
+  150 |       margin-bottom: 12px;
+  151 |     }
+  152 |     .icon {
+  153 |       width: 32px;
+  154 |       height: 32px;
+  155 |       border-radius: 50%;
+  156 |       display: flex;
+  157 |       align-items: center;
+  158 |       justify-content: center;
+  159 |       font-size: 16px;
+  160 |       margin-right: 12px;
+  161 |       flex-shrink: 0;
+  162 |     }
+  163 |     .icon.critical { background: #dc2626; }
+  164 |     .icon.error { background: #ef4444; }
+  165 |     .icon.warning { background: #f59e0b; }
+  166 |     .icon.info { background: #3b82f6; }
+  167 |     .title {
+  168 |       font-size: 14px;
+  169 |       font-weight: 600;
+  170 |       color: #f9fafb;
+  171 |     }
+  172 |     .message {
+  173 |       font-size: 13px;
+  174 |       line-height: 1.5;
+  175 |       color: #d1d5db;
+  176 |       margin-bottom: 16px;
+  177 |     }
+  178 |     .actions {
+  179 |       display: flex;
+  180 |       gap: 8px;
+  181 |       flex-wrap: wrap;
+  182 |     }
+  183 |     .btn {
+  184 |       padding: 8px 16px;
+  185 |       border: none;
+  186 |       border-radius: 6px;
+  187 |       font-size: 12px;
+  188 |       font-weight: 500;
+  189 |       cursor: pointer;
+  190 |       transition: all 0.15s ease;
+  191 |     }
+  192 |     .btn.primary {
+  193 |       background: #3b82f6;
+  194 |       color: white;
+  195 |     }
+  196 |     .btn.primary:hover { background: #2563eb; }
+  197 |     .btn.secondary {
+  198 |       background: #374151;
+  199 |       color: #f9fafb;
+  200 |       border: 1px solid #4b5563;
+  201 |     }
+  202 |     .btn.secondary:hover { background: #4b5563; }
+  203 |     .btn.danger {
+  204 |       background: #dc2626;
+  205 |       color: white;
+  206 |     }
+  207 |     .btn.danger:hover { background: #b91c1c; }
+  208 |     .severity-badge {
+  209 |       font-size: 10px;
+  210 |       font-weight: 600;
+  211 |       text-transform: uppercase;
+  212 |       padding: 2px 8px;
+  213 |       border-radius: 4px;
+  214 |       margin-left: auto;
+  215 |     }
+  216 |     .severity-badge.critical { background: #dc2626; }
+  217 |     .severity-badge.error { background: #ef4444; }
+  218 |     .severity-badge.warning { background: #f59e0b; }
+  219 |     .severity-badge.info { background: #3b82f6; }
+  220 |   </style>
+  221 | </head>
+  222 | <body>
+  223 |   <div class="notification" id="notification">
+  224 |     <div class="header">
+  225 |       <div class="icon" id="icon">!</div>
+  226 |       <div class="title" id="title">Error</div>
+  227 |       <span class="severity-badge" id="severityBadge">ERROR</span>
+  228 |     </div>
+  229 |     <div class="message" id="message">An error occurred</div>
+  230 |     <div class="actions" id="actions"></div>
+  231 |   </div>
+  232 |   <script>
+  233 |     const { ipcRenderer } = require('electron');
+  234 |     
+  235 |     // Listen for notification data
+  236 |     ipcRenderer.on('show-notification', (event, notification) => {
+  237 |       document.getElementById('title').textContent = notification.title;
+  238 |       document.getElementById('message').textContent = notification.message;
+  239 |       
+  240 |       const icon = document.getElementById('icon');
+  241 |       icon.textContent = getIconForSeverity(notification.severity);
+  242 |       icon.className = 'icon ' + notification.severity;
+  243 |       
+  244 |       const badge = document.getElementById('severityBadge');
+  245 |       badge.textContent = notification.severity.toUpperCase();
+  246 |       badge.className = 'severity-badge ' + notification.severity;
+  247 |       
+  248 |       const actionsContainer = document.getElementById('actions');
+  249 |       actionsContainer.innerHTML = '';
+  250 |       
+  251 |       notification.actions.forEach((action, index) => {
+  252 |         const btn = document.createElement('button');
+  253 |         btn.className = 'btn ' + (action.primary ? 'primary' : 'secondary');
+  254 |         if (action.action === 'restart') btn.classList.add('danger');
+  255 |         btn.textContent = action.label;
+  256 |         btn.onclick = () => {
+  257 |           ipcRenderer.send('notification-action', notification.id, action.action);
+  258 |         };
+  259 |         actionsContainer.appendChild(btn);
+  260 |       });
+  261 |     });
+  262 |     
+  263 |     function getIconForSeverity(severity) {
+  264 |       switch (severity) {
+  265 |         case 'critical': return '✕';
+  266 |         case 'error': return '⚠';
+  267 |         case 'warning': return '⚡';
+  268 |         case 'info': return 'ℹ';
+  269 |         default: return '!';
+  270 |       }
+  271 |     }
+  272 |   </script>
+  273 | </body>
+  274 | </html>
+  275 |     `;
+  276 |   }
+  277 | 
+  278 |   private getIconForSeverity(severity: string): string {
+  279 |     switch (severity) {
+  280 |       case 'critical': return '✕';
+  281 |       case 'error': return '⚠';
+  282 |       case 'warning': return '⚡';
+  283 |       case 'info': return 'ℹ';
+  284 |       default: return '!';
+  285 |     }
+  286 |   }
+  287 | 
+  288 |   private getAutoHideDuration(severity: string): number {
+  289 |     switch (severity) {
+  290 |       case 'critical': return 30000; // 30 seconds
+  291 |       case 'error': return 15000;    // 15 seconds
+  292 |       case 'warning': return 10000;  // 10 seconds
+  293 |       default: return 5000;          // 5 seconds
+  294 |     }
+  295 |   }
+  296 | 
+  297 |   // IPC handler for notification actions
+  298 |   handleAction(notificationId: string, action: string): void {
+  299 |     console.log(`Notification action: ${action} for ${notificationId}`);
+  300 | 
+  301 |     switch (action) {
+  302 |       case 'restart':
+  303 |         // Trigger app restart
+  304 |         const { app } = require('electron');
+  305 |         app.relaunch();
+  306 |         app.exit(0);
+  307 |         break;
+  308 |       case 'copy_error':
+  309 |         // Copy error details to clipboard
+  310 |         const { clipboard } = require('electron');
+  311 |         const notification = this.notifications.find(n => n.id === notificationId);
+  312 |         if (notification) {
+  313 |           clipboard.writeText(JSON.stringify(notification, null, 2));
+  314 |         }
+  315 |         break;
+  316 |       case 'report_issue':
+  317 |         // Open issue reporting URL
+  318 |         const { shell } = require('electron');
+  319 |         shell.openExternal('https://github.com/Natively-AI-assistant/natively-cluely-ai-assistant/issues/new');
+  320 |         break;
+  321 |       case 'dismiss':
+  322 |         // Just dismiss - window will auto-hide
+  323 |         break;
+  324 |     }
+  325 |   }
+  326 | }
+  327 | 
+  328 | // Singleton instance
+  329 | let errorNotificationServiceInstance: ErrorNotificationService | null = null;
+  330 | 
+  331 | export function getErrorNotificationService(): ErrorNotificationService {
+  332 |   if (!errorNotificationServiceInstance) {
+  333 |     errorNotificationServiceInstance = new ErrorNotificationService();
+  334 |   }
+  335 |   return errorNotificationServiceInstance;
+  336 | }
+  337 | 
+  338 | export function initializeErrorNotificationService(): ErrorNotificationService {
+  339 |   errorNotificationServiceInstance = new ErrorNotificationService();
+  340 |   return errorNotificationServiceInstance;
+  341 | }
+
+===== FILE: electron/services/ImeDetector.ts | total lines: 80 =====
+    1 | import { execFileSync } from 'child_process';
+    2 | 
+    3 | /**
+    4 |  * macOS-only: detect whether the user has a composition-based Input Method
+    5 |  * Editor (IME) enabled, or one is currently selected.
+    6 |  *
+    7 |  * Why this exists:
+    8 |  *   The CGEventTap-based stealth typing path captures keystrokes at the OS
+    9 |  *   event-pipeline level — BEFORE the macOS Text Input System (TIS) routes
+   10 |  *   them through the active input method. `CGEventKeyboardGetUnicodeString`
+   11 |  *   honours the keyboard layout (US, AZERTY, dead keys), but it does NOT
+   12 |  *   honour composition: pressing "z" with Simplified Pinyin selected still
+   13 |  *   returns the literal "z", because pinyin composition happens at the
+   14 |  *   NSTextInputClient layer one level above the tap. Auto-engaging the tap
+   15 |  *   when the user clicks the chat input therefore breaks every CJK / IME
+   16 |  *   user — they can only type Latin characters into the chat box.
+   17 |  *
+   18 |  * Cheap fallback: if any IME is present in the user's enabled input sources,
+   19 |  * we skip auto-engaging the tap on click. The explicit activation hotkey
+   20 |  * still works for users who deliberately opt into stealth typing.
+   21 |  *
+   22 |  * Detection mechanism:
+   23 |  *   `defaults read com.apple.HIToolbox` returns the user's HIToolbox prefs.
+   24 |  *   Each enabled input source carries `InputSourceKind` and `KeyboardLayout
+   25 |  *   Name` keys; IMEs (Pinyin, Hangul, Kanji, Anthy, etc.) carry
+   26 |  *   `InputSourceKind = "Keyboard Input Method"` and an ID prefixed with
+   27 |  *   `com.apple.inputmethod.`. Plain layouts use `com.apple.keylayout.`.
+   28 |  *
+   29 |  *   We shell out once at startup (and on demand) and cache the boolean.
+   30 |  *   `defaults` is a built-in macOS CLI; cost is ~10–30 ms per call.
+   31 |  */
+   32 | 
+   33 | let cached: boolean | null = null;
+   34 | 
+   35 | function probeOnce(): boolean {
+   36 |     try {
+   37 |         const raw = execFileSync(
+   38 |             'defaults',
+   39 |             ['read', 'com.apple.HIToolbox'],
+   40 |             { encoding: 'utf8', timeout: 1500 },
+   41 |         );
+   42 |         // The dump contains every enabled input source plus the currently
+   43 |         // selected one. Either of these signals an IME is in play.
+   44 |         if (/InputSourceKind\s*=\s*"?Keyboard Input Method"?/i.test(raw)) {
+   45 |             return true;
+   46 |         }
+   47 |         if (/com\.apple\.inputmethod\./i.test(raw)) {
+   48 |             return true;
+   49 |         }
+   50 |         return false;
+   51 |     } catch {
+   52 |         // `defaults` missing, prefs unreadable, timeout — fail open so we
+   53 |         // never silently break stealth typing for users on a standard ASCII
+   54 |         // layout. If the probe is unreliable, IME users still have the
+   55 |         // hotkey path as an escape hatch.
+   56 |         return false;
+   57 |     }
+   58 | }
+   59 | 
+   60 | /**
+   61 |  * True when the stealth tap is safe to auto-engage (click-to-type). False
+   62 |  * when an IME is enabled and would be broken by tap interception.
+   63 |  *
+   64 |  * Non-macOS: always true — there is no CGEventTap on those platforms, and
+   65 |  * the Windows stealth focus path is independent of this gating.
+   66 |  */
+   67 | export function shouldAutoEngageStealthTap(): boolean {
+   68 |     if (process.platform !== 'darwin') return true;
+   69 |     if (cached === null) cached = !probeOnce();
+   70 |     return cached;
+   71 | }
+   72 | 
+   73 | /**
+   74 |  * Force a re-read. Call when the user is likely to have changed their input
+   75 |  * sources (e.g., from Settings, after a system input-source change event).
+   76 |  * Cheap; no harm in calling occasionally.
+   77 |  */
+   78 | export function refreshImeDetection(): void {
+   79 |     cached = null;
+   80 | }
+
+===== FILE: electron/services/InstallPingManager.ts | total lines: 182 =====
+    1 | /**
+    2 |  * ================================================================================
+    3 |  * InstallPingManager - Anonymous Install Counter
+    4 |  * ================================================================================
+    5 |  *
+    6 |  * PURPOSE:
+    7 |  * This module sends a ONE-TIME anonymous ping when the app is first installed.
+    8 |  * It exists solely to estimate total install counts for the open-source project.
+    9 |  *
+   10 |  * WHAT IS SENT (exactly):
+   11 |  * - "app": "natively" (hardcoded app identifier)
+   12 |  * - "install_id": A random UUID generated once per install (NOT tied to user/hardware)
+   13 |  * - "version": The app version from package.json
+   14 |  * - "platform": "darwin" | "win32" | "linux"
+   15 |  *
+   16 |  * WHAT IS EXPLICITLY NOT COLLECTED:
+   17 |  * ❌ IP addresses (not stored by this code - backend must also not store)
+   18 |  * ❌ Hardware fingerprints
+   19 |  * ❌ User accounts or login info
+   20 |  * ❌ Usage analytics or behavior tracking
+   21 |  * ❌ Session information
+   22 |  * ❌ Any repeated pings (fires exactly once per install)
+   23 |  * ❌ Timestamps or timezone data
+   24 |  *
+   25 |  * PRIVACY GUARANTEES:
+   26 |  * - The install_id is a random UUID with no correlation to hardware or identity
+   27 |  * - Once sent, the ping is never repeated (controlled by local flag file)
+   28 |  * - If the ping fails, it fails silently - no aggressive retries
+   29 |  * - This code is fully auditable and easy to remove if unwanted
+   30 |  *
+   31 |  * This is NOT analytics. This is NOT telemetry. This is a simple install counter.
+   32 |  * ================================================================================
+   33 |  */
+   34 | 
+   35 | import { app } from 'electron';
+   36 | import fs from 'fs';
+   37 | import path from 'path';
+   38 | import { v4 as uuidv4 } from 'uuid';
+   39 | 
+   40 | // ============================================================================
+   41 | // Configuration
+   42 | // ============================================================================
+   43 | 
+   44 | /**
+   45 |  * Anonymous install ping endpoint.
+   46 |  * Replace this URL with your actual Cloudflare Worker endpoint.
+   47 |  */
+   48 | const INSTALL_PING_URL = 'https://divine-sun-927d.natively.workers.dev';
+   49 | 
+   50 | // Local storage paths (inside user data directory)
+   51 | const INSTALL_ID_PATH = path.join(app.getPath('userData'), 'install_id.txt');
+   52 | const INSTALL_PING_SENT_PATH = path.join(app.getPath('userData'), 'install_ping_sent.txt');
+   53 | 
+   54 | // ============================================================================
+   55 | // Helper Functions
+   56 | // ============================================================================
+   57 | 
+   58 | /**
+   59 |  * Get or create a persistent anonymous install ID.
+   60 |  * This ID is a random UUID with no connection to hardware or user identity.
+   61 |  * Once created, it never changes.
+   62 |  */
+   63 | export function getOrCreateInstallId(): string {
+   64 |     try {
+   65 |         // Check if install ID already exists
+   66 |         if (fs.existsSync(INSTALL_ID_PATH)) {
+   67 |             const existingId = fs.readFileSync(INSTALL_ID_PATH, 'utf-8').trim();
+   68 |             if (existingId && existingId.length > 0) {
+   69 |                 return existingId;
+   70 |             }
+   71 |         }
+   72 | 
+   73 |         // Generate new UUID
+   74 |         const newId = uuidv4();
+   75 |         fs.writeFileSync(INSTALL_ID_PATH, newId, 'utf-8');
+   76 |         console.log('[InstallPingManager] Generated new install ID');
+   77 |         return newId;
+   78 |     } catch (error) {
+   79 |         console.error('[InstallPingManager] Error managing install ID:', error);
+   80 |         // Return a temporary ID if we can't persist (ping may repeat, but that's fine)
+   81 |         return uuidv4();
+   82 |     }
+   83 | }
+   84 | 
+   85 | /**
+   86 |  * Check if the install ping has already been sent.
+   87 |  */
+   88 | function hasInstallPingBeenSent(): boolean {
+   89 |     try {
+   90 |         if (fs.existsSync(INSTALL_PING_SENT_PATH)) {
+   91 |             const value = fs.readFileSync(INSTALL_PING_SENT_PATH, 'utf-8').trim();
+   92 |             return value === 'true';
+   93 |         }
+   94 |         return false;
+   95 |     } catch {
+   96 |         return false;
+   97 |     }
+   98 | }
+   99 | 
+  100 | /**
+  101 |  * Mark the install ping as sent.
+  102 |  */
+  103 | function markInstallPingSent(): void {
+  104 |     try {
+  105 |         fs.writeFileSync(INSTALL_PING_SENT_PATH, 'true', 'utf-8');
+  106 |         console.log('[InstallPingManager] Install ping marked as sent');
+  107 |     } catch (error) {
+  108 |         console.error('[InstallPingManager] Error marking ping as sent:', error);
+  109 |     }
+  110 | }
+  111 | 
+  112 | // ============================================================================
+  113 | // Main Export
+  114 | // ============================================================================
+  115 | 
+  116 | /**
+  117 |  * Send a one-time anonymous install ping.
+  118 |  *
+  119 |  * This function:
+  120 |  * - Checks if a ping has already been sent (exits early if so)
+  121 |  * - Sends a minimal, anonymous payload to the configured endpoint
+  122 |  * - Marks the ping as sent to prevent future pings
+  123 |  * - Never blocks app startup
+  124 |  * - Fails silently on any error
+  125 |  */
+  126 | export async function sendAnonymousInstallPing(): Promise<void> {
+  127 |     try {
+  128 |         // Early exit if ping already sent
+  129 |         if (hasInstallPingBeenSent()) {
+  130 |             console.log('[InstallPingManager] Install ping already sent, skipping');
+  131 |             return;
+  132 |         }
+  133 | 
+  134 |         const installId = getOrCreateInstallId();
+  135 |         const version = app.getVersion();
+  136 |         const platform = process.platform; // 'darwin' | 'win32' | 'linux'
+  137 | 
+  138 |         const payload = {
+  139 |             app: 'natively',
+  140 |             install_id: installId,
+  141 |             version: version,
+  142 |             platform: platform
+  143 |         };
+  144 | 
+  145 |         console.log('[InstallPingManager] Sending anonymous install ping...');
+  146 | 
+  147 |         // Non-blocking fetch with timeout
+  148 |         const controller = new AbortController();
+  149 |         const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 second timeout
+  150 | 
+  151 |         const response = await fetch(INSTALL_PING_URL, {
+  152 |             method: 'POST',
+  153 |             headers: {
+  154 |                 'Content-Type': 'application/json',
+  155 |             },
+  156 |             body: JSON.stringify(payload),
+  157 |             signal: controller.signal
+  158 |         });
+  159 | 
+  160 |         clearTimeout(timeoutId);
+  161 | 
+  162 |         if (response.ok) {
+  163 |             markInstallPingSent();
+  164 |             console.log('[InstallPingManager] Install ping sent successfully');
+  165 |         } else {
+  166 |             // Don't mark as sent on failure - will retry on next launch
+  167 |             console.log(`[InstallPingManager] Install ping failed with status: ${response.status}`);
+  168 |         }
+  169 |     } catch (error) {
+  170 |         // Silently fail - this is non-critical functionality
+  171 |         // Common reasons: no network, endpoint doesn't exist yet, timeout
+  172 |         console.log('[InstallPingManager] Install ping failed (silent):', error instanceof Error ? error.message : 'Unknown error');
+  173 |     }
+  174 | }
+  175 | 
+  176 | /**
+  177 |  * Namespace export for compatibility with require() pattern
+  178 |  */
+  179 | export const InstallPingManager = {
+  180 |     getOrCreateInstallId,
+  181 |     sendAnonymousInstallPing
+  182 | };
+
