@@ -1,0 +1,1025 @@
+===== FILE: dist-electron/electron/services/ErrorNotificationService.js | total lines: 330 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/ErrorNotificationService.ts
+   30 | var ErrorNotificationService_exports = {};
+   31 | __export(ErrorNotificationService_exports, {
+   32 |   ErrorNotificationService: () => ErrorNotificationService,
+   33 |   getErrorNotificationService: () => getErrorNotificationService,
+   34 |   initializeErrorNotificationService: () => initializeErrorNotificationService
+   35 | });
+   36 | module.exports = __toCommonJS(ErrorNotificationService_exports);
+   37 | var path = __toESM(require("path"));
+   38 | var ErrorNotificationService = class {
+   39 |   notifications = [];
+   40 |   notificationWindow = null;
+   41 |   isProcessing = false;
+   42 |   maxConcurrent = 3;
+   43 |   constructor() {
+   44 |     this.setupIPC();
+   45 |   }
+   46 |   setupIPC() {
+   47 |     if (typeof window !== "undefined" && window.electronAPI) {
+   48 |     }
+   49 |   }
+   50 |   async show(notification) {
+   51 |     this.notifications.push(notification);
+   52 |     await this.processQueue();
+   53 |   }
+   54 |   async processQueue() {
+   55 |     if (this.isProcessing || this.notifications.length === 0) {
+   56 |       return;
+   57 |     }
+   58 |     this.isProcessing = true;
+   59 |     while (this.notifications.length > 0) {
+   60 |       const notification = this.notifications.shift();
+   61 |       await this.displayNotification(notification);
+   62 |     }
+   63 |     this.isProcessing = false;
+   64 |   }
+   65 |   async displayNotification(notification) {
+   66 |     return new Promise((resolve) => {
+   67 |       if (!this.notificationWindow || this.notificationWindow.isDestroyed()) {
+   68 |         this.notificationWindow = this.createNotificationWindow();
+   69 |       }
+   70 |       this.notificationWindow.webContents.send("show-notification", notification);
+   71 |       this.notificationWindow.show();
+   72 |       const autoHideMs = notification.autoHideMs || this.getAutoHideDuration(notification.severity);
+   73 |       setTimeout(() => {
+   74 |         if (this.notificationWindow && !this.notificationWindow.isDestroyed()) {
+   75 |           this.notificationWindow.hide();
+   76 |         }
+   77 |         resolve();
+   78 |       }, autoHideMs);
+   79 |       this.notificationWindow.once("hide", () => {
+   80 |         resolve();
+   81 |       });
+   82 |     });
+   83 |   }
+   84 |   createNotificationWindow() {
+   85 |     const { BrowserWindow } = require("electron");
+   86 |     const window2 = new BrowserWindow({
+   87 |       width: 420,
+   88 |       height: 220,
+   89 |       show: false,
+   90 |       frame: false,
+   91 |       transparent: true,
+   92 |       alwaysOnTop: true,
+   93 |       skipTaskbar: true,
+   94 |       resizable: false,
+   95 |       movable: false,
+   96 |       webPreferences: {
+   97 |         nodeIntegration: false,
+   98 |         contextIsolation: true,
+   99 |         preload: path.join(__dirname, "preload", "notification-preload.js")
+  100 |       }
+  101 |     });
+  102 |     window2.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(this.getNotificationHTML())}`);
+  103 |     window2.on("closed", () => {
+  104 |       this.notificationWindow = null;
+  105 |     });
+  106 |     return window2;
+  107 |   }
+  108 |   getNotificationHTML() {
+  109 |     return `
+  110 | <!DOCTYPE html>
+  111 | <html>
+  112 | <head>
+  113 |   <style>
+  114 |     * {
+  115 |       margin: 0;
+  116 |       padding: 0;
+  117 |       box-sizing: border-box;
+  118 |     }
+  119 |     body {
+  120 |       font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  121 |       background: rgba(31, 41, 55, 0.95);
+  122 |       backdrop-filter: blur(10px);
+  123 |       border-radius: 12px;
+  124 |       border: 1px solid rgba(59, 130, 246, 0.3);
+  125 |       box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.1), 0 10px 10px -5px rgba(0, 0, 0, 0.04);
+  126 |       overflow: hidden;
+  127 |     }
+  128 |     .notification {
+  129 |       padding: 16px;
+  130 |       color: #f9fafb;
+  131 |     }
+  132 |     .header {
+  133 |       display: flex;
+  134 |       align-items: center;
+  135 |       margin-bottom: 12px;
+  136 |     }
+  137 |     .icon {
+  138 |       width: 32px;
+  139 |       height: 32px;
+  140 |       border-radius: 50%;
+  141 |       display: flex;
+  142 |       align-items: center;
+  143 |       justify-content: center;
+  144 |       font-size: 16px;
+  145 |       margin-right: 12px;
+  146 |       flex-shrink: 0;
+  147 |     }
+  148 |     .icon.critical { background: #dc2626; }
+  149 |     .icon.error { background: #ef4444; }
+  150 |     .icon.warning { background: #f59e0b; }
+  151 |     .icon.info { background: #3b82f6; }
+  152 |     .title {
+  153 |       font-size: 14px;
+  154 |       font-weight: 600;
+  155 |       color: #f9fafb;
+  156 |     }
+  157 |     .message {
+  158 |       font-size: 13px;
+  159 |       line-height: 1.5;
+  160 |       color: #d1d5db;
+  161 |       margin-bottom: 16px;
+  162 |     }
+  163 |     .actions {
+  164 |       display: flex;
+  165 |       gap: 8px;
+  166 |       flex-wrap: wrap;
+  167 |     }
+  168 |     .btn {
+  169 |       padding: 8px 16px;
+  170 |       border: none;
+  171 |       border-radius: 6px;
+  172 |       font-size: 12px;
+  173 |       font-weight: 500;
+  174 |       cursor: pointer;
+  175 |       transition: all 0.15s ease;
+  176 |     }
+  177 |     .btn.primary {
+  178 |       background: #3b82f6;
+  179 |       color: white;
+  180 |     }
+  181 |     .btn.primary:hover { background: #2563eb; }
+  182 |     .btn.secondary {
+  183 |       background: #374151;
+  184 |       color: #f9fafb;
+  185 |       border: 1px solid #4b5563;
+  186 |     }
+  187 |     .btn.secondary:hover { background: #4b5563; }
+  188 |     .btn.danger {
+  189 |       background: #dc2626;
+  190 |       color: white;
+  191 |     }
+  192 |     .btn.danger:hover { background: #b91c1c; }
+  193 |     .severity-badge {
+  194 |       font-size: 10px;
+  195 |       font-weight: 600;
+  196 |       text-transform: uppercase;
+  197 |       padding: 2px 8px;
+  198 |       border-radius: 4px;
+  199 |       margin-left: auto;
+  200 |     }
+  201 |     .severity-badge.critical { background: #dc2626; }
+  202 |     .severity-badge.error { background: #ef4444; }
+  203 |     .severity-badge.warning { background: #f59e0b; }
+  204 |     .severity-badge.info { background: #3b82f6; }
+  205 |   </style>
+  206 | </head>
+  207 | <body>
+  208 |   <div class="notification" id="notification">
+  209 |     <div class="header">
+  210 |       <div class="icon" id="icon">!</div>
+  211 |       <div class="title" id="title">Error</div>
+  212 |       <span class="severity-badge" id="severityBadge">ERROR</span>
+  213 |     </div>
+  214 |     <div class="message" id="message">An error occurred</div>
+  215 |     <div class="actions" id="actions"></div>
+  216 |   </div>
+  217 |   <script>
+  218 |     const { ipcRenderer } = require('electron');
+  219 |     
+  220 |     // Listen for notification data
+  221 |     ipcRenderer.on('show-notification', (event, notification) => {
+  222 |       document.getElementById('title').textContent = notification.title;
+  223 |       document.getElementById('message').textContent = notification.message;
+  224 |       
+  225 |       const icon = document.getElementById('icon');
+  226 |       icon.textContent = getIconForSeverity(notification.severity);
+  227 |       icon.className = 'icon ' + notification.severity;
+  228 |       
+  229 |       const badge = document.getElementById('severityBadge');
+  230 |       badge.textContent = notification.severity.toUpperCase();
+  231 |       badge.className = 'severity-badge ' + notification.severity;
+  232 |       
+  233 |       const actionsContainer = document.getElementById('actions');
+  234 |       actionsContainer.innerHTML = '';
+  235 |       
+  236 |       notification.actions.forEach((action, index) => {
+  237 |         const btn = document.createElement('button');
+  238 |         btn.className = 'btn ' + (action.primary ? 'primary' : 'secondary');
+  239 |         if (action.action === 'restart') btn.classList.add('danger');
+  240 |         btn.textContent = action.label;
+  241 |         btn.onclick = () => {
+  242 |           ipcRenderer.send('notification-action', notification.id, action.action);
+  243 |         };
+  244 |         actionsContainer.appendChild(btn);
+  245 |       });
+  246 |     });
+  247 |     
+  248 |     function getIconForSeverity(severity) {
+  249 |       switch (severity) {
+  250 |         case 'critical': return '\u2715';
+  251 |         case 'error': return '\u26A0';
+  252 |         case 'warning': return '\u26A1';
+  253 |         case 'info': return '\u2139';
+  254 |         default: return '!';
+  255 |       }
+  256 |     }
+  257 |   </script>
+  258 | </body>
+  259 | </html>
+  260 |     `;
+  261 |   }
+  262 |   getIconForSeverity(severity) {
+  263 |     switch (severity) {
+  264 |       case "critical":
+  265 |         return "\u2715";
+  266 |       case "error":
+  267 |         return "\u26A0";
+  268 |       case "warning":
+  269 |         return "\u26A1";
+  270 |       case "info":
+  271 |         return "\u2139";
+  272 |       default:
+  273 |         return "!";
+  274 |     }
+  275 |   }
+  276 |   getAutoHideDuration(severity) {
+  277 |     switch (severity) {
+  278 |       case "critical":
+  279 |         return 3e4;
+  280 |       case "error":
+  281 |         return 15e3;
+  282 |       case "warning":
+  283 |         return 1e4;
+  284 |       default:
+  285 |         return 5e3;
+  286 |     }
+  287 |   }
+  288 |   // IPC handler for notification actions
+  289 |   handleAction(notificationId, action) {
+  290 |     console.log(`Notification action: ${action} for ${notificationId}`);
+  291 |     switch (action) {
+  292 |       case "restart":
+  293 |         const { app } = require("electron");
+  294 |         app.relaunch();
+  295 |         app.exit(0);
+  296 |         break;
+  297 |       case "copy_error":
+  298 |         const { clipboard } = require("electron");
+  299 |         const notification = this.notifications.find((n) => n.id === notificationId);
+  300 |         if (notification) {
+  301 |           clipboard.writeText(JSON.stringify(notification, null, 2));
+  302 |         }
+  303 |         break;
+  304 |       case "report_issue":
+  305 |         const { shell } = require("electron");
+  306 |         shell.openExternal("https://github.com/Natively-AI-assistant/natively-cluely-ai-assistant/issues/new");
+  307 |         break;
+  308 |       case "dismiss":
+  309 |         break;
+  310 |     }
+  311 |   }
+  312 | };
+  313 | var errorNotificationServiceInstance = null;
+  314 | function getErrorNotificationService() {
+  315 |   if (!errorNotificationServiceInstance) {
+  316 |     errorNotificationServiceInstance = new ErrorNotificationService();
+  317 |   }
+  318 |   return errorNotificationServiceInstance;
+  319 | }
+  320 | function initializeErrorNotificationService() {
+  321 |   errorNotificationServiceInstance = new ErrorNotificationService();
+  322 |   return errorNotificationServiceInstance;
+  323 | }
+  324 | // Annotate the CommonJS export names for ESM import in node:
+  325 | 0 && (module.exports = {
+  326 |   ErrorNotificationService,
+  327 |   getErrorNotificationService,
+  328 |   initializeErrorNotificationService
+  329 | });
+  330 | //# sourceMappingURL=ErrorNotificationService.js.map
+
+===== FILE: dist-electron/electron/services/ImeDetector.js | total lines: 59 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/services/ImeDetector.ts
+   20 | var ImeDetector_exports = {};
+   21 | __export(ImeDetector_exports, {
+   22 |   refreshImeDetection: () => refreshImeDetection,
+   23 |   shouldAutoEngageStealthTap: () => shouldAutoEngageStealthTap
+   24 | });
+   25 | module.exports = __toCommonJS(ImeDetector_exports);
+   26 | var import_child_process = require("child_process");
+   27 | var cached = null;
+   28 | function probeOnce() {
+   29 |   try {
+   30 |     const raw = (0, import_child_process.execFileSync)(
+   31 |       "defaults",
+   32 |       ["read", "com.apple.HIToolbox"],
+   33 |       { encoding: "utf8", timeout: 1500 }
+   34 |     );
+   35 |     if (/InputSourceKind\s*=\s*"?Keyboard Input Method"?/i.test(raw)) {
+   36 |       return true;
+   37 |     }
+   38 |     if (/com\.apple\.inputmethod\./i.test(raw)) {
+   39 |       return true;
+   40 |     }
+   41 |     return false;
+   42 |   } catch {
+   43 |     return false;
+   44 |   }
+   45 | }
+   46 | function shouldAutoEngageStealthTap() {
+   47 |   if (process.platform !== "darwin") return true;
+   48 |   if (cached === null) cached = !probeOnce();
+   49 |   return cached;
+   50 | }
+   51 | function refreshImeDetection() {
+   52 |   cached = null;
+   53 | }
+   54 | // Annotate the CommonJS export names for ESM import in node:
+   55 | 0 && (module.exports = {
+   56 |   refreshImeDetection,
+   57 |   shouldAutoEngageStealthTap
+   58 | });
+   59 | //# sourceMappingURL=ImeDetector.js.map
+
+===== FILE: dist-electron/electron/services/InstallPingManager.js | total lines: 179 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/InstallPingManager.ts
+   30 | var InstallPingManager_exports = {};
+   31 | __export(InstallPingManager_exports, {
+   32 |   InstallPingManager: () => InstallPingManager,
+   33 |   getOrCreateInstallId: () => getOrCreateInstallId,
+   34 |   sendAnonymousInstallPing: () => sendAnonymousInstallPing
+   35 | });
+   36 | module.exports = __toCommonJS(InstallPingManager_exports);
+   37 | var import_electron = require("electron");
+   38 | var import_fs = __toESM(require("fs"));
+   39 | var import_path = __toESM(require("path"));
+   40 | 
+   41 | // node_modules/uuid/dist/esm/stringify.js
+   42 | var byteToHex = [];
+   43 | for (let i = 0; i < 256; ++i) {
+   44 |   byteToHex.push((i + 256).toString(16).slice(1));
+   45 | }
+   46 | function unsafeStringify(arr, offset = 0) {
+   47 |   return (byteToHex[arr[offset + 0]] + byteToHex[arr[offset + 1]] + byteToHex[arr[offset + 2]] + byteToHex[arr[offset + 3]] + "-" + byteToHex[arr[offset + 4]] + byteToHex[arr[offset + 5]] + "-" + byteToHex[arr[offset + 6]] + byteToHex[arr[offset + 7]] + "-" + byteToHex[arr[offset + 8]] + byteToHex[arr[offset + 9]] + "-" + byteToHex[arr[offset + 10]] + byteToHex[arr[offset + 11]] + byteToHex[arr[offset + 12]] + byteToHex[arr[offset + 13]] + byteToHex[arr[offset + 14]] + byteToHex[arr[offset + 15]]).toLowerCase();
+   48 | }
+   49 | 
+   50 | // node_modules/uuid/dist/esm/rng.js
+   51 | var import_crypto = require("crypto");
+   52 | var rnds8Pool = new Uint8Array(256);
+   53 | var poolPtr = rnds8Pool.length;
+   54 | function rng() {
+   55 |   if (poolPtr > rnds8Pool.length - 16) {
+   56 |     (0, import_crypto.randomFillSync)(rnds8Pool);
+   57 |     poolPtr = 0;
+   58 |   }
+   59 |   return rnds8Pool.slice(poolPtr, poolPtr += 16);
+   60 | }
+   61 | 
+   62 | // node_modules/uuid/dist/esm/native.js
+   63 | var import_crypto2 = require("crypto");
+   64 | var native_default = { randomUUID: import_crypto2.randomUUID };
+   65 | 
+   66 | // node_modules/uuid/dist/esm/v4.js
+   67 | function v4(options, buf, offset) {
+   68 |   if (native_default.randomUUID && !buf && !options) {
+   69 |     return native_default.randomUUID();
+   70 |   }
+   71 |   options = options || {};
+   72 |   const rnds = options.random ?? options.rng?.() ?? rng();
+   73 |   if (rnds.length < 16) {
+   74 |     throw new Error("Random bytes length must be >= 16");
+   75 |   }
+   76 |   rnds[6] = rnds[6] & 15 | 64;
+   77 |   rnds[8] = rnds[8] & 63 | 128;
+   78 |   if (buf) {
+   79 |     offset = offset || 0;
+   80 |     if (offset < 0 || offset + 16 > buf.length) {
+   81 |       throw new RangeError(`UUID byte range ${offset}:${offset + 15} is out of buffer bounds`);
+   82 |     }
+   83 |     for (let i = 0; i < 16; ++i) {
+   84 |       buf[offset + i] = rnds[i];
+   85 |     }
+   86 |     return buf;
+   87 |   }
+   88 |   return unsafeStringify(rnds);
+   89 | }
+   90 | var v4_default = v4;
+   91 | 
+   92 | // electron/services/InstallPingManager.ts
+   93 | var INSTALL_PING_URL = "https://divine-sun-927d.natively.workers.dev";
+   94 | var INSTALL_ID_PATH = import_path.default.join(import_electron.app.getPath("userData"), "install_id.txt");
+   95 | var INSTALL_PING_SENT_PATH = import_path.default.join(import_electron.app.getPath("userData"), "install_ping_sent.txt");
+   96 | function getOrCreateInstallId() {
+   97 |   try {
+   98 |     if (import_fs.default.existsSync(INSTALL_ID_PATH)) {
+   99 |       const existingId = import_fs.default.readFileSync(INSTALL_ID_PATH, "utf-8").trim();
+  100 |       if (existingId && existingId.length > 0) {
+  101 |         return existingId;
+  102 |       }
+  103 |     }
+  104 |     const newId = v4_default();
+  105 |     import_fs.default.writeFileSync(INSTALL_ID_PATH, newId, "utf-8");
+  106 |     console.log("[InstallPingManager] Generated new install ID");
+  107 |     return newId;
+  108 |   } catch (error) {
+  109 |     console.error("[InstallPingManager] Error managing install ID:", error);
+  110 |     return v4_default();
+  111 |   }
+  112 | }
+  113 | function hasInstallPingBeenSent() {
+  114 |   try {
+  115 |     if (import_fs.default.existsSync(INSTALL_PING_SENT_PATH)) {
+  116 |       const value = import_fs.default.readFileSync(INSTALL_PING_SENT_PATH, "utf-8").trim();
+  117 |       return value === "true";
+  118 |     }
+  119 |     return false;
+  120 |   } catch {
+  121 |     return false;
+  122 |   }
+  123 | }
+  124 | function markInstallPingSent() {
+  125 |   try {
+  126 |     import_fs.default.writeFileSync(INSTALL_PING_SENT_PATH, "true", "utf-8");
+  127 |     console.log("[InstallPingManager] Install ping marked as sent");
+  128 |   } catch (error) {
+  129 |     console.error("[InstallPingManager] Error marking ping as sent:", error);
+  130 |   }
+  131 | }
+  132 | async function sendAnonymousInstallPing() {
+  133 |   try {
+  134 |     if (hasInstallPingBeenSent()) {
+  135 |       console.log("[InstallPingManager] Install ping already sent, skipping");
+  136 |       return;
+  137 |     }
+  138 |     const installId = getOrCreateInstallId();
+  139 |     const version = import_electron.app.getVersion();
+  140 |     const platform = process.platform;
+  141 |     const payload = {
+  142 |       app: "natively",
+  143 |       install_id: installId,
+  144 |       version,
+  145 |       platform
+  146 |     };
+  147 |     console.log("[InstallPingManager] Sending anonymous install ping...");
+  148 |     const controller = new AbortController();
+  149 |     const timeoutId = setTimeout(() => controller.abort(), 5e3);
+  150 |     const response = await fetch(INSTALL_PING_URL, {
+  151 |       method: "POST",
+  152 |       headers: {
+  153 |         "Content-Type": "application/json"
+  154 |       },
+  155 |       body: JSON.stringify(payload),
+  156 |       signal: controller.signal
+  157 |     });
+  158 |     clearTimeout(timeoutId);
+  159 |     if (response.ok) {
+  160 |       markInstallPingSent();
+  161 |       console.log("[InstallPingManager] Install ping sent successfully");
+  162 |     } else {
+  163 |       console.log(`[InstallPingManager] Install ping failed with status: ${response.status}`);
+  164 |     }
+  165 |   } catch (error) {
+  166 |     console.log("[InstallPingManager] Install ping failed (silent):", error instanceof Error ? error.message : "Unknown error");
+  167 |   }
+  168 | }
+  169 | var InstallPingManager = {
+  170 |   getOrCreateInstallId,
+  171 |   sendAnonymousInstallPing
+  172 | };
+  173 | // Annotate the CommonJS export names for ESM import in node:
+  174 | 0 && (module.exports = {
+  175 |   InstallPingManager,
+  176 |   getOrCreateInstallId,
+  177 |   sendAnonymousInstallPing
+  178 | });
+  179 | //# sourceMappingURL=InstallPingManager.js.map
+
+===== FILE: dist-electron/electron/services/KnowledgeBaseService.js | total lines: 321 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/KnowledgeBaseService.ts
+   30 | var KnowledgeBaseService_exports = {};
+   31 | __export(KnowledgeBaseService_exports, {
+   32 |   KnowledgeBaseService: () => KnowledgeBaseService
+   33 | });
+   34 | module.exports = __toCommonJS(KnowledgeBaseService_exports);
+   35 | var import_electron = require("electron");
+   36 | var fs = __toESM(require("fs"));
+   37 | var path = __toESM(require("path"));
+   38 | var import_crypto = require("crypto");
+   39 | var MAX_FILE_SIZE = 10 * 1024 * 1024;
+   40 | var MAX_FILE_CHARS = 5e5;
+   41 | var MAX_FILES = 100;
+   42 | var MAX_CHUNKS_PER_FILE = 500;
+   43 | var MAX_TOTAL_CHUNKS = 5e3;
+   44 | var ALLOWED_EXTENSIONS = /* @__PURE__ */ new Set([".txt", ".md", ".json", ".csv", ".pdf"]);
+   45 | var KnowledgeBaseService = class _KnowledgeBaseService {
+   46 |   static instance = null;
+   47 |   directory;
+   48 |   indexPath;
+   49 |   index = {
+   50 |     enabled: false,
+   51 |     confidenceThreshold: 0.8,
+   52 |     files: [],
+   53 |     chunks: []
+   54 |   };
+   55 |   constructor() {
+   56 |     this.directory = path.join(import_electron.app.getPath("userData"), "knowledge-base");
+   57 |     this.indexPath = path.join(this.directory, "index.json");
+   58 |     this.loadIndex();
+   59 |   }
+   60 |   static getInstance() {
+   61 |     if (!_KnowledgeBaseService.instance) {
+   62 |       _KnowledgeBaseService.instance = new _KnowledgeBaseService();
+   63 |     }
+   64 |     return _KnowledgeBaseService.instance;
+   65 |   }
+   66 |   getSettings() {
+   67 |     return {
+   68 |       enabled: this.index.enabled,
+   69 |       confidenceThreshold: this.index.confidenceThreshold,
+   70 |       files: this.index.files.map((file) => ({ ...file }))
+   71 |     };
+   72 |   }
+   73 |   async updateSettings(settings) {
+   74 |     if (typeof settings.enabled === "boolean") {
+   75 |       this.index.enabled = settings.enabled;
+   76 |     }
+   77 |     if (typeof settings.confidenceThreshold === "number") {
+   78 |       if (!Number.isFinite(settings.confidenceThreshold)) {
+   79 |         throw new Error("Invalid confidence threshold.");
+   80 |       }
+   81 |       this.index.confidenceThreshold = Math.max(
+   82 |         0.5,
+   83 |         Math.min(0.95, settings.confidenceThreshold)
+   84 |       );
+   85 |     }
+   86 |     await this.saveIndex();
+   87 |   }
+   88 |   async addDocument(input) {
+   89 |     if (!input || typeof input.name !== "string" || typeof input.dataBase64 !== "string") {
+   90 |       throw new Error("Invalid document upload.");
+   91 |     }
+   92 |     const name = path.basename(input.name.trim());
+   93 |     if (!name || name === "." || name === "..") {
+   94 |       throw new Error("Invalid file name.");
+   95 |     }
+   96 |     const extension = path.extname(name).toLowerCase();
+   97 |     if (!ALLOWED_EXTENSIONS.has(extension)) {
+   98 |       throw new Error(`Unsupported file type: ${extension || "unknown"}`);
+   99 |     }
+  100 |     const bytes = Buffer.from(input.dataBase64, "base64");
+  101 |     if (!bytes.length || bytes.length > MAX_FILE_SIZE) {
+  102 |       throw new Error("Choose a non-empty file up to 10 MB.");
+  103 |     }
+  104 |     if (this.index.files.length >= MAX_FILES) {
+  105 |       throw new Error(`The Knowledge Base supports up to ${MAX_FILES} files.`);
+  106 |     }
+  107 |     const fileId = (0, import_crypto.randomUUID)();
+  108 |     const extractedText = await this.extractText(bytes, extension);
+  109 |     if (!extractedText.trim()) {
+  110 |       throw new Error("No readable text was found in this document.");
+  111 |     }
+  112 |     if (extractedText.length > MAX_FILE_CHARS) {
+  113 |       throw new Error(
+  114 |         `Extracted text exceeds the ${MAX_FILE_CHARS.toLocaleString()} character limit.`
+  115 |       );
+  116 |     }
+  117 |     const chunks = this.splitIntoChunks(extractedText, name);
+  118 |     if (!chunks.length) {
+  119 |       throw new Error("No indexable text was found in this document.");
+  120 |     }
+  121 |     if (chunks.length > MAX_CHUNKS_PER_FILE) {
+  122 |       throw new Error(
+  123 |         `This document creates too many entries. Maximum: ${MAX_CHUNKS_PER_FILE}.`
+  124 |       );
+  125 |     }
+  126 |     if (this.index.chunks.length + chunks.length > MAX_TOTAL_CHUNKS) {
+  127 |       throw new Error(
+  128 |         `The Knowledge Base supports up to ${MAX_TOTAL_CHUNKS} total entries.`
+  129 |       );
+  130 |     }
+  131 |     const file = {
+  132 |       id: fileId,
+  133 |       name,
+  134 |       size: bytes.length,
+  135 |       type: extension.slice(1),
+  136 |       entriesCount: chunks.length,
+  137 |       status: "ready",
+  138 |       lastIndexed: Date.now()
+  139 |     };
+  140 |     this.index.files.push(file);
+  141 |     this.index.chunks.push(
+  142 |       ...chunks.map((chunk) => ({
+  143 |         text: chunk,
+  144 |         source: name,
+  145 |         fileId
+  146 |       }))
+  147 |     );
+  148 |     try {
+  149 |       await this.saveIndex();
+  150 |     } catch (error) {
+  151 |       this.index.files = this.index.files.filter((item) => item.id !== fileId);
+  152 |       this.index.chunks = this.index.chunks.filter(
+  153 |         (item) => item.fileId !== fileId
+  154 |       );
+  155 |       throw error;
+  156 |     }
+  157 |     return { ...file };
+  158 |   }
+  159 |   async removeDocument(id) {
+  160 |     const exists = this.index.files.some((file) => file.id === id);
+  161 |     if (!exists) {
+  162 |       throw new Error("Document not found.");
+  163 |     }
+  164 |     this.index.files = this.index.files.filter((file) => file.id !== id);
+  165 |     this.index.chunks = this.index.chunks.filter(
+  166 |       (chunk) => chunk.fileId !== id
+  167 |     );
+  168 |     await this.saveIndex();
+  169 |   }
+  170 |   async clear() {
+  171 |     this.index.files = [];
+  172 |     this.index.chunks = [];
+  173 |     await this.saveIndex();
+  174 |   }
+  175 |   search(query, limit = 5) {
+  176 |     if (!this.index.enabled || typeof query !== "string" || !query.trim()) {
+  177 |       return [];
+  178 |     }
+  179 |     const queryTokens = this.tokenize(query);
+  180 |     if (!queryTokens.length) {
+  181 |       return [];
+  182 |     }
+  183 |     const threshold = this.index.confidenceThreshold;
+  184 |     return this.index.chunks.map((chunk) => {
+  185 |       const chunkTokens = new Set(this.tokenize(chunk.text));
+  186 |       const matched = queryTokens.filter((token) => chunkTokens.has(token));
+  187 |       const confidence = matched.length / queryTokens.length;
+  188 |       return {
+  189 |         text: chunk.text,
+  190 |         source: chunk.source,
+  191 |         confidence
+  192 |       };
+  193 |     }).filter((match) => match.confidence >= threshold).sort((a, b) => b.confidence - a.confidence).slice(0, Math.max(1, Math.min(20, limit)));
+  194 |   }
+  195 |   async extractText(bytes, extension) {
+  196 |     if (extension === ".pdf") {
+  197 |       return this.extractPdfText(bytes);
+  198 |     }
+  199 |     const text = bytes.toString("utf8");
+  200 |     if (extension === ".json") {
+  201 |       try {
+  202 |         JSON.parse(text);
+  203 |       } catch {
+  204 |         throw new Error("The uploaded JSON file is invalid.");
+  205 |       }
+  206 |     }
+  207 |     return text.replace(/\u0000/g, "");
+  208 |   }
+  209 |   async extractPdfText(bytes) {
+  210 |     let pdfParse;
+  211 |     try {
+  212 |       pdfParse = require("pdf-parse");
+  213 |     } catch {
+  214 |       throw new Error(
+  215 |         "PDF extraction is unavailable. Install the pdf-parse package and rebuild the app."
+  216 |       );
+  217 |     }
+  218 |     try {
+  219 |       if (typeof pdfParse === "function") {
+  220 |         const result = await pdfParse(bytes);
+  221 |         return typeof result?.text === "string" ? result.text : "";
+  222 |       }
+  223 |       throw new Error("Unsupported pdf-parse API version.");
+  224 |     } catch (error) {
+  225 |       throw new Error(
+  226 |         `Could not extract text from PDF: ${error?.message || "Invalid PDF"}`
+  227 |       );
+  228 |     }
+  229 |   }
+  230 |   splitIntoChunks(text, source) {
+  231 |     const normalized = text.replace(/\r\n/g, "\n").replace(/[ \t]+/g, " ").trim();
+  232 |     const paragraphs = normalized.split(/\n\s*\n/).map((part) => part.trim()).filter(Boolean);
+  233 |     const chunks = [];
+  234 |     let current = "";
+  235 |     const maxChunkLength = 1200;
+  236 |     for (const paragraph of paragraphs) {
+  237 |       if (paragraph.length > maxChunkLength) {
+  238 |         if (current) {
+  239 |           chunks.push(current);
+  240 |           current = "";
+  241 |         }
+  242 |         for (let offset = 0; offset < paragraph.length; offset += maxChunkLength) {
+  243 |           chunks.push(paragraph.slice(offset, offset + maxChunkLength));
+  244 |           if (chunks.length > MAX_CHUNKS_PER_FILE) {
+  245 |             throw new Error(
+  246 |               `This document creates too many entries. Maximum: ${MAX_CHUNKS_PER_FILE}.`
+  247 |             );
+  248 |           }
+  249 |         }
+  250 |         continue;
+  251 |       }
+  252 |       if (current && current.length + paragraph.length + 2 > maxChunkLength) {
+  253 |         chunks.push(current);
+  254 |         current = paragraph;
+  255 |       } else {
+  256 |         current = current ? `${current}
+  257 | 
+  258 | ${paragraph}` : paragraph;
+  259 |       }
+  260 |       if (chunks.length > MAX_CHUNKS_PER_FILE) {
+  261 |         throw new Error(
+  262 |           `This document creates too many entries. Maximum: ${MAX_CHUNKS_PER_FILE}.`
+  263 |         );
+  264 |       }
+  265 |     }
+  266 |     if (current) {
+  267 |       chunks.push(current);
+  268 |     }
+  269 |     return chunks.slice(0, MAX_CHUNKS_PER_FILE);
+  270 |   }
+  271 |   tokenize(value) {
+  272 |     return Array.from(
+  273 |       new Set(
+  274 |         value.toLowerCase().replace(/[^a-z0-9+#.\s]/g, " ").split(/\s+/).filter((token) => token.length > 2).map((token) => {
+  275 |           if (token.endsWith("ies") && token.length > 4) {
+  276 |             return `${token.slice(0, -3)}y`;
+  277 |           }
+  278 |           if (token.endsWith("s") && !token.endsWith("ss") && token.length > 3) {
+  279 |             return token.slice(0, -1);
+  280 |           }
+  281 |           return token;
+  282 |         })
+  283 |       )
+  284 |     );
+  285 |   }
+  286 |   loadIndex() {
+  287 |     try {
+  288 |       if (!fs.existsSync(this.indexPath)) {
+  289 |         return;
+  290 |       }
+  291 |       const raw = fs.readFileSync(this.indexPath, "utf8");
+  292 |       const parsed = JSON.parse(raw);
+  293 |       this.index = {
+  294 |         enabled: parsed.enabled === true,
+  295 |         confidenceThreshold: typeof parsed.confidenceThreshold === "number" ? Math.max(0.5, Math.min(0.95, parsed.confidenceThreshold)) : 0.8,
+  296 |         files: Array.isArray(parsed.files) ? parsed.files : [],
+  297 |         chunks: Array.isArray(parsed.chunks) ? parsed.chunks : []
+  298 |       };
+  299 |     } catch (error) {
+  300 |       console.error("[KnowledgeBase] Could not load local index:", error);
+  301 |       this.index = {
+  302 |         enabled: false,
+  303 |         confidenceThreshold: 0.8,
+  304 |         files: [],
+  305 |         chunks: []
+  306 |       };
+  307 |     }
+  308 |   }
+  309 |   async saveIndex() {
+  310 |     await fs.promises.mkdir(this.directory, { recursive: true });
+  311 |     const temporaryPath = `${this.indexPath}.tmp`;
+  312 |     const data = JSON.stringify(this.index, null, 2);
+  313 |     await fs.promises.writeFile(temporaryPath, data, "utf8");
+  314 |     await fs.promises.rename(temporaryPath, this.indexPath);
+  315 |   }
+  316 | };
+  317 | // Annotate the CommonJS export names for ESM import in node:
+  318 | 0 && (module.exports = {
+  319 |   KnowledgeBaseService
+  320 | });
+  321 | //# sourceMappingURL=KnowledgeBaseService.js.map
+
+===== FILE: dist-electron/electron/services/LastPromptOutputWriter.js | total lines: 126 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/LastPromptOutputWriter.ts
+   30 | var LastPromptOutputWriter_exports = {};
+   31 | __export(LastPromptOutputWriter_exports, {
+   32 |   LAST_PROMPT_OUTPUT_FILENAME: () => LAST_PROMPT_OUTPUT_FILENAME,
+   33 |   PROMPT_OUTPUT_HISTORY_FILENAME: () => PROMPT_OUTPUT_HISTORY_FILENAME,
+   34 |   formatLastPromptOutput: () => formatLastPromptOutput,
+   35 |   getLastPromptOutputPath: () => getLastPromptOutputPath,
+   36 |   getPromptOutputHistoryPath: () => getPromptOutputHistoryPath,
+   37 |   saveLastPromptOutput: () => saveLastPromptOutput
+   38 | });
+   39 | module.exports = __toCommonJS(LastPromptOutputWriter_exports);
+   40 | var fs = __toESM(require("fs"));
+   41 | var path = __toESM(require("path"));
+   42 | var import_electron = require("electron");
+   43 | var LAST_PROMPT_OUTPUT_FILENAME = "last-prompt-output.txt";
+   44 | var PROMPT_OUTPUT_HISTORY_FILENAME = "prompt-output-history.txt";
+   45 | function getPromptOutputHistoryPath() {
+   46 |   try {
+   47 |     if (!import_electron.app || typeof import_electron.app.getPath !== "function") return null;
+   48 |     return path.join(import_electron.app.getPath("userData"), PROMPT_OUTPUT_HISTORY_FILENAME);
+   49 |   } catch {
+   50 |     return null;
+   51 |   }
+   52 | }
+   53 | function getLastPromptOutputPath() {
+   54 |   try {
+   55 |     if (!import_electron.app || typeof import_electron.app.getPath !== "function") return null;
+   56 |     return path.join(import_electron.app.getPath("userData"), LAST_PROMPT_OUTPUT_FILENAME);
+   57 |   } catch {
+   58 |     return null;
+   59 |   }
+   60 | }
+   61 | function formatLastPromptOutput(entry) {
+   62 |   const timestamp = entry.timestamp ? new Date(entry.timestamp).toISOString() : (/* @__PURE__ */ new Date()).toISOString();
+   63 |   const type = entry.type || "unknown";
+   64 |   const prompt = entry.question ? String(entry.question) : "(no prompt text)";
+   65 |   let output;
+   66 |   if (Array.isArray(entry.answer)) {
+   67 |     output = JSON.stringify(entry.answer, null, 2);
+   68 |   } else if (entry.items && entry.items.length > 0) {
+   69 |     output = JSON.stringify(entry.items, null, 2);
+   70 |   } else {
+   71 |     output = String(entry.answer ?? "");
+   72 |   }
+   73 |   return [
+   74 |     `Type: ${type}`,
+   75 |     `Timestamp: ${timestamp}`,
+   76 |     "",
+   77 |     "Prompt:",
+   78 |     prompt,
+   79 |     "",
+   80 |     "Output:",
+   81 |     output,
+   82 |     ""
+   83 |   ].join("\n");
+   84 | }
+   85 | function saveLastPromptOutput(entry, filePathOverride) {
+   86 |   try {
+   87 |     const answer = entry?.answer;
+   88 |     const isEmpty = answer == null || typeof answer === "string" && answer.trim().length === 0 || Array.isArray(answer) && answer.length === 0;
+   89 |     if (isEmpty) return null;
+   90 |     const filePath = filePathOverride ?? getLastPromptOutputPath();
+   91 |     if (!filePath) return null;
+   92 |     const dir = path.dirname(filePath);
+   93 |     fs.mkdirSync(dir, { recursive: true });
+   94 |     const content = formatLastPromptOutput(entry);
+   95 |     const tmpPath = `${filePath}.tmp`;
+   96 |     fs.writeFileSync(tmpPath, content, "utf-8");
+   97 |     fs.renameSync(tmpPath, filePath);
+   98 |     const historyPath = filePathOverride ? path.join(path.dirname(filePath), PROMPT_OUTPUT_HISTORY_FILENAME) : getPromptOutputHistoryPath();
+   99 |     if (historyPath) {
+  100 |       try {
+  101 |         const separator = `
+  102 | ${"=".repeat(60)}
+  103 | `;
+  104 |         fs.appendFileSync(historyPath, separator + content, "utf-8");
+  105 |         console.log(`[LastPromptOutputWriter] Appended prompt output to ${historyPath}`);
+  106 |       } catch (histErr) {
+  107 |         console.warn("[LastPromptOutputWriter] Failed to append history (non-fatal):", histErr);
+  108 |       }
+  109 |     }
+  110 |     console.log(`[LastPromptOutputWriter] Saved last prompt output to ${filePath}`);
+  111 |     return filePath;
+  112 |   } catch (err) {
+  113 |     console.warn("[LastPromptOutputWriter] Failed to save last prompt output (non-fatal):", err);
+  114 |     return null;
+  115 |   }
+  116 | }
+  117 | // Annotate the CommonJS export names for ESM import in node:
+  118 | 0 && (module.exports = {
+  119 |   LAST_PROMPT_OUTPUT_FILENAME,
+  120 |   PROMPT_OUTPUT_HISTORY_FILENAME,
+  121 |   formatLastPromptOutput,
+  122 |   getLastPromptOutputPath,
+  123 |   getPromptOutputHistoryPath,
+  124 |   saveLastPromptOutput
+  125 | });
+  126 | //# sourceMappingURL=LastPromptOutputWriter.js.map
+

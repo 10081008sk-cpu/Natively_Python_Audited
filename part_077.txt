@@ -1,0 +1,2045 @@
+===== FILE: electron/ScreenshotHelper.ts | total lines: 811 =====
+    1 | // ScreenshotHelper.ts
+    2 | 
+    3 | import path from "node:path"
+    4 | import fs from "node:fs"
+    5 | import { app, desktopCapturer, screen, systemPreferences } from "electron"
+    6 | import { v4 as uuidv4 } from "uuid"
+    7 | import util from "util"
+    8 | import sharp, { type OverlayOptions } from "sharp"
+    9 | import { exec as execShell } from "child_process"
+   10 | 
+   11 | // Module-level: promisified shell exec created once per process lifetime.
+   12 | // Uses the shell-capable exec variant (not execFile) because Linux screenshot
+   13 | // commands use shell operators (||, 2>/dev/null) that require a shell interpreter.
+   14 | const shellExecAsync = util.promisify(execShell);
+   15 | 
+   16 | /**
+   17 |  * Asserts that macOS screen recording permission is in a usable state.
+   18 |  *
+   19 |  * Statuses:
+   20 |  *   'granted'        → OK, proceed.
+   21 |  *   'denied'         → User explicitly revoked access. Throw — cannot capture.
+   22 |  *   'restricted'     → MDM / parental controls. Throw — cannot fix programmatically.
+   23 |  *   'not-determined' → The startup flow in initializeApp() is responsible for
+   24 |  *                      triggering the one-time TCC dialog. If we reach this state
+   25 |  *                      at screenshot time it means that startup dialog was dismissed
+   26 |  *                      or failed. Throw a clear restart prompt rather than calling
+   27 |  *                      getSources() again with no foreground window context.
+   28 |  *
+   29 |  * On non-Darwin platforms this is a no-op (always passes).
+   30 |  */
+   31 | function assertScreenRecordingPermission(): void {
+   32 |   if (process.platform !== 'darwin') return;
+   33 |   // In development mode, bypass the permission check so screenshots work without
+   34 |   // needing the app to be in the TCC whitelist (same policy as the startup check in main.ts).
+   35 |   if (!app.isPackaged) return;
+   36 |   const status = systemPreferences.getMediaAccessStatus('screen');
+   37 |   switch (status) {
+   38 |     case 'granted':
+   39 |       return;
+   40 |     case 'denied':
+   41 |       throw new Error(
+   42 |         'Screen Recording permission is denied. Enable it in System Settings > ' +
+   43 |         'Privacy & Security > Screen Recording, then restart Natively.'
+   44 |       );
+   45 |     case 'restricted':
+   46 |       throw new Error(
+   47 |         'Screen Recording is restricted by a device policy (MDM or parental controls). ' +
+   48 |         'Contact your administrator to allow screen capture.'
+   49 |       );
+   50 |     case 'not-determined':
+   51 |       // The one-time TCC prompt should have fired at app startup (initializeApp).
+   52 |       // If we land here it means the prompt was cancelled/failed — a second
+   53 |       // getSources() call without a focused window will create a worse UX (dialog
+   54 |       // appears behind other apps on macOS Sequoia). Tell the user to restart instead.
+   55 |       throw new Error(
+   56 |         'Screen Recording permission has not been granted yet. ' +
+   57 |         'Please restart Natively — you will be prompted to grant access on next launch.'
+   58 |       );
+   59 |   }
+   60 | }
+   61 | 
+   62 | /**
+   63 |  * Finds the display that best contains the given rectangle.
+   64 |  * Used to determine which monitor to capture for a selection area.
+   65 |  * Falls back to primary display if no match is found.
+   66 |  */
+   67 | function getDisplayContainingRect(rect: Electron.Rectangle): Electron.Display {
+   68 |   const displays = screen.getAllDisplays();
+   69 |   
+   70 |   // Find display that contains the center point
+   71 |   const centerX = rect.x + rect.width / 2;
+   72 |   const centerY = rect.y + rect.height / 2;
+   73 |   
+   74 |   for (const display of displays) {
+   75 |     const { x: dx, y: dy, width, height } = display.bounds;
+   76 |     if (centerX >= dx && centerX < dx + width && centerY >= dy && centerY < dy + height) {
+   77 |       return display;
+   78 |     }
+   79 |   }
+   80 |   
+   81 |   // Check if any part of the rect is on this display
+   82 |   for (const display of displays) {
+   83 |     const { x: dx, y: dy, width, height } = display.bounds;
+   84 |     const displayRight = dx + width;
+   85 |     const displayBottom = dy + height;
+   86 |     const rectRight = rect.x + rect.width;
+   87 |     const rectBottom = rect.y + rect.height;
+   88 |     
+   89 |     // Check for overlap
+   90 |     if (rect.x < displayRight && rectRight > dx && rect.y < displayBottom && rectBottom > dy) {
+   91 |       return display;
+   92 |     }
+   93 |   }
+   94 |   
+   95 |   return screen.getPrimaryDisplay();
+   96 | }
+   97 | 
+   98 | 
+   99 | /**
+  100 |  * Represents a portion of the selection that lies on a specific display.
+  101 |  */
+  102 | interface DisplayCapture {
+  103 |   display: Electron.Display;
+  104 |   /** The intersection of selection with this display (in screen coordinates) */
+  105 |   intersection: Electron.Rectangle;
+  106 |   /** Buffer containing the cropped image data */
+  107 |   imageBuffer: Buffer;
+  108 | }
+  109 | 
+  110 | /**
+  111 |  * Calculates which displays intersect with the given selection area.
+  112 |  * Returns an array of display captures with their intersection rectangles.
+  113 |  */
+  114 | async function getDisplaysIntersectingSelection(
+  115 |   selection: Electron.Rectangle
+  116 | ): Promise<DisplayCapture[]> {
+  117 |   // Guard: abort early with a clear message if screen recording is not allowed.
+  118 |   // Without this check, getSources() returns black thumbnails silently — the same
+  119 |   // production bug that affected single-display captures (issue #133).
+  120 |   assertScreenRecordingPermission();
+  121 | 
+  122 |   const displays = screen.getAllDisplays();
+  123 |   const selectionRight = selection.x + selection.width;
+  124 |   const selectionBottom = selection.y + selection.height;
+  125 | 
+  126 |   // Get all screen sources for desktopCapturer
+  127 |   let sources: Electron.DesktopCapturerSource[];
+  128 | 
+  129 |   // Determine appropriate thumbnail size - use largest display
+  130 |   let maxWidth = 0;
+  131 |   let maxHeight = 0;
+  132 |   for (const display of displays) {
+  133 |     const { width, height } = display.bounds;
+  134 |     const scaledWidth = Math.round(width * display.scaleFactor);
+  135 |     const scaledHeight = Math.round(height * display.scaleFactor);
+  136 |     maxWidth = Math.max(maxWidth, scaledWidth);
+  137 |     maxHeight = Math.max(maxHeight, scaledHeight);
+  138 |   }
+  139 | 
+  140 |   try {
+  141 |     sources = await desktopCapturer.getSources({
+  142 |       types: ['screen'],
+  143 |       thumbnailSize: { width: maxWidth, height: maxHeight }
+  144 |     });
+  145 |   } catch (error) {
+  146 |     console.error('[ScreenshotHelper] Failed to get desktop sources:', error);
+  147 |     throw error;
+  148 |   }
+  149 |   
+  150 |   console.log(`[ScreenshotHelper] Found ${sources.length} screen sources for ${displays.length} displays`);
+  151 |   
+  152 |   // Build a map of source by display_id for reliable matching
+  153 |   // On Windows, source.display_id is a string representation of the display id
+  154 |   const sourceByDisplayId = new Map<string, Electron.DesktopCapturerSource>();
+  155 |   for (const src of sources) {
+  156 |     if ('display_id' in src && src.display_id) {
+  157 |       sourceByDisplayId.set(src.display_id, src);
+  158 |       console.log(`[ScreenshotHelper] Registered source: ${src.name} with display_id: ${src.display_id}`);
+  159 |     }
+  160 |   }
+  161 |   
+  162 |   const captures: DisplayCapture[] = [];
+  163 |   
+  164 |   // For each display, check if selection intersects with it
+  165 |   for (const display of displays) {
+  166 |     const { x: dx, y: dy, width: dWidth, height: dHeight } = display.bounds;
+  167 |     const displayRight = dx + dWidth;
+  168 |     const displayBottom = dy + dHeight;
+  169 |     
+  170 |     // Check if selection intersects with this display
+  171 |     const intersectsX = selection.x < displayRight && selectionRight > dx;
+  172 |     const intersectsY = selection.y < displayBottom && selectionBottom > dy;
+  173 |     
+  174 |     if (!intersectsX || !intersectsY) {
+  175 |       continue;
+  176 |     }
+  177 |     
+  178 |     // Calculate intersection
+  179 |     const intersection: Electron.Rectangle = {
+  180 |       x: Math.max(selection.x, dx),
+  181 |       y: Math.max(selection.y, dy),
+  182 |       width: Math.min(selectionRight, displayRight) - Math.max(selection.x, dx),
+  183 |       height: Math.min(selectionBottom, displayBottom) - Math.max(selection.y, dy)
+  184 |     };
+  185 |     
+  186 |     console.log(`[ScreenshotHelper] Selection intersects with display ${display.id}:`, intersection);
+  187 |     
+  188 |     const scaleFactor = display.scaleFactor;
+  189 |     
+  190 |     // Find the corresponding source using the pre-built map
+  191 |     const displayIdStr = display.id.toString();
+  192 |     let source = sourceByDisplayId.get(displayIdStr);
+  193 |     
+  194 |     // Fallback: index-based matching (less reliable)
+  195 |     if (!source) {
+  196 |       console.warn(`[ScreenshotHelper] display_id ${displayIdStr} not found in sources, using index-based fallback`);
+  197 |       const displayIndex = displays.findIndex(d => d.id === display.id);
+  198 |       if (displayIndex === -1) {
+  199 |         console.error(`[ScreenshotHelper] CRITICAL: Display ${display.id} not found in displays array. Available displays:`, displays.map(d => d.id));
+  200 |       } else if (displayIndex >= sources.length) {
+  201 |         console.warn(`[ScreenshotHelper] Index ${displayIndex} out of bounds for sources (${sources.length} sources). Using first source.`);
+  202 |       } else {
+  203 |         console.log(`[ScreenshotHelper] Fallback: matched display[${displayIndex}] to sources[${displayIndex}] = ${sources[displayIndex]?.name || 'unknown'}`);
+  204 |       }
+  205 |       source = sources[displayIndex] || sources[0];
+  206 |     }
+  207 |     
+  208 |     if (!source) {
+  209 |       source = sources[0];
+  210 |     }
+  211 |     
+  212 |     console.log(`[ScreenshotHelper] Final source for display ${display.id}: ${source.name}`);
+  213 |     
+  214 |     // Get source thumbnail info
+  215 |     const sourceSize = source.thumbnail.getSize();
+  216 |     console.log(`[ScreenshotHelper] Source thumbnail size: ${sourceSize.width}x${sourceSize.height}, display bounds: ${display.bounds.width}x${display.bounds.height}`);
+  217 |     
+  218 |     // CRITICAL: desktopCapturer returns thumbnail in DISPLAY'S NATIVE resolution
+  219 |     // NOT scaled to a common size. Different displays may have different resolutions.
+  220 |     // 
+  221 |     // We need to normalize crop coordinates to the thumbnail's coordinate system.
+  222 |     // The ratio sourceSize / display.bounds gives us the scaling factor.
+  223 |     
+  224 |     // Calculate the ratio between thumbnail and display bounds
+  225 |     // This accounts for any difference in how desktopCapturer captures each display
+  226 |     let thumbnailToBoundsRatioX = display.bounds.width > 0 ? sourceSize.width / display.bounds.width : 1;
+  227 |     let thumbnailToBoundsRatioY = display.bounds.height > 0 ? sourceSize.height / display.bounds.height : 1;
+  228 |     
+  229 |     // Guard against Infinity values (e.g., if sourceSize >> bounds due to DPI mismatch)
+  230 |     const MAX_RATIO = 10;
+  231 |     if (!isFinite(thumbnailToBoundsRatioX)) {
+  232 |       console.warn(`[ScreenshotHelper] thumbnailToBoundsRatioX is ${thumbnailToBoundsRatioX}, clamping to ${MAX_RATIO}`);
+  233 |       thumbnailToBoundsRatioX = MAX_RATIO;
+  234 |     }
+  235 |     if (!isFinite(thumbnailToBoundsRatioY)) {
+  236 |       console.warn(`[ScreenshotHelper] thumbnailToBoundsRatioY is ${thumbnailToBoundsRatioY}, clamping to ${MAX_RATIO}`);
+  237 |       thumbnailToBoundsRatioY = MAX_RATIO;
+  238 |     }
+  239 |     
+  240 |     console.log(`[ScreenshotHelper] Thumbnail to bounds ratio: ${thumbnailToBoundsRatioX}x${thumbnailToBoundsRatioY}`);
+  241 |     
+  242 |     // Intersection coordinates are in screen coordinates (physical pixels)
+  243 |     // We need to convert them to thumbnail coordinates
+  244 |     const cropX = Math.round((intersection.x - display.bounds.x) * thumbnailToBoundsRatioX);
+  245 |     const cropY = Math.round((intersection.y - display.bounds.y) * thumbnailToBoundsRatioY);
+  246 |     const cropWidth = Math.round(intersection.width * thumbnailToBoundsRatioX);
+  247 |     const cropHeight = Math.round(intersection.height * thumbnailToBoundsRatioY);
+  248 |     
+  249 |     console.log(`[ScreenshotHelper] Crop params: x=${cropX}, y=${cropY}, w=${cropWidth}, h=${cropHeight}`);
+  250 |     
+  251 |     // Ensure crop is within image bounds
+  252 |     const clampedX = Math.max(0, Math.min(cropX, sourceSize.width));
+  253 |     const clampedY = Math.max(0, Math.min(cropY, sourceSize.height));
+  254 |     const clampedWidth = Math.max(0, Math.min(cropWidth, sourceSize.width - clampedX));
+  255 |     const clampedHeight = Math.max(0, Math.min(cropHeight, sourceSize.height - clampedY));
+  256 |     
+  257 |     const cropped = source.thumbnail.crop({
+  258 |       x: clampedX,
+  259 |       y: clampedY,
+  260 |       width: clampedWidth,
+  261 |       height: clampedHeight
+  262 |     });
+  263 |     
+  264 |     captures.push({
+  265 |       display,
+  266 |       intersection,
+  267 |       imageBuffer: cropped.toPNG()
+  268 |     });
+  269 |   }
+  270 |   
+  271 |   return captures;
+  272 | }
+  273 | 
+  274 | /**
+  275 |  * Checks if the selection spans multiple displays.
+  276 |  */
+  277 | function isMultiDisplaySelection(selection: Electron.Rectangle): boolean {
+  278 |   const displays = screen.getAllDisplays();
+  279 |   
+  280 |   if (displays.length < 2) {
+  281 |     return false;
+  282 |   }
+  283 |   
+  284 |   let displaysHit = 0;
+  285 |   
+  286 |   for (const display of displays) {
+  287 |     const { x: dx, y: dy, width: dWidth, height: dHeight } = display.bounds;
+  288 |     const displayRight = dx + dWidth;
+  289 |     const displayBottom = dy + dHeight;
+  290 |     
+  291 |     const intersectsX = selection.x < displayRight && (selection.x + selection.width) > dx;
+  292 |     const intersectsY = selection.y < displayBottom && (selection.y + selection.height) > dy;
+  293 |     
+  294 |     if (intersectsX && intersectsY) {
+  295 |       displaysHit++;
+  296 |     }
+  297 |   }
+  298 |   
+  299 |   return displaysHit > 1;
+  300 | }
+  301 | 
+  302 | /**
+  303 |  * Stitches multiple display captures into a single image.
+  304 |  * Handles different DPI scales by normalizing all captures to the same physical pixel scale.
+  305 |  */
+  306 | async function stitchImages(captures: DisplayCapture[], selection: Electron.Rectangle): Promise<Buffer> {
+  307 |   if (captures.length === 0) {
+  308 |     throw new Error('No captures to stitch');
+  309 |   }
+  310 |   
+  311 |   if (captures.length === 1) {
+  312 |     // Single display - no stitching needed
+  313 |     return captures[0].imageBuffer;
+  314 |   }
+  315 |   
+  316 |   console.log(`[ScreenshotHelper] Stitching ${captures.length} display captures`);
+  317 |   console.log(`[ScreenshotHelper] Selection bounds: x=${selection.x}, y=${selection.y}, width=${selection.width}, height=${selection.height}`);
+  318 |   
+  319 |   // Memory consideration: All capture buffers are held in memory until stitchImages completes.
+  320 |   // For 4K monitors, this could mean ~33MB per capture × number of captures.
+  321 |   // Example: 4 monitors × 4K × RGBA = ~132MB peak memory usage during stitching.
+  322 |   // Future optimization: Process captures one at a time to reduce peak memory.
+  323 |   
+  324 |   // Log each capture's details
+  325 |   for (let i = 0; i < captures.length; i++) {
+  326 |     const cap = captures[i];
+  327 |     console.log(`[ScreenshotHelper] Capture ${i}: display=${cap.display.id}, displayBounds=(${cap.display.bounds.x}, ${cap.display.bounds.y}, ${cap.display.bounds.width}x${cap.display.bounds.height})`);
+  328 |     console.log(`[ScreenshotHelper] Capture ${i}: intersection=(${cap.intersection.x}, ${cap.intersection.y}, ${cap.intersection.width}x${cap.intersection.height})`);
+  329 |   }
+  330 |   
+  331 |   // Output dimensions in physical pixels (same as selection)
+  332 |   const outputWidth = Math.round(selection.width);
+  333 |   const outputHeight = Math.round(selection.height);
+  334 |   
+  335 |   console.log(`[ScreenshotHelper] Output dimensions: ${outputWidth}x${outputHeight}`);
+  336 |   
+  337 |   // Process each capture: resize to fit the output scale
+  338 |   const composites: OverlayOptions[] = [];
+  339 |   
+  340 |   try {
+  341 |     for (const capture of captures) {
+  342 |       // Calculate where this capture goes in output coordinates (physical pixels)
+  343 |       const outputOffsetX = Math.round(capture.intersection.x - selection.x);
+  344 |       const outputOffsetY = Math.round(capture.intersection.y - selection.y);
+  345 |       
+  346 |       // Calculate the target size for this capture in output coordinates
+  347 |       const targetWidth = Math.round(capture.intersection.width);
+  348 |       const targetHeight = Math.round(capture.intersection.height);
+  349 |       
+  350 |       // Get current image dimensions
+  351 |       const metadata = await sharp(capture.imageBuffer).metadata();
+  352 |       const srcWidth = metadata.width || 1;
+  353 |       const srcHeight = metadata.height || 1;
+  354 |       
+  355 |       console.log(`[ScreenshotHelper] Capture at (${outputOffsetX}, ${outputOffsetY}), source: ${srcWidth}x${srcHeight}, target: ${targetWidth}x${targetHeight}`);
+  356 |       
+  357 |       // Resize the capture to target dimensions to normalize DPI scales
+  358 |       const resizedBuffer = await sharp(capture.imageBuffer)
+  359 |         .resize(targetWidth, targetHeight, { fit: 'fill' })
+  360 |         .png()
+  361 |         .toBuffer();
+  362 |       
+  363 |       composites.push({
+  364 |         input: resizedBuffer,
+  365 |         left: outputOffsetX,
+  366 |         top: outputOffsetY
+  367 |       });
+  368 |       
+  369 |       console.log(`[ScreenshotHelper] Resized capture to ${targetWidth}x${targetHeight}`);
+  370 |     }
+  371 |   } catch (error) {
+  372 |     console.error('[ScreenshotHelper] Error processing capture buffers:', error);
+  373 |     throw new Error(`Failed to process screenshot buffers: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  374 |   }
+  375 |   
+  376 |   // Create a transparent canvas of the output size and composite all images
+  377 |   let stitched: Buffer;
+  378 |   try {
+  379 |     stitched = await sharp({
+  380 |       create: {
+  381 |         width: outputWidth,
+  382 |         height: outputHeight,
+  383 |         channels: 4,
+  384 |         background: { r: 0, g: 0, b: 0, alpha: 0 }
+  385 |       }
+  386 |     })
+  387 |     .composite(composites)
+  388 |     .png()
+  389 |     .toBuffer();
+  390 |   } catch (error) {
+  391 |     console.error('[ScreenshotHelper] Error creating stitched image:', error);
+  392 |     throw new Error(`Failed to create stitched screenshot: ${error instanceof Error ? error.message : 'Unknown error'}`);
+  393 |   }
+  394 |   
+  395 |   console.log(`[ScreenshotHelper] Stitched image created: ${outputWidth}x${outputHeight}`);
+  396 |   
+  397 |   return stitched;
+  398 | }
+  399 | 
+  400 | export class ScreenshotHelper {
+  401 |   private screenshotQueue: string[] = []
+  402 |   private extraScreenshotQueue: string[] = []
+  403 |   private readonly MAX_SCREENSHOTS = 5
+  404 | 
+  405 |   private readonly screenshotDir: string
+  406 |   private readonly extraScreenshotDir: string
+  407 | 
+  408 |   private view: "queue" | "solutions" = "queue"
+  409 | 
+  410 |   constructor(view: "queue" | "solutions" = "queue") {
+  411 |     this.view = view
+  412 | 
+  413 |     // Initialize directories
+  414 |     this.screenshotDir = path.join(app.getPath("userData"), "screenshots")
+  415 |     this.extraScreenshotDir = path.join(
+  416 |       app.getPath("userData"),
+  417 |       "extra_screenshots"
+  418 |     )
+  419 | 
+  420 |     // Create directories if they don't exist
+  421 |     if (!fs.existsSync(this.screenshotDir)) {
+  422 |       fs.mkdirSync(this.screenshotDir)
+  423 |     }
+  424 |     if (!fs.existsSync(this.extraScreenshotDir)) {
+  425 |       fs.mkdirSync(this.extraScreenshotDir)
+  426 |     }
+  427 |   }
+  428 | 
+  429 |   /**
+  430 |    * Captures a screenshot using Electron's native desktopCapturer API.
+  431 |    * Supports multi-monitor setups by selecting the appropriate display source.
+  432 |    *
+  433 |    * @param outputPath Path to save the PNG file
+  434 |    * @param area Optional rectangle to crop the screenshot (in screen coordinates)
+  435 |    * @throws Error if screen capture fails or permissions are denied
+  436 |    */
+  437 |   private async captureWithDesktopCapturer(
+  438 |     outputPath: string,
+  439 |     area?: Electron.Rectangle,
+  440 |     preferredDisplay?: Electron.Display
+  441 |   ): Promise<void> {
+  442 |     // Abort early if screen recording is not usable. assertScreenRecordingPermission()
+  443 |     // covers all macOS TCC states (denied, restricted, not-determined) with clear
+  444 |     // user-facing messages. On non-Darwin platforms this is a no-op.
+  445 |     assertScreenRecordingPermission();
+  446 | 
+  447 |     let targetDisplay: Electron.Display;
+  448 | 
+  449 |     if (preferredDisplay) {
+  450 |       targetDisplay = preferredDisplay;
+  451 |     } else if (area) {
+  452 |       // Find which display contains the selection area
+  453 |       targetDisplay = getDisplayContainingRect(area);
+  454 |     } else {
+  455 |       targetDisplay = screen.getPrimaryDisplay();
+  456 |     }
+  457 |     
+  458 |     const { scaleFactor } = targetDisplay;
+  459 |     const displayBounds = targetDisplay.bounds;
+  460 |     
+  461 |     console.log(`[ScreenshotHelper] Target display bounds: ${JSON.stringify(displayBounds)}, scale: ${scaleFactor}`);
+  462 |     
+  463 |     let sources: Electron.DesktopCapturerSource[];
+  464 | 
+  465 |     try {
+  466 |       // thumbnailSize: use the display's logical resolution.
+  467 |       // Electron's DesktopCapturer already returns native-pixel-density images
+  468 |       // regardless of the requested size. Requesting w×scaleFactor forces it to
+  469 |       // decode a 2×–3× larger texture (e.g. 5120×3200 on a Retina 2× display)
+  470 |       // in a blocking main-thread call, adding 50–200ms of latency with zero
+  471 |       // image-quality benefit since we immediately write the result to PNG.
+  472 |       const thumbnailSize = {
+  473 |         width: displayBounds.width,
+  474 |         height: displayBounds.height
+  475 |       };
+  476 | 
+  477 |       sources = await desktopCapturer.getSources({
+  478 |         types: ['screen'],
+  479 |         thumbnailSize
+  480 |       });
+  481 |       console.log(`[ScreenshotHelper] Found ${sources.length} screen source(s)`);
+  482 |     } catch (error) {
+  483 |       console.error('[ScreenshotHelper] desktopCapturer.getSources failed:', error);
+  484 |       // Handle specific error types
+  485 |       if ((error as NodeJS.ErrnoException).name === 'NotAllowedError') {
+  486 |         throw new Error(
+  487 |           'Screen capture permission denied. Please grant screen recording permission in System Settings > Privacy & Security > Screen Recording.'
+  488 |         );
+  489 |       }
+  490 |       if ((error as NodeJS.ErrnoException).name === 'NotFoundError') {
+  491 |         throw new Error('No screen sources available. Please ensure at least one display is connected.');
+  492 |       }
+  493 |       throw new Error(`Failed to capture screen: ${(error as Error).message}`);
+  494 |     }
+  495 | 
+  496 |     if (sources.length === 0) {
+  497 |       console.error('[ScreenshotHelper] No screen sources found');
+  498 |       throw new Error(
+  499 |         'No screen sources available. Check screen recording permissions in System Settings > Privacy & Security > Screen Recording.'
+  500 |       );
+  501 |     }
+  502 | 
+  503 |     // Find the source matching our target display using reliable display_id mapping
+  504 |     const targetDisplayId = targetDisplay.id.toString();
+  505 |     let selectedSource: Electron.DesktopCapturerSource | null = null;
+  506 |     
+  507 |     // Build a map of sources by display_id (same logic as in getDisplaysIntersectingSelection)
+  508 |     for (const source of sources) {
+  509 |       if ('display_id' in source && source.display_id) {
+  510 |         console.log(`[ScreenshotHelper] Source: ${source.name}, display_id: ${source.display_id}`);
+  511 |         if (source.display_id === targetDisplayId) {
+  512 |           selectedSource = source;
+  513 |           console.log(`[ScreenshotHelper] Matched source by display_id: ${source.display_id}`);
+  514 |         }
+  515 |       }
+  516 |     }
+  517 |     
+  518 |     // Last resort: use first source
+  519 |     if (!selectedSource) {
+  520 |       console.warn(`[ScreenshotHelper] display_id ${targetDisplayId} not found in sources, using first available`);
+  521 |       selectedSource = sources[0];
+  522 |     }
+  523 |     
+  524 |     console.log(`[ScreenshotHelper] Final source: ${selectedSource.name} (id: ${selectedSource.id})`);
+  525 |     
+  526 |     let image = selectedSource.thumbnail;
+  527 | 
+  528 |     if (area) {
+  529 |       // Crop rect: area is in absolute screen coordinates. The returned thumbnail
+  530 |       // is in native device pixels (Electron scales it up internally), so we
+  531 |       // must apply scaleFactor to map from logical screen coords to pixel coords.
+  532 |       const cropX = Math.round((area.x - displayBounds.x) * scaleFactor);
+  533 |       const cropY = Math.round((area.y - displayBounds.y) * scaleFactor);
+  534 | 
+  535 |       const croppedArea = {
+  536 |         x: Math.max(0, cropX),
+  537 |         y: Math.max(0, cropY),
+  538 |         width: Math.round(area.width * scaleFactor),
+  539 |         height: Math.round(area.height * scaleFactor)
+  540 |       };
+  541 |       
+  542 |       console.log(`[ScreenshotHelper] Cropping relative to display: ${JSON.stringify(croppedArea)}`);
+  543 |       
+  544 |       // Ensure crop area is within image bounds
+  545 |       const imgWidth = image.getSize().width;
+  546 |       const imgHeight = image.getSize().height;
+  547 |       
+  548 |       if (croppedArea.x + croppedArea.width > imgWidth) {
+  549 |         croppedArea.width = imgWidth - croppedArea.x;
+  550 |       }
+  551 |       if (croppedArea.y + croppedArea.height > imgHeight) {
+  552 |         croppedArea.height = imgHeight - croppedArea.y;
+  553 |       }
+  554 |       
+  555 |       if (croppedArea.width > 0 && croppedArea.height > 0) {
+  556 |         image = image.crop(croppedArea);
+  557 |       } else {
+  558 |         console.warn('[ScreenshotHelper] Invalid crop area, skipping crop');
+  559 |       }
+  560 |     }
+  561 | 
+  562 |     try {
+  563 |       await fs.promises.writeFile(outputPath, image.toPNG());
+  564 |       console.log(`[ScreenshotHelper] Screenshot saved to: ${outputPath}`);
+  565 |     } catch (writeError) {
+  566 |       console.error('[ScreenshotHelper] Failed to write screenshot to disk:', writeError);
+  567 |       throw new Error(`Failed to save screenshot: ${(writeError as Error).message}`);
+  568 |     }
+  569 |   }
+  570 | 
+  571 |   /**
+  572 |    * Captures a virtual screen region by reading the intersecting displays and stitching them.
+  573 |    */
+  574 |   private async captureStitchedDesktopArea(outputPath: string, area: Electron.Rectangle): Promise<void> {
+  575 |     const captures = await getDisplaysIntersectingSelection(area);
+  576 |     const stitchedBuffer = await stitchImages(captures, area);
+  577 |     await fs.promises.writeFile(outputPath, stitchedBuffer);
+  578 |     console.log(`[ScreenshotHelper] Stitched screenshot saved to: ${outputPath}`);
+  579 |   }
+  580 | 
+  581 |   /**
+  582 |    * Platform-aware screenshot command builder.
+  583 |    * Linux-only in practice. macOS and Windows use desktopCapturer APIs instead.
+  584 |    */
+  585 |   private getScreenshotCommand(outputPath: string, interactive: boolean): string {
+  586 |     // Safety: outputPath must be within our controlled directories.
+  587 |     // Since we always construct paths using path.join(this.screenshotDir, uuidv4()),
+  588 |     // this assertion guards against any future regression where external input could reach here.
+  589 |     // This is a defense-in-depth measure against path traversal attacks.
+  590 |     const userDataDir = app.getPath('userData');
+  591 |     if (!outputPath.startsWith(userDataDir)) {
+  592 |       throw new Error(`[ScreenshotHelper] Refusing shell command for path outside userData: ${outputPath}`);
+  593 |     }
+  594 |     const safePath = outputPath.replace(/"/g, '\\"');
+  595 |     const platform = process.platform;
+  596 |     if (platform === 'linux') {
+  597 |       return interactive
+  598 |         ? `gnome-screenshot -a -f "${safePath}" 2>/dev/null || scrot -s "${safePath}" 2>/dev/null || import "${safePath}"`
+  599 |         : `gnome-screenshot -f "${safePath}" 2>/dev/null || scrot "${safePath}" 2>/dev/null || import -window root "${safePath}"`;
+  600 |     }
+  601 |     throw new Error(`Unsupported platform for screenshots: ${platform}`);
+  602 |   }
+  603 | 
+  604 |   public async takeScreenshot(preferredDisplay?: Electron.Display): Promise<string> {
+  605 |     try {
+  606 |       console.log('[ScreenshotHelper] Taking screenshot...');
+  607 | 
+  608 |       let screenshotPath = ""
+  609 | 
+  610 |       if (this.view === "queue") {
+  611 |         screenshotPath = path.join(this.screenshotDir, `${uuidv4()}.png`)
+  612 |         console.log(`[ScreenshotHelper] Using queue directory: ${screenshotPath}`);
+  613 |         if (process.platform === 'darwin') {
+  614 |           await this.captureWithDesktopCapturer(screenshotPath, undefined, preferredDisplay);
+  615 |         } else if (process.platform === 'win32') {
+  616 |           await this.captureWithDesktopCapturer(screenshotPath);
+  617 |         } else {
+  618 |           await shellExecAsync(this.getScreenshotCommand(screenshotPath, false))
+  619 |         }
+  620 | 
+  621 |         this.screenshotQueue.push(screenshotPath)
+  622 |         if (this.screenshotQueue.length > this.MAX_SCREENSHOTS) {
+  623 |           const removedPath = this.screenshotQueue.shift()
+  624 |           if (removedPath) {
+  625 |             try {
+  626 |               await fs.promises.unlink(removedPath)
+  627 |               console.log(`[ScreenshotHelper] Removed old screenshot: ${removedPath}`);
+  628 |             } catch (error) {
+  629 |               console.warn(`[ScreenshotHelper] Failed to remove old screenshot: ${removedPath}`, error)
+  630 |             }
+  631 |           }
+  632 |         }
+  633 |       } else {
+  634 |         screenshotPath = path.join(this.extraScreenshotDir, `${uuidv4()}.png`)
+  635 |         console.log(`[ScreenshotHelper] Using extra screenshots directory: ${screenshotPath}`);
+  636 |         if (process.platform === 'darwin') {
+  637 |           await this.captureWithDesktopCapturer(screenshotPath, undefined, preferredDisplay);
+  638 |         } else if (process.platform === 'win32') {
+  639 |           await this.captureWithDesktopCapturer(screenshotPath);
+  640 |         } else {
+  641 |           await shellExecAsync(this.getScreenshotCommand(screenshotPath, false))
+  642 |         }
+  643 | 
+  644 |         this.extraScreenshotQueue.push(screenshotPath)
+  645 |         if (this.extraScreenshotQueue.length > this.MAX_SCREENSHOTS) {
+  646 |           const removedPath = this.extraScreenshotQueue.shift()
+  647 |           if (removedPath) {
+  648 |             try {
+  649 |               await fs.promises.unlink(removedPath)
+  650 |               console.log(`[ScreenshotHelper] Removed old extra screenshot: ${removedPath}`);
+  651 |             } catch (error) {
+  652 |               console.warn(`[ScreenshotHelper] Failed to remove old extra screenshot: ${removedPath}`, error)
+  653 |             }
+  654 |           }
+  655 |         }
+  656 |       }
+  657 | 
+  658 |       console.log(`[ScreenshotHelper] Screenshot successful: ${screenshotPath}`);
+  659 |       return screenshotPath
+  660 |     } catch (error) {
+  661 |       console.error('[ScreenshotHelper] Failed to take screenshot:', error);
+  662 |       throw new Error(`Failed to take screenshot: ${error instanceof Error ? error.message : String(error)}`)
+  663 |     }
+  664 |   }
+  665 | 
+  666 |   public async takeSelectiveScreenshot(captureArea?: Electron.Rectangle): Promise<string> {
+  667 |     try {
+  668 |       console.log('[ScreenshotHelper] Taking selective screenshot...');
+  669 |       console.log(`[ScreenshotHelper] Capture area: ${captureArea ? JSON.stringify(captureArea) : 'user selection'}`);
+  670 | 
+  671 |       const screenshotPath = path.join(this.screenshotDir, `selective-${uuidv4()}.png`)
+  672 | 
+  673 |       if ((process.platform === 'win32' || process.platform === 'darwin') && captureArea) {
+  674 |         // Check if selection spans multiple displays
+  675 |         const isMulti = isMultiDisplaySelection(captureArea);
+  676 | 
+  677 |         if (isMulti) {
+  678 |           console.log('[ScreenshotHelper] Selection spans multiple displays - using stitched capture');
+  679 |           await this.captureStitchedDesktopArea(screenshotPath, captureArea);
+  680 |         } else {
+  681 |           console.log('[ScreenshotHelper] Selection within single display - using standard capture');
+  682 |           await this.captureWithDesktopCapturer(screenshotPath, captureArea);
+  683 |         }
+  684 |       } else if (process.platform === 'linux') {
+  685 |         // Linux: use interactive selection command
+  686 |         console.log('[ScreenshotHelper] Using interactive selection');
+  687 |         try {
+  688 |           await shellExecAsync(this.getScreenshotCommand(screenshotPath, true))
+  689 |         } catch (e: any) {
+  690 |           console.warn('[ScreenshotHelper] User cancelled selection or error occurred:', e);
+  691 |           throw new Error("Selection cancelled")
+  692 |         }
+  693 |       } else {
+  694 |         throw new Error('Selection bounds are required for this platform');
+  695 |       }
+  696 | 
+  697 |       // Verify file exists (user might have pressed Esc)
+  698 |       if (!fs.existsSync(screenshotPath)) {
+  699 |         console.warn('[ScreenshotHelper] Screenshot file not found after selection');
+  700 |         throw new Error("Selection cancelled")
+  701 |       }
+  702 | 
+  703 |       console.log(`[ScreenshotHelper] Selective screenshot successful: ${screenshotPath}`);
+  704 | 
+  705 |       // Add to queue so it appears in getScreenshots() and respects the cap
+  706 |       this.screenshotQueue.push(screenshotPath);
+  707 |       if (this.screenshotQueue.length > this.MAX_SCREENSHOTS) {
+  708 |         const removedPath = this.screenshotQueue.shift();
+  709 |         if (removedPath) {
+  710 |           try {
+  711 |             await fs.promises.unlink(removedPath);
+  712 |           } catch {
+  713 |             // best-effort cleanup
+  714 |           }
+  715 |         }
+  716 |       }
+  717 | 
+  718 |       return screenshotPath
+  719 |     } catch (error) {
+  720 |       console.error('[ScreenshotHelper] Failed to take selective screenshot:', error);
+  721 |       throw error
+  722 |     }
+  723 |   }
+  724 | 
+  725 |   public getView(): "queue" | "solutions" {
+  726 |     return this.view
+  727 |   }
+  728 | 
+  729 |   public setView(view: "queue" | "solutions"): void {
+  730 |     this.view = view
+  731 |   }
+  732 | 
+  733 |   public getScreenshotQueue(): string[] {
+  734 |     return this.screenshotQueue
+  735 |   }
+  736 | 
+  737 |   public getExtraScreenshotQueue(): string[] {
+  738 |     return this.extraScreenshotQueue
+  739 |   }
+  740 | 
+  741 |   public clearQueues(): void {
+  742 |     // Clear screenshotQueue
+  743 |     this.screenshotQueue.forEach((screenshotPath) => {
+  744 |       fs.unlink(screenshotPath, (err) => {
+  745 |         if (err) {
+  746 |           // console.error(`Error deleting screenshot at ${screenshotPath}:`, err)
+  747 |         }
+  748 |       })
+  749 |     })
+  750 |     this.screenshotQueue = []
+  751 | 
+  752 |     // Clear extraScreenshotQueue
+  753 |     this.extraScreenshotQueue.forEach((screenshotPath) => {
+  754 |       fs.unlink(screenshotPath, (err) => {
+  755 |         if (err) {
+  756 |           // console.error(
+  757 |           //   `Error deleting extra screenshot at ${screenshotPath}:`,
+  758 |           //   err
+  759 |           // )
+  760 |         }
+  761 |       })
+  762 |     })
+  763 |     this.extraScreenshotQueue = []
+  764 |   }
+  765 | 
+  766 |   public async getImagePreview(filepath: string): Promise<string> {
+  767 |     const maxRetries = 20
+  768 |     const delay = 250 // 5s total wait time
+  769 | 
+  770 |     for (let i = 0; i < maxRetries; i++) {
+  771 |       try {
+  772 |         if (fs.existsSync(filepath)) {
+  773 |           // Double check file size is > 0
+  774 |           const stats = await fs.promises.stat(filepath)
+  775 |           if (stats.size > 0) {
+  776 |             const data = await fs.promises.readFile(filepath)
+  777 |             return `data:image/png;base64,${data.toString("base64")}`
+  778 |           }
+  779 |         }
+  780 |       } catch (error) {
+  781 |         // console.log(`[ScreenshotHelper] Retry ${i + 1}/${maxRetries} failed:`, error)
+  782 |       }
+  783 |       // Wait for file system
+  784 |       await new Promise((resolve) => setTimeout(resolve, delay))
+  785 |     }
+  786 | 
+  787 |     throw new Error(`Failed to read screenshot after ${maxRetries} retries (${maxRetries * delay}ms): ${filepath}`)
+  788 |   }
+  789 | 
+  790 |   public async deleteScreenshot(
+  791 |     path: string
+  792 |   ): Promise<{ success: boolean; error?: string }> {
+  793 |     try {
+  794 |       await fs.promises.unlink(path)
+  795 |       if (this.view === "queue") {
+  796 |         this.screenshotQueue = this.screenshotQueue.filter(
+  797 |           (filePath) => filePath !== path
+  798 |         )
+  799 |       } else {
+  800 |         this.extraScreenshotQueue = this.extraScreenshotQueue.filter(
+  801 |           (filePath) => filePath !== path
+  802 |         )
+  803 |       }
+  804 |       return { success: true }
+  805 |     } catch (error) {
+  806 |       const msg = error instanceof Error ? error.message : String(error);
+  807 |       console.warn('[ScreenshotHelper] deleteScreenshot failed:', msg);
+  808 |       return { success: false, error: msg };
+  809 |     }
+  810 |   }
+  811 | }
+
+===== FILE: electron/SessionTracker.ts | total lines: 603 =====
+    1 | // SessionTracker.ts
+    2 | // Manages session state, transcript arrays, context windows, and epoch compaction.
+    3 | // Extracted from IntelligenceManager to decouple state management from LLM orchestration.
+    4 | 
+    5 | import { RecapLLM } from './llm';
+    6 | import { isVerboseLogging } from './verboseLog';
+    7 | 
+    8 | export interface TranscriptSegment {
+    9 |     marker?: string;
+   10 |     speaker: string;
+   11 |     text: string;
+   12 |     timestamp: number;
+   13 |     final: boolean;
+   14 |     confidence?: number;
+   15 | }
+   16 | 
+   17 | export interface SuggestionTrigger {
+   18 |     context: string;
+   19 |     lastQuestion: string;
+   20 |     confidence: number;
+   21 | }
+   22 | 
+   23 | // Context item matching Swift ContextManager structure
+   24 | export interface ContextItem {
+   25 |     role: 'interviewer' | 'user' | 'assistant';
+   26 |     text: string;
+   27 |     timestamp: number;
+   28 | }
+   29 | 
+   30 | export interface AssistantResponse {
+   31 |     text: string;
+   32 |     timestamp: number;
+   33 |     questionContext: string;
+   34 | }
+   35 | 
+   36 | export class SessionTracker {
+   37 |     // Context management (mirrors Swift ContextManager)
+   38 |     private contextItems: ContextItem[] = [];
+   39 |     private readonly contextWindowDuration: number = 120; // 120 seconds
+   40 |     private readonly maxContextItems: number = 500;
+   41 | 
+   42 |     // Last assistant message for follow-up mode
+   43 |     private lastAssistantMessage: string | null = null;
+   44 | 
+   45 |     // Temporal RAG: Track all assistant responses in session for anti-repetition
+   46 |     private assistantResponseHistory: AssistantResponse[] = [];
+   47 | 
+   48 |     // Meeting metadata
+   49 |     private currentMeetingMetadata: {
+   50 |         title?: string;
+   51 |         calendarEventId?: string;
+   52 |         source?: 'manual' | 'calendar';
+   53 |     } | null = null;
+   54 | 
+   55 |     // Full Session Tracking (Persisted)
+   56 |     private fullTranscript: TranscriptSegment[] = [];
+   57 |     private fullUsage: any[] = []; // UsageInteraction
+   58 |     private sessionStartTime: number = Date.now();
+   59 | 
+   60 |     // Rolling summarization: epoch summaries preserve early context when arrays are compacted
+   61 |     private static readonly MAX_EPOCH_SUMMARIES = 5;
+   62 |     private transcriptEpochSummaries: string[] = [];
+   63 |     private isCompacting: boolean = false;
+   64 | 
+   65 |     // Track interim interviewer segment
+   66 |     private lastInterimInterviewer: TranscriptSegment | null = null;
+   67 | 
+   68 |     // Detected coding question from transcript or screenshot extraction
+   69 |     private detectedCodingQuestion: string | null = null;
+   70 |     private codingQuestionSource: 'screenshot' | 'transcript' | null = null;
+   71 |     private codingQuestionSetAt: number | null = null;
+   72 | 
+   73 |     // Rolling buffer for multi-segment interviewer question detection
+   74 |     private recentInterviewerBuffer: { text: string; timestamp: number }[] = [];
+   75 |     private static readonly INTERVIEWER_BUFFER_WINDOW_MS = 5 * 60 * 1000; // 5 minutes
+   76 |     // Screenshot-detected question stays sticky for 3 min before transcript can override
+   77 |     private static readonly SCREENSHOT_STALE_MS = 3 * 60 * 1000;
+   78 | 
+   79 |     // Reference to RecapLLM for epoch summarization (injected later)
+   80 |     private recapLLM: RecapLLM | null = null;
+   81 | 
+   82 |     // Optional sink for every completed prompt/output (e.g. text-file writer).
+   83 |     // Keeps SessionTracker Electron-free: the main-process side (IntelligenceManager)
+   84 |     // injects the listener; plain Node unit tests leave it unset.
+   85 |     private usageListener: ((entry: any) => void) | null = null;
+   86 | 
+   87 |     // ============================================
+   88 |     // Configuration
+   89 |     // ============================================
+   90 | 
+   91 |     public setRecapLLM(recapLLM: RecapLLM | null): void {
+   92 |         this.recapLLM = recapLLM;
+   93 |     }
+   94 | 
+   95 |     public setUsageListener(listener: ((entry: any) => void) | null): void {
+   96 |         this.usageListener = listener;
+   97 |     }
+   98 | 
+   99 |     private notifyUsage(entry: any): void {
+  100 |         if (!this.usageListener) return;
+  101 |         try {
+  102 |             this.usageListener(entry);
+  103 |         } catch (e) {
+  104 |             // Non-fatal: a failed text-file write must never break the LLM flow.
+  105 |             console.warn('[SessionTracker] usage listener failed (non-fatal):', e);
+  106 |         }
+  107 |     }
+  108 | 
+  109 |     public setMeetingMetadata(metadata: any): void {
+  110 |         this.currentMeetingMetadata = metadata;
+  111 |     }
+  112 | 
+  113 |     public getMeetingMetadata() {
+  114 |         return this.currentMeetingMetadata;
+  115 |     }
+  116 | 
+  117 |     public clearMeetingMetadata(): void {
+  118 |         this.currentMeetingMetadata = null;
+  119 |     }
+  120 | 
+  121 |     // ============================================
+  122 |     // Coding Question Tracking
+  123 |     // ============================================
+  124 | 
+  125 |     /**
+  126 |      * Set the current coding question.
+  127 |      * Priority rules (avoids stale Q1 blocking Q2 detection in multi-question interviews):
+  128 |      *  - Screenshot → always stored immediately (explicit user action via Solve)
+  129 |      *  - Transcript → stored if nothing is known yet, OR if existing question is also from
+  130 |      *    transcript (newer detection = newer question), OR if screenshot question is stale
+  131 |      *    (> 3 min old — user likely moved to the next question)
+  132 |      */
+  133 |     setCodingQuestion(question: string, source: 'screenshot' | 'transcript'): void {
+  134 |         const now = Date.now();
+  135 |         const trimmed = question.trim();
+  136 |         if (!trimmed) return;
+  137 | 
+  138 |         if (this.detectedCodingQuestion === null) {
+  139 |             // Nothing stored — accept any source
+  140 |             this.detectedCodingQuestion = trimmed;
+  141 |             this.codingQuestionSource = source;
+  142 |             this.codingQuestionSetAt = now;
+  143 |             console.log(`[SessionTracker] Coding question stored`, { source, length: trimmed.length });
+  144 |             return;
+  145 |         }
+  146 | 
+  147 |         if (source === 'screenshot') {
+  148 |             // Screenshot always updates immediately (explicit user Solve action)
+  149 |             this.detectedCodingQuestion = trimmed;
+  150 |             this.codingQuestionSource = source;
+  151 |             this.codingQuestionSetAt = now;
+  152 |             console.log(`[SessionTracker] Coding question updated via screenshot`, { length: trimmed.length });
+  153 |             return;
+  154 |         }
+  155 | 
+  156 |         // source === 'transcript'
+  157 |         const isStale = this.codingQuestionSetAt !== null
+  158 |             && (now - this.codingQuestionSetAt) > SessionTracker.SCREENSHOT_STALE_MS;
+  159 |         const canOverride = this.codingQuestionSource === 'transcript' || isStale;
+  160 | 
+  161 |         if (canOverride) {
+  162 |             this.detectedCodingQuestion = trimmed;
+  163 |             this.codingQuestionSource = source;
+  164 |             this.codingQuestionSetAt = now;
+  165 |             console.log(`[SessionTracker] Coding question updated via transcript`, { source: this.codingQuestionSource, stale: isStale, length: trimmed.length });
+  166 |         } else {
+  167 |             console.log(`[SessionTracker] Transcript question ignored — screenshot question is recent (< ${SessionTracker.SCREENSHOT_STALE_MS / 1000}s)`);
+  168 |         }
+  169 |     }
+  170 | 
+  171 |     getDetectedCodingQuestion(): { question: string | null; source: 'screenshot' | 'transcript' | null } {
+  172 |         return { question: this.detectedCodingQuestion, source: this.codingQuestionSource };
+  173 |     }
+  174 | 
+  175 |     clearCodingQuestion(): void {
+  176 |         this.detectedCodingQuestion = null;
+  177 |         this.codingQuestionSource = null;
+  178 |         this.codingQuestionSetAt = null;
+  179 |         this.recentInterviewerBuffer = [];
+  180 |     }
+  181 | 
+  182 |     /**
+  183 |      * Clear all mode-specific transient context.
+  184 |      * Called when the user switches modes mid-meeting to prevent the old mode's
+  185 |      * context (Interviewer Q's, JD context, assistant responses, etc.) from
+  186 |      * bleeding into the new mode's responses.
+  187 |      */
+  188 |     clearSessionContext(): void {
+  189 |         this.contextItems = [];
+  190 |         this.detectedCodingQuestion = null;
+  191 |         this.codingQuestionSource = null;
+  192 |         this.codingQuestionSetAt = null;
+  193 |         this.recentInterviewerBuffer = [];
+  194 |         this.lastAssistantMessage = null;
+  195 |         this.assistantResponseHistory = [];
+  196 |         this.lastInterimInterviewer = null;
+  197 |         console.log('[SessionTracker] Mode-specific session context cleared');
+  198 |     }
+  199 | 
+  200 |     /**
+  201 |      * Heuristic to decide if an interviewer statement looks like a coding question.
+  202 |      * Requires ≥2 of the signal patterns and minimum length to avoid false positives
+  203 |      * on casual conversation ("can you implement X?" → yes, "sounds good!" → no).
+  204 |      */
+  205 |     private looksLikeCodingQuestion(text: string): boolean {
+  206 |         if (text.length < 50) return false;
+  207 |         const patterns = [
+  208 |             /\b(implement|write|code|solve|design|build|create)\b/i,
+  209 |             /\b(given\s+(an?|the)\s+(array|string|list|tree|graph|matrix|number|integer|node|linked list|stack|queue|heap))\b/i,
+  210 |             /\b(return|find\s+(all|the|a|any)|count|check\s+if|determine|calculate|maximize|minimize|sort)\b/i,
+  211 |             /\b(function|method|algorithm|data structure|class)\b/i,
+  212 |             /\b(O\(n\)|time complexity|space complexity|optimal|efficient|brute force)\b/i,
+  213 |             /\b(two sum|three sum|binary search|dynamic programming|BFS|DFS|palindrome|anagram|substring|subarray|rotation)\b/i,
+  214 |         ];
+  215 |         const matchCount = patterns.filter(p => p.test(text)).length;
+  216 |         return matchCount >= 2;
+  217 |     }
+  218 | 
+  219 |     // ============================================
+  220 |     // Context Management
+  221 |     // ============================================
+  222 | 
+  223 |     /**
+  224 |      * Add a transcript segment to context.
+  225 |      * Only stores FINAL transcripts.
+  226 |      * Returns { role, isRefinementCandidate } so the engine can decide whether to trigger follow-up.
+  227 |      */
+  228 |     addTranscript(segment: TranscriptSegment): { role: 'interviewer' | 'user' | 'assistant' } | null {
+  229 |         if (!segment.final) return null;
+  230 | 
+  231 |         const role = this.mapSpeakerToRole(segment.speaker);
+  232 |         const text = segment.text.trim();
+  233 | 
+  234 |         if (!text) return null;
+  235 | 
+  236 |         // Deduplicate: check if this exact item already exists
+  237 |         const lastItem = this.contextItems[this.contextItems.length - 1];
+  238 |         if (lastItem &&
+  239 |             lastItem.role === role &&
+  240 |             Math.abs(lastItem.timestamp - segment.timestamp) < 500 &&
+  241 |             lastItem.text === text) {
+  242 |             return null;
+  243 |         }
+  244 | 
+  245 |         this.contextItems.push({
+  246 |             role,
+  247 |             text,
+  248 |             timestamp: segment.timestamp
+  249 |         });
+  250 | 
+  251 |         this.evictOldEntries();
+  252 | 
+  253 |         // Filter out internal system prompts that might be passed via IPC
+  254 |         const isInternalPrompt = text.startsWith("You are a real-time interview assistant") ||
+  255 |             text.startsWith("You are a helper") ||
+  256 |             text.startsWith("CONTEXT:");
+  257 | 
+  258 |         if (!isInternalPrompt) {
+  259 |             // Add to session transcript
+  260 |             this.fullTranscript.push(segment);
+  261 |             // Compact transcript with summarization instead of losing early context
+  262 |             // Fire-and-forget: sync context; errors are caught internally
+  263 |             void this.compactTranscriptIfNeeded().catch(e =>
+  264 |                 console.warn('[SessionTracker] compactTranscript error (non-fatal):', e)
+  265 |             );
+  266 |         }
+  267 | 
+  268 |         return { role };
+  269 |     }
+  270 | 
+  271 |     /**
+  272 |      * Add assistant-generated message to context
+  273 |      */
+  274 |     addAssistantMessage(text: string): void {
+  275 |         console.log(`[SessionTracker] addAssistantMessage called`, { length: text.length });
+  276 | 
+  277 |         // Natively-style filtering
+  278 |         if (!text) return;
+  279 | 
+  280 |         const cleanText = text.trim();
+  281 |         if (cleanText.length < 10) {
+  282 |             console.warn(`[SessionTracker] Ignored short message (<10 chars)`);
+  283 |             return;
+  284 |         }
+  285 | 
+  286 |         if (cleanText.includes("I'm not sure") || cleanText.includes("I can't answer")) {
+  287 |             console.warn(`[SessionTracker] Ignored fallback message`);
+  288 |             return;
+  289 |         }
+  290 | 
+  291 |         this.contextItems.push({
+  292 |             role: 'assistant',
+  293 |             text: cleanText,
+  294 |             timestamp: Date.now()
+  295 |         });
+  296 | 
+  297 |         // Also add to fullTranscript so it persists in the session history (and summaries)
+  298 |         this.fullTranscript.push({
+  299 |             speaker: 'assistant',
+  300 |             text: cleanText,
+  301 |             timestamp: Date.now(),
+  302 |             final: true,
+  303 |             confidence: 1.0
+  304 |         });
+  305 | 
+  306 |         // Compact transcript with summarization instead of losing early context
+  307 |         // Fire-and-forget: sync context; errors are caught internally
+  308 |         void this.compactTranscriptIfNeeded().catch(e =>
+  309 |             console.warn('[SessionTracker] compactTranscript error (non-fatal):', e)
+  310 |         );
+  311 | 
+  312 |         this.lastAssistantMessage = cleanText;
+  313 | 
+  314 |         // Temporal RAG: Track response history for anti-repetition
+  315 |         this.assistantResponseHistory.push({
+  316 |             text: cleanText,
+  317 |             timestamp: Date.now(),
+  318 |             questionContext: this.getLastInterviewerTurn() || 'unknown'
+  319 |         });
+  320 | 
+  321 |         // Keep history bounded (last 10 responses)
+  322 |         if (this.assistantResponseHistory.length > 10) {
+  323 |             this.assistantResponseHistory = this.assistantResponseHistory.slice(-10);
+  324 |         }
+  325 | 
+  326 |         console.log(`[SessionTracker] lastAssistantMessage updated, history size: ${this.assistantResponseHistory.length}`);
+  327 |         this.evictOldEntries();
+  328 |     }
+  329 | 
+  330 |     /**
+  331 |      * Handle incoming transcript from native audio service
+  332 |      */
+  333 |     handleTranscript(segment: TranscriptSegment): { role: 'interviewer' | 'user' | 'assistant' } | null {
+  334 |         // Track interim segments for interviewer to prevent data loss on stop
+  335 |         if (segment.speaker === 'user') {
+  336 |             if (isVerboseLogging() && (Math.random() < 0.05 || segment.final)) {
+  337 |                 console.log(`[SessionTracker] RX User Segment`, { final: segment.final, length: segment.text.length });
+  338 |             }
+  339 |         }
+  340 |         if (segment.speaker === 'interviewer') {
+  341 |             if (isVerboseLogging() && (Math.random() < 0.05 || segment.final)) {
+  342 |                 console.log(`[SessionTracker] RX Interviewer Segment`, { final: segment.final, length: segment.text.length });
+  343 |             }
+  344 | 
+  345 |             if (!segment.final) {
+  346 |                 this.lastInterimInterviewer = segment;
+  347 |             } else {
+  348 |                 this.lastInterimInterviewer = null;
+  349 | 
+  350 |                 // Add segment to rolling buffer and evict old entries
+  351 |                 this.recentInterviewerBuffer.push({ text: segment.text, timestamp: segment.timestamp });
+  352 |                 const bufferCutoff = Date.now() - SessionTracker.INTERVIEWER_BUFFER_WINDOW_MS;
+  353 |                 this.recentInterviewerBuffer = this.recentInterviewerBuffer.filter(e => e.timestamp >= bufferCutoff);
+  354 | 
+  355 |                 // Test single segment first; if no match, test accumulated recent turns
+  356 |                 // (interviewer may state a problem across multiple speech segments)
+  357 |                 if (this.looksLikeCodingQuestion(segment.text)) {
+  358 |                     this.setCodingQuestion(segment.text, 'transcript');
+  359 |                 } else if (this.recentInterviewerBuffer.length > 1) {
+  360 |                     const combinedText = this.recentInterviewerBuffer.map(e => e.text).join(' ');
+  361 |                     if (this.looksLikeCodingQuestion(combinedText)) {
+  362 |                         this.setCodingQuestion(combinedText, 'transcript');
+  363 |                     }
+  364 |                 }
+  365 |             }
+  366 |         }
+  367 | 
+  368 |         return this.addTranscript(segment);
+  369 |     }
+  370 | 
+  371 |     // ============================================
+  372 |     // Context Accessors
+  373 |     // ============================================
+  374 | 
+  375 |     /**
+  376 |      * Get context items within the last N seconds
+  377 |      */
+  378 |     getContext(lastSeconds: number = 120): ContextItem[] {
+  379 |         const cutoff = Date.now() - (lastSeconds * 1000);
+  380 |         return this.contextItems.filter(item => item.timestamp >= cutoff);
+  381 |     }
+  382 | 
+  383 |     getLastAssistantMessage(): string | null {
+  384 |         return this.lastAssistantMessage;
+  385 |     }
+  386 | 
+  387 |     getAssistantResponseHistory(): AssistantResponse[] {
+  388 |         return this.assistantResponseHistory;
+  389 |     }
+  390 | 
+  391 |     getLastInterimInterviewer(): TranscriptSegment | null {
+  392 |         return this.lastInterimInterviewer;
+  393 |     }
+  394 | 
+  395 |     /**
+  396 |      * Get formatted context string for LLM prompts
+  397 |      */
+  398 |     getFormattedContext(lastSeconds: number = 120): string {
+  399 |         const items = this.getContext(lastSeconds);
+  400 |         return items.map(item => {
+  401 |             const label = item.role === 'interviewer' ? 'INTERVIEWER' :
+  402 |                 item.role === 'user' ? 'ME' :
+  403 |                     'ASSISTANT (PREVIOUS SUGGESTION)';
+  404 |             return `[${label}]: ${item.text}`;
+  405 |         }).join('\n');
+  406 |     }
+  407 | 
+  408 |     /**
+  409 |      * Get the last interviewer turn
+  410 |      */
+  411 |     getLastInterviewerTurn(): string | null {
+  412 |         for (let i = this.contextItems.length - 1; i >= 0; i--) {
+  413 |             if (this.contextItems[i].role === 'interviewer') {
+  414 |                 return this.contextItems[i].text;
+  415 |             }
+  416 |         }
+  417 |         return null;
+  418 |     }
+  419 | 
+  420 |     /**
+  421 |      * Get full session context from accumulated transcript (User + Interviewer + Assistant)
+  422 |      */
+  423 |     getFullSessionContext(): string {
+  424 |         const recentTranscript = this.fullTranscript.map(segment => {
+  425 |             const role = this.mapSpeakerToRole(segment.speaker);
+  426 |             const label = role === 'interviewer' ? 'INTERVIEWER' :
+  427 |                 role === 'user' ? 'ME' :
+  428 |                     'ASSISTANT';
+  429 |             return `[${label}]: ${segment.text}`;
+  430 |         }).join('\n');
+  431 | 
+  432 |         // Prepend epoch summaries for full session context preservation
+  433 |         if (this.transcriptEpochSummaries.length > 0) {
+  434 |             const epochContext = this.transcriptEpochSummaries.join('\n---\n');
+  435 |             return `[SESSION HISTORY - EARLIER DISCUSSION]\n${epochContext}\n\n[RECENT TRANSCRIPT]\n${recentTranscript}`;
+  436 |         }
+  437 | 
+  438 |         return recentTranscript;
+  439 |     }
+  440 | 
+  441 |     // ============================================
+  442 |     // Session Data Accessors (for MeetingPersistence)
+  443 |     // ============================================
+  444 | 
+  445 |     getFullTranscript(): TranscriptSegment[] {
+  446 |         return this.fullTranscript;
+  447 |     }
+  448 | 
+  449 |     getFullUsage(): any[] {
+  450 |         return this.fullUsage;
+  451 |     }
+  452 | 
+  453 |     getSessionStartTime(): number {
+  454 |         return this.sessionStartTime;
+  455 |     }
+  456 | 
+  457 |     // ============================================
+  458 |     // Usage Tracking
+  459 |     // ============================================
+  460 | 
+  461 |     /**
+  462 |      * Cap usage array with simple eviction (usage doesn't need summarization)
+  463 |      */
+  464 |     capUsageArray(): void {
+  465 |         if (this.fullUsage.length > 500) {
+  466 |             this.fullUsage = this.fullUsage.slice(-500);
+  467 |         }
+  468 |     }
+  469 | 
+  470 |     /**
+  471 |      * Public method to log usage from external sources (e.g. IPC direct chat)
+  472 |      */
+  473 |     logUsage(type: string, question: string, answer: string): void {
+  474 |         const entry = {
+  475 |             type,
+  476 |             timestamp: Date.now(),
+  477 |             question,
+  478 |             answer
+  479 |         };
+  480 |         this.fullUsage.push(entry);
+  481 |         this.notifyUsage(entry);
+  482 |     }
+  483 | 
+  484 |     pushUsage(entry: any): void {
+  485 |         this.fullUsage.push(entry);
+  486 |         this.capUsageArray();
+  487 |         this.notifyUsage(entry);
+  488 |     }
+  489 | 
+  490 |     // ============================================
+  491 |     // Interim Transcript Flush
+  492 |     // ============================================
+  493 | 
+  494 |     /**
+  495 |      * Force-save any pending interim transcript (called on meeting stop)
+  496 |      */
+  497 |     flushInterimTranscript(): void {
+  498 |         if (this.lastInterimInterviewer) {
+  499 |             console.log('[SessionTracker] Force-saving pending interim transcript', { length: this.lastInterimInterviewer.text.length });
+  500 |             const finalSegment = { ...this.lastInterimInterviewer, final: true };
+  501 |             this.addTranscript(finalSegment);
+  502 |             this.lastInterimInterviewer = null;
+  503 |         }
+  504 |     }
+  505 | 
+  506 |     // ============================================
+  507 |     // Reset
+  508 |     // ============================================
+  509 | 
+  510 |     reset(): void {
+  511 |         this.contextItems = [];
+  512 |         this.fullTranscript = [];
+  513 |         this.fullUsage = [];
+  514 |         this.transcriptEpochSummaries = [];
+  515 |         this.sessionStartTime = Date.now();
+  516 |         this.lastAssistantMessage = null;
+  517 |         this.assistantResponseHistory = [];
+  518 |         this.lastInterimInterviewer = null;
+  519 |         this.detectedCodingQuestion = null;
+  520 |         this.codingQuestionSource = null;
+  521 |         this.codingQuestionSetAt = null;
+  522 |         this.recentInterviewerBuffer = [];
+  523 |     }
+  524 | 
+  525 |     // ============================================
+  526 |     // Private Helpers
+  527 |     // ============================================
+  528 | 
+  529 |     mapSpeakerToRole(speaker: string): 'interviewer' | 'user' | 'assistant' {
+  530 |         if (speaker === 'user') return 'user';
+  531 |         if (speaker === 'assistant') return 'assistant';
+  532 |         return 'interviewer'; // system audio = interviewer
+  533 |     }
+  534 | 
+  535 |     private evictOldEntries(): void {
+  536 |         const cutoff = Date.now() - (this.contextWindowDuration * 1000);
+  537 |         this.contextItems = this.contextItems.filter(item => item.timestamp >= cutoff);
+  538 | 
+  539 |         // Safety limit
+  540 |         if (this.contextItems.length > this.maxContextItems) {
+  541 |             this.contextItems = this.contextItems.slice(-this.maxContextItems);
+  542 |         }
+  543 |     }
+  544 | 
+  545 |     /**
+  546 |      * Compact transcript buffer by summarizing oldest entries into an epoch summary.
+  547 |      * Called instead of raw slice() to preserve early meeting context.
+  548 |      */
+  549 |     private async compactTranscriptIfNeeded(): Promise<void> {
+  550 |         if (this.fullTranscript.length <= 1800 || this.isCompacting) return;
+  551 | 
+  552 |         this.isCompacting = true;
+  553 |         try {
+  554 |             // Take the oldest 500 entries to summarize
+  555 |             const summarizeCount = 500;
+  556 |             const oldEntries = this.fullTranscript.slice(0, summarizeCount);
+  557 |             const summaryInput = oldEntries.map(seg => {
+  558 |                 const role = this.mapSpeakerToRole(seg.speaker);
+  559 |                 const label = role === 'interviewer' ? 'INTERVIEWER' :
+  560 |                     role === 'user' ? 'ME' : 'ASSISTANT';
+  561 |                 return `[${label}]: ${seg.text}`;
+  562 |             }).join('\n');
+  563 | 
+  564 |             // Fire-and-forget LLM summarization (non-blocking)
+  565 |             if (this.recapLLM) {
+  566 |                 try {
+  567 |                     const epochSummary = await this.recapLLM.generate(
+  568 |                         `Summarize this conversation segment into 3-5 concise bullet points preserving key topics, decisions, and questions:\n\n${summaryInput}`
+  569 |                     );
+  570 |                     if (epochSummary && epochSummary.trim().length > 0) {
+  571 |                         this.transcriptEpochSummaries.push(epochSummary.trim());
+  572 |                         console.log(`[SessionTracker] Epoch summary created (${this.transcriptEpochSummaries.length} total)`);
+  573 |                     } else {
+  574 |                         // Empty LLM response — store a basic marker so context is not lost
+  575 |                         const marker = `[Earlier discussion: ${oldEntries.length} segments summarized without transcript snippets.]`;
+  576 |                         this.transcriptEpochSummaries.push(marker);
+  577 |                     }
+  578 |                 } catch (e) {
+  579 |                     // If summarization fails, store a simple marker
+  580 |                     const fallback = `[Earlier discussion: ${oldEntries.length} segments summarized without transcript snippets.]`;
+  581 |                     this.transcriptEpochSummaries.push(fallback);
+  582 |                     console.warn('[SessionTracker] Epoch summarization failed, using fallback marker');
+  583 |                 }
+  584 |             } else {
+  585 |                 // BUG-03 fix: recapLLM not yet available — always push a plain marker so early
+  586 |                 // context is not silently discarded with no record in transcriptEpochSummaries.
+  587 |                 const marker = `[Earlier discussion (no LLM): ${oldEntries.length} segments summarized without transcript snippets.]`;
+  588 |                 this.transcriptEpochSummaries.push(marker);
+  589 |                 console.warn('[SessionTracker] recapLLM not available — storing plain epoch marker');
+  590 |             }
+  591 | 
+  592 |             // Cap epoch summaries to prevent LLM context window overflow
+  593 |             if (this.transcriptEpochSummaries.length > SessionTracker.MAX_EPOCH_SUMMARIES) {
+  594 |                 this.transcriptEpochSummaries = this.transcriptEpochSummaries.slice(-SessionTracker.MAX_EPOCH_SUMMARIES);
+  595 |             }
+  596 | 
+  597 |             // Evict ONLY the exact 500 oldest entries that we just summarized
+  598 |             this.fullTranscript = this.fullTranscript.slice(summarizeCount);
+  599 |         } finally {
+  600 |             this.isCompacting = false;
+  601 |         }
+  602 |     }
+  603 | }
+
+===== FILE: electron/SettingsWindowHelper.ts | total lines: 334 =====
+    1 | import { BrowserWindow, screen, app } from "electron"
+    2 | import { WindowHelper } from "./WindowHelper"
+    3 | import path from "node:path"
+    4 | 
+    5 | type WindowActivationOptions = { activate?: boolean };
+    6 | 
+    7 | const isDev = process.env.NODE_ENV === "development"
+    8 | 
+    9 | const startUrl = isDev
+   10 |     ? "http://localhost:5180"
+   11 |     : `file://${path.join(app.getAppPath(), "dist/index.html")}`
+   12 | 
+   13 | 
+   14 | async function loadUrlWithRetry(
+   15 |   win: BrowserWindow,
+   16 |   url: string,
+   17 |   tag: string,
+   18 |   maxAttempts = 10,
+   19 |   initialDelayMs = 500
+   20 | ): Promise<boolean> {
+   21 |   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+   22 |     try {
+   23 |       if (win.isDestroyed()) return false;
+   24 |       await win.loadURL(url);
+   25 |       console.log(`[SettingsWindowHelper:${tag}] Successfully loaded ${url} on attempt ${attempt}`);
+   26 |       return true;
+   27 |     } catch (err: any) {
+   28 |       const errorMessage = err.message || err;
+   29 |       console.warn(`[SettingsWindowHelper:${tag}] Attempt ${attempt}/${maxAttempts} failed: ${errorMessage}`);
+   30 |       
+   31 |       const isTransientError = errorMessage.includes('ERR_FAILED') || 
+   32 |                                errorMessage.includes('ERR_CONNECTION_REFUSED') ||
+   33 |                                errorMessage.includes('ERR_CONNECTION_RESET') ||
+   34 |                                errorMessage.includes('ERR_NAME_NOT_RESOLVED') ||
+   35 |                                errorMessage.includes('ERR_INTERNET_DISCONNECTED');
+   36 |       
+   37 |       if (!isTransientError) {
+   38 |         console.error(`[SettingsWindowHelper:${tag}] Non-transient error, stopping retries: ${errorMessage}`);
+   39 |         return false;
+   40 |       }
+   41 |       
+   42 |       if (attempt < maxAttempts) {
+   43 |         const delay = 500 * Math.pow(1.5, attempt - 1);
+   44 |         console.log(`[SettingsWindowHelper:${tag}] Retrying in ${delay}ms...`);
+   45 |         await new Promise((resolve) => setTimeout(resolve, delay));
+   46 |       }
+   47 |     }
+   48 |   }
+   49 |   console.error(`[SettingsWindowHelper:${tag}] All 10 loadURL attempts exhausted for ${url}`);
+   50 |   return false;
+   51 | }
+   52 | 
+   53 | export class SettingsWindowHelper {
+   54 |     private settingsWindow: BrowserWindow | null = null
+   55 |     private windowHelper: WindowHelper | null = null;
+   56 |     private contentProtection: boolean = false;
+   57 | 
+   58 |     private offsetX: number = 0
+   59 |     private offsetY: number = 0
+   60 | 
+   61 |     private lastBlurTime: number = 0
+   62 |     private ignoreBlur: boolean = false;
+   63 | 
+   64 |     constructor() { }
+   65 | 
+   66 |     public setIgnoreBlur(ignore: boolean): void {
+   67 |         this.ignoreBlur = ignore;
+   68 |     }
+   69 | 
+   70 |     public toggleWindow(x?: number, y?: number): void {
+   71 |         const mainWindow = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w !== this.settingsWindow);
+   72 |         if (mainWindow && x !== undefined && y !== undefined) {
+   73 |             const bounds = mainWindow.getBounds();
+   74 |             this.offsetX = x - bounds.x;
+   75 |             this.offsetY = y - (bounds.y + bounds.height);
+   76 |         }
+   77 | 
+   78 |         if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+   79 |             if (!this.settingsWindow.isVisible() && (Date.now() - this.lastBlurTime < 250)) {
+   80 |                 return;
+   81 |             }
+   82 | 
+   83 |             if (this.settingsWindow.isVisible()) {
+   84 |                 this.closeWindow();
+   85 |             } else {
+   86 |                 this.showWindow(x, y)
+   87 |             }
+   88 |         } else {
+   89 |             this.createWindow(x, y)
+   90 |         }
+   91 |     }
+   92 | 
+   93 |     public showWindow(x?: number, y?: number, options: WindowActivationOptions = {}): void {
+   94 |         if (!this.settingsWindow || this.settingsWindow.isDestroyed()) {
+   95 |             this.createWindow(x, y)
+   96 |             return
+   97 |         }
+   98 | 
+   99 |         const activate = options.activate ?? true;
+  100 | 
+  101 |         const mainWin = this.windowHelper?.getMainWindow();
+  102 |         if (mainWin && !mainWin.isDestroyed()) {
+  103 |             this.settingsWindow.setParentWindow(mainWin);
+  104 |         }
+  105 | 
+  106 |         if (x !== undefined && y !== undefined) {
+  107 |             this.settingsWindow.setPosition(Math.round(x), Math.round(y))
+  108 |         }
+  109 | 
+  110 |         this.ensureVisibleOnScreen();
+  111 | 
+  112 |         if (process.platform === 'win32' && this.contentProtection && !isDev) {
+  113 |             this.settingsWindow.setContentProtection(true);
+  114 |             if (activate) this.settingsWindow.show(); else this.settingsWindow.showInactive();
+  115 |             if (activate) this.settingsWindow.focus();
+  116 |         } else {
+  117 |             if (!isDev && this.contentProtection) {
+  118 |                 this.settingsWindow.setContentProtection(this.contentProtection);
+  119 |             }
+  120 |             if (activate) this.settingsWindow.show(); else this.settingsWindow.showInactive();
+  121 |             if (activate) this.settingsWindow.focus();
+  122 |         }
+  123 | 
+  124 |         if (process.platform === 'win32' && this.settingsWindow.isVisible()) {
+  125 |             this.settingsWindow.moveTop();
+  126 |         }
+  127 | 
+  128 |         // Open DevTools in dev mode for diagnosing renderer/Vite issues
+  129 |         if (isDev) {
+  130 |             this.settingsWindow.webContents.openDevTools({ mode: 'detach' });
+  131 |         }
+  132 | 
+  133 |         // Comprehensive renderer error listeners
+  134 |         this.settingsWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+  135 |           console.error(`[SettingsWindowHelper] did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+  136 |         });
+  137 | 
+  138 |         this.settingsWindow.webContents.on('render-process-gone', (_event, details) => {
+  139 |           console.error('[SettingsWindowHelper] Renderer crashed:', details.reason);
+  140 |           const settingsWindow = this.settingsWindow;
+  141 |           if (
+  142 |             details.reason !== 'clean-exit' &&
+  143 |             settingsWindow &&
+  144 |             !settingsWindow.isDestroyed()
+  145 |           ) {
+  146 |             settingsWindow.reload();
+  147 |           }
+  148 |         });
+  149 | 
+  150 |         this.settingsWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+  151 |           console.log(`[Renderer Console:${level}] ${message} (${sourceId}:${line})`);
+  152 |         });
+  153 | 
+  154 |         this.emitVisibilityChange(true);
+  155 |     }
+  156 | 
+  157 |     public reposition(mainBounds: Electron.Rectangle): void {
+  158 |         if (!this.settingsWindow || !this.settingsWindow.isVisible() || this.settingsWindow.isDestroyed()) return;
+  159 | 
+  160 |         const newX = mainBounds.x + this.offsetX;
+  161 |         const newY = mainBounds.y + mainBounds.height + this.offsetY;
+  162 | 
+  163 |         this.settingsWindow.setPosition(Math.round(newX), Math.round(newY));
+  164 |     }
+  165 | 
+  166 |     public closeWindow(): void {
+  167 |         if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+  168 |             this.settingsWindow.hide()
+  169 |             this.emitVisibilityChange(false);
+  170 |         }
+  171 |     }
+  172 | 
+  173 |     private emitVisibilityChange(isVisible: boolean): void {
+  174 |         const mainWindow = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w !== this.settingsWindow);
+  175 |         if (mainWindow) {
+  176 |             mainWindow.webContents.send('settings-visibility-changed', isVisible);
+  177 |         }
+  178 |     }
+  179 | 
+  180 |     private async createWindow(x?: number, y?: number, showWhenReady: boolean = true): Promise<void> {
+  181 |         const isMac = process.platform === 'darwin';
+  182 |         const windowSettings: Electron.BrowserWindowConstructorOptions = {
+  183 |             width: 200,
+  184 |             height: 238,
+  185 |             frame: false,
+  186 |             transparent: true,
+  187 |             resizable: false,
+  188 |             fullscreenable: false,
+  189 |             hasShadow: false,
+  190 |             alwaysOnTop: true,
+  191 |             backgroundColor: "#00000000",
+  192 |             show: false,
+  193 |             skipTaskbar: true,
+  194 |             webPreferences: {
+  195 |                 nodeIntegration: false,
+  196 |                 contextIsolation: true,
+  197 |                 preload: path.join(__dirname, "preload.js"),
+  198 |                 backgroundThrottling: false
+  199 |             },
+  200 |             ...(isMac ? { type: 'panel' as const } : {}),
+  201 |         }
+  202 | 
+  203 |         if (x !== undefined && y !== undefined) {
+  204 |             windowSettings.x = Math.round(x)
+  205 |             windowSettings.y = Math.round(y)
+  206 |         }
+  207 | 
+  208 |         this.settingsWindow = new BrowserWindow(windowSettings)
+  209 | 
+  210 |         // Match the overlay's topmost level on Windows. At the default level
+  211 |         // this popup can be painted behind the always-on-top assistant overlay.
+  212 |         if (process.platform === 'win32') {
+  213 |             this.settingsWindow.setAlwaysOnTop(true, 'screen-saver')
+  214 |         }
+  215 | 
+  216 |         if (process.platform === "darwin") {
+  217 |             this.settingsWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  218 |             this.settingsWindow.setHiddenInMissionControl(true)
+  219 |             this.settingsWindow.setAlwaysOnTop(true, "floating")
+  220 |         }
+  221 | 
+  222 |         console.log(`[SettingsWindowHelper] Creating Settings Window with Content Protection: ${this.contentProtection}`);
+  223 |         if (!isDev && this.contentProtection) {
+  224 |             this.settingsWindow.setContentProtection(this.contentProtection);
+  225 |         } else if (isDev) {
+  226 |             console.log('[SettingsWindowHelper] Skipping content protection in dev mode');
+  227 |         }
+  228 | 
+  229 |         const settingsUrl = isDev
+  230 |             ? `${startUrl}?window=settings`
+  231 |             : `${startUrl}?window=settings`
+  232 | 
+  233 |         // Handle ready-to-show - do NOT show yet, wait for did-finish-load
+  234 |         this.settingsWindow.once('ready-to-show', () => {
+  235 |             console.log('[SettingsWindowHelper] ready-to-show triggered');
+  236 |             if (process.platform === 'darwin' && this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+  237 |                 try {
+  238 |                     const { loadNativeModule } = require('./audio/nativeModuleLoader');
+  239 |                     const native = loadNativeModule();
+  240 |                     if (native && typeof native.applyStealthToWindow === 'function') {
+  241 |                         native.applyStealthToWindow(this.settingsWindow.getNativeWindowHandle());
+  242 |                     }
+  243 |                 } catch (e) {
+  244 |                     console.error('[SettingsWindowHelper] applyStealthToWindow failed:', e);
+  245 |                 }
+  246 |             }
+  247 |         });
+  248 | 
+  249 |         // Handle did-finish-load - only show after content is actually loaded
+  250 |         this.settingsWindow.webContents.once('did-finish-load', () => {
+  251 |           console.log('[SettingsWindowHelper] did-finish-load triggered, showing window');
+  252 |           if (showWhenReady) {
+  253 |             this.showWindow(this.settingsWindow?.getBounds().x || 0, this.settingsWindow?.getBounds().y || 0)
+  254 |           }
+  255 |         });
+  256 | 
+  257 |         // Handle renderer process crashes
+  258 |         this.settingsWindow.webContents.on('render-process-gone', (_event, details) => {
+  259 |           console.error('[SettingsWindowHelper] Renderer crashed:', details.reason);
+  260 |           if (details.reason !== 'clean-exit') {
+  261 |             this.settingsWindow.reload();
+  262 |           }
+  263 |         });
+  264 | 
+  265 |         // Execute resilient URL load with retry
+  266 |         const loadSuccess = await loadUrlWithRetry(this.settingsWindow, settingsUrl, 'settings');
+  267 |         if (!loadSuccess) {
+  268 |           console.error('[SettingsWindowHelper] Failed to load URL after all retries');
+  269 |         }
+  270 |     }
+  271 | 
+  272 |     private ensureVisibleOnScreen() {
+  273 |         if (!this.settingsWindow) return;
+  274 |         const { x, y, width, height } = this.settingsWindow.getBounds();
+  275 |         const display = screen.getDisplayNearestPoint({ x, y });
+  276 |         const bounds = display.workArea;
+  277 | 
+  278 |         let newX = x;
+  279 |         let newY = y;
+  280 | 
+  281 |         if (x + width > bounds.x + bounds.width) {
+  282 |             newX = bounds.x + bounds.width - width;
+  283 |         }
+  284 |         if (y + height > bounds.y + bounds.height) {
+  285 |             newY = bounds.y + bounds.height - height;
+  286 |         }
+  287 | 
+  288 |         this.settingsWindow.setPosition(newX, newY);
+  289 |     }
+  290 | 
+  291 |     public setContentProtection(enable: boolean): void {
+  292 |         console.log(`[SettingsWindowHelper] Setting content protection to: ${enable}`);
+  293 |         this.contentProtection = enable;
+  294 | 
+  295 |         if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+  296 |             this.settingsWindow.setContentProtection(enable);
+  297 |         }
+  298 |     }
+  299 | 
+  300 |     public setWindowHelper(wh: WindowHelper): void {
+  301 |         this.windowHelper = wh;
+  302 |     }
+  303 | 
+  304 |     public setWindowDimensions(width: number, height: number): void {
+  305 |         const mainWindow = this.windowHelper?.getMainWindow();
+  306 |         if (!mainWindow || mainWindow.isDestroyed()) return;
+  307 | 
+  308 |         const [currentX, currentY] = mainWindow.getPosition();
+  309 |         const primaryDisplay = screen.getPrimaryDisplay();
+  310 |         const workArea = primaryDisplay.workAreaSize;
+  311 |         const maxAllowedWidth = Math.floor(workArea.width * 0.9);
+  312 |         const newWidth = Math.min(width, maxAllowedWidth);
+  313 |         const newHeight = Math.ceil(height);
+  314 |         const maxX = workArea.width - newWidth;
+  315 |         const newX = Math.min(Math.max(currentX, 0), maxX);
+  316 | 
+  317 |         mainWindow.setBounds({
+  318 |             x: newX,
+  319 |             y: currentY,
+  320 |             width: newWidth,
+  321 |             height: newHeight
+  322 |         });
+  323 |     }
+  324 | 
+  325 |     public preloadWindow(): void {
+  326 |         if (!this.settingsWindow || this.settingsWindow.isDestroyed()) {
+  327 |             this.createWindow(0, 0, false);
+  328 |         }
+  329 |     }
+  330 | 
+  331 |     public getSettingsWindow(): BrowserWindow | null {
+  332 |         return this.settingsWindow;
+  333 |     }
+  334 | }
+
+===== FILE: electron/SilenceDetector.ts | total lines: 103 =====
+    1 | const SILENCE_THRESHOLD_MS = 1000;
+    2 | 
+    3 | const HALO_PATTERNS = [
+    4 |   "Thanks for watching",
+    5 |   "Thank you for watching",
+    6 |   "Chao",
+    7 |   "Like and subscribe",
+    8 |   "Subscribe",
+    9 |   "Bye",
+   10 |   "See you",
+   11 | ];
+   12 | 
+   13 | interface UtteranceState {
+   14 |   isSpeaking: boolean;
+   15 |   questionComplete: boolean;
+   16 |   silenceStartTime: number | null;
+   17 |   lastSpeechTime: number | null;
+   18 |   currentBuffer: string;
+   19 |   speaker: string | null;
+   20 | }
+   21 | 
+   22 | export class SilenceDetector {
+   23 |   private isSpeaking = false;
+   24 |   private questionComplete = false;
+   25 |   private silenceStartTime: number | null = null;
+   26 |   private lastSpeechTime: number | null = null;
+   27 |   private currentBuffer = "";
+   28 |   private speaker: string | null = null;
+   29 | 
+   30 |   feedAudio(isSilence: boolean, speaker: string): UtteranceState {
+   31 |     const now = Date.now();
+   32 | 
+   33 |     if (!isSilence) {
+   34 |       this.isSpeaking = true;
+   35 |       this.speaker = speaker;
+   36 |       this.lastSpeechTime = now;
+   37 |       this.silenceStartTime = null;
+   38 |     } else {
+   39 |       if (this.isSpeaking && this.silenceStartTime === null) {
+   40 |         this.silenceStartTime = now;
+   41 |       }
+   42 |     }
+   43 | 
+   44 |     if (
+   45 |       this.isSpeaking &&
+   46 |       this.silenceStartTime !== null &&
+   47 |       now - this.silenceStartTime >= SILENCE_THRESHOLD_MS
+   48 |     ) {
+   49 |       this.isSpeaking = false;
+   50 |       this.questionComplete = true;
+   51 |     }
+   52 | 
+   53 |     return this.getState();
+   54 |   }
+   55 | 
+   56 |   feedTranscript(
+   57 |     text: string,
+   58 |     speaker: string,
+   59 |     isFinal: boolean
+   60 |   ): { text: string; isComplete: boolean; filtered: boolean } {
+   61 |     const filtered = this.isHaloArtifact(text);
+   62 |     const outputText = filtered ? "" : text;
+   63 | 
+   64 |     if (filtered && isFinal) {
+   65 |       return { text: outputText, isComplete: false, filtered };
+   66 |     }
+   67 | 
+   68 |     const isComplete =
+   69 |       this.questionComplete ||
+   70 |       (isFinal &&
+   71 |         this.lastSpeechTime !== null &&
+   72 |         (this.silenceStartTime === null ||
+   73 |           Date.now() - this.silenceStartTime >= SILENCE_THRESHOLD_MS));
+   74 | 
+   75 |     return { text: outputText, isComplete, filtered };
+   76 |   }
+   77 | 
+   78 |   isHaloArtifact(text: string): boolean {
+   79 |     if (!text) return false;
+   80 |     const lower = text.toLowerCase();
+   81 |     return HALO_PATTERNS.some((pattern) => lower.includes(pattern.toLowerCase()));
+   82 |   }
+   83 | 
+   84 |   reset(): void {
+   85 |     this.isSpeaking = false;
+   86 |     this.questionComplete = false;
+   87 |     this.silenceStartTime = null;
+   88 |     this.lastSpeechTime = null;
+   89 |     this.currentBuffer = "";
+   90 |     this.speaker = null;
+   91 |   }
+   92 | 
+   93 |   private getState(): UtteranceState {
+   94 |     return {
+   95 |       isSpeaking: this.isSpeaking,
+   96 |       questionComplete: this.questionComplete,
+   97 |       silenceStartTime: this.silenceStartTime,
+   98 |       lastSpeechTime: this.lastSpeechTime,
+   99 |       currentBuffer: this.currentBuffer,
+  100 |       speaker: this.speaker,
+  101 |     };
+  102 |   }
+  103 | }
+
+===== FILE: electron/SpeakerDiarization.ts | total lines: 80 =====
+    1 | // SpeakerDiarization.ts
+    2 | // Multi-speaker diarization gates and explicit hardware routing for the native pipeline.
+    3 | // Routes Chromium desktopCapturer (system audio) as INTERVIEWER and microphone as CANDIDATE,
+    4 | // enforces the invariant that candidate speech never triggers AI response streams.
+    5 | 
+    6 | export interface AudioSourceConfig {
+    7 |   sourceType: 'desktopCapturer' | 'microphone';
+    8 |   sourceId?: string;
+    9 |   deviceId?: string;
+   10 |   speaker: 'INTERVIEWER' | 'CANDIDATE';
+   11 | }
+   12 | 
+   13 | export interface DiarizationState {
+   14 |   interviewerSpeaking: boolean;
+   15 |   candidateSpeaking: boolean;
+   16 |   lastActiveSpeaker: 'INTERVIEWER' | 'CANDIDATE' | null;
+   17 |   interviewerUtterances: number;
+   18 |   candidateUtterances: number;
+   19 | }
+   20 | 
+   21 | export class SpeakerDiarization {
+   22 |   private interviewerSpeaking = false;
+   23 |   private candidateSpeaking = false;
+   24 |   private lastActiveSpeaker: 'INTERVIEWER' | 'CANDIDATE' | null = null;
+   25 |   private interviewerUtterances = 0;
+   26 |   private candidateUtterances = 0;
+   27 | 
+   28 |   routeSource(config: AudioSourceConfig): AudioSourceConfig {
+   29 |     if (config.sourceType === 'desktopCapturer') {
+   30 |       config.speaker = 'INTERVIEWER';
+   31 |     } else if (config.sourceType === 'microphone') {
+   32 |       config.speaker = 'CANDIDATE';
+   33 |     }
+   34 |     return config;
+   35 |   }
+   36 | 
+   37 |   enforceCandidateGate(speaker: string, text: string): { blocked: boolean; reason?: string } {
+   38 |     if (speaker === 'CANDIDATE') {
+   39 |       return { blocked: true, reason: 'CANDIDATE_GATE' };
+   40 |     }
+   41 |     return { blocked: false };
+   42 |   }
+   43 | 
+   44 |   getDiarizationState(): DiarizationState {
+   45 |     return {
+   46 |       interviewerSpeaking: this.interviewerSpeaking,
+   47 |       candidateSpeaking: this.candidateSpeaking,
+   48 |       lastActiveSpeaker: this.lastActiveSpeaker,
+   49 |       interviewerUtterances: this.interviewerUtterances,
+   50 |       candidateUtterances: this.candidateUtterances,
+   51 |     };
+   52 |   }
+   53 | 
+   54 |   updateSpeakingState(speaker: 'INTERVIEWER' | 'CANDIDATE', isSpeaking: boolean): void {
+   55 |     if (speaker === 'INTERVIEWER') {
+   56 |       this.interviewerSpeaking = isSpeaking;
+   57 |     } else {
+   58 |       this.candidateSpeaking = isSpeaking;
+   59 |     }
+   60 | 
+   61 |     if (isSpeaking) {
+   62 |       this.lastActiveSpeaker = speaker;
+   63 |       if (speaker === 'INTERVIEWER') {
+   64 |         this.interviewerUtterances++;
+   65 |       } else {
+   66 |         this.candidateUtterances++;
+   67 |       }
+   68 |     }
+   69 |   }
+   70 | 
+   71 |   reset(): void {
+   72 |     this.interviewerSpeaking = false;
+   73 |     this.candidateSpeaking = false;
+   74 |     this.lastActiveSpeaker = null;
+   75 |     this.interviewerUtterances = 0;
+   76 |     this.candidateUtterances = 0;
+   77 |   }
+   78 | }
+   79 | 
+   80 | export const speakerDiarization = new SpeakerDiarization();
+
+===== FILE: electron/ThemeManager.ts | total lines: 102 =====
+    1 | import { nativeTheme, ipcMain, BrowserWindow, app } from 'electron';
+    2 | import * as path from 'path';
+    3 | import * as fs from 'fs';
+    4 | 
+    5 | export type ThemeMode = 'system' | 'light' | 'dark';
+    6 | export type ResolvedTheme = 'light' | 'dark';
+    7 | 
+    8 | interface ThemeConfig {
+    9 |     mode: ThemeMode;
+   10 | }
+   11 | 
+   12 | export class ThemeManager {
+   13 |     private static instance: ThemeManager;
+   14 |     private mode: ThemeMode = 'system';
+   15 |     private configPath: string;
+   16 | 
+   17 |     private constructor() {
+   18 |         this.configPath = path.join(app.getPath('userData'), 'theme-config.json');
+   19 |         this.loadConfig();
+   20 |         this.setupListeners();
+   21 |     }
+   22 | 
+   23 |     public static getInstance(): ThemeManager {
+   24 |         if (!ThemeManager.instance) {
+   25 |             ThemeManager.instance = new ThemeManager();
+   26 |         }
+   27 |         return ThemeManager.instance;
+   28 |     }
+   29 | 
+   30 |     private loadConfig() {
+   31 |         try {
+   32 |             if (fs.existsSync(this.configPath)) {
+   33 |                 const data = fs.readFileSync(this.configPath, 'utf8');
+   34 |                 const config = JSON.parse(data) as ThemeConfig;
+   35 |                 if (['system', 'light', 'dark'].includes(config.mode)) {
+   36 |                     this.mode = config.mode;
+   37 |                 }
+   38 |             }
+   39 |         } catch (error) {
+   40 |             console.error('Failed to load theme config:', error);
+   41 |         }
+   42 |     }
+   43 | 
+   44 |     private saveConfig() {
+   45 |         try {
+   46 |             const config: ThemeConfig = { mode: this.mode };
+   47 |             const tmpPath = this.configPath + '.tmp';
+   48 |             fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2));
+   49 |             fs.renameSync(tmpPath, this.configPath);
+   50 |         } catch (error) {
+   51 |             console.error('[ThemeManager] Failed to save config:', error);
+   52 |         }
+   53 |     }
+   54 | 
+   55 |     private setupListeners() {
+   56 |         nativeTheme.on('updated', () => {
+   57 |             if (this.mode === 'system') {
+   58 |                 this.broadcastThemeChange();
+   59 |             }
+   60 |         });
+   61 |     }
+   62 | 
+   63 |     public getMode(): ThemeMode {
+   64 |         return this.mode;
+   65 |     }
+   66 | 
+   67 |     public setMode(mode: ThemeMode) {
+   68 |         this.mode = mode;
+   69 |         this.saveConfig();
+   70 | 
+   71 |         // Force native theme update if not system, so electron internal UI matches if possible
+   72 |         if (mode === 'dark') {
+   73 |             nativeTheme.themeSource = 'dark';
+   74 |         } else if (mode === 'light') {
+   75 |             nativeTheme.themeSource = 'light';
+   76 |         } else {
+   77 |             nativeTheme.themeSource = 'system';
+   78 |         }
+   79 | 
+   80 |         this.broadcastThemeChange();
+   81 |     }
+   82 | 
+   83 |     public getResolvedTheme(): ResolvedTheme {
+   84 |         if (this.mode === 'system') {
+   85 |             return nativeTheme.shouldUseDarkColors ? 'dark' : 'light';
+   86 |         }
+   87 |         return this.mode;
+   88 |     }
+   89 | 
+   90 |     public broadcastThemeChange() {
+   91 |         const payload = {
+   92 |             mode: this.mode,
+   93 |             resolved: this.getResolvedTheme()
+   94 |         };
+   95 | 
+   96 |         BrowserWindow.getAllWindows().forEach(win => {
+   97 |             if (!win.isDestroyed()) {
+   98 |                 win.webContents.send('theme:changed', payload);
+   99 |             }
+  100 |         });
+  101 |     }
+  102 | }
+

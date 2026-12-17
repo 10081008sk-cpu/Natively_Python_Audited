@@ -1,0 +1,1476 @@
+===== FILE: electron/WindowHelper.ts | total lines: 888 =====
+    1 | import { BrowserWindow, screen, app, Menu } from "electron"
+    2 | import { AppState } from "./main"
+    3 | import { KeybindManager } from "./services/KeybindManager"
+    4 | import path from "node:path"
+    5 | 
+    6 | const isEnvDev = process.env.NODE_ENV === "development"
+    7 | const isPackaged = app.isPackaged;
+    8 | const inAppBundle = process.execPath.includes('.app/') || process.execPath.includes('.app\\');
+    9 | 
+   10 | console.log(`[WindowHelper] isEnvDev: ${isEnvDev}, isPackaged: ${isPackaged}, inAppBundle: ${inAppBundle}`);
+   11 | 
+   12 | // Force production mode if running as packaged app or inside app bundle
+   13 | const isDev = isEnvDev && !isPackaged;
+   14 | 
+   15 | const startUrl = isDev
+   16 |   ? "http://localhost:5180"
+   17 |   : `file://${path.join(__dirname, "../../dist/index.html")}`
+   18 | 
+   19 | async function loadUrlWithRetry(
+   20 |   win: BrowserWindow,
+   21 |   url: string,
+   22 |   tag: string,
+   23 |   maxAttempts = 10,
+   24 |   initialDelayMs = 500
+   25 | ): Promise<boolean> {
+   26 |   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+   27 |     try {
+   28 |       if (win.isDestroyed()) return false;
+   29 |       await win.loadURL(url);
+   30 |       console.log(`[WindowHelper:${tag}] Successfully loaded ${url} on attempt ${attempt}`);
+   31 |       return true;
+   32 |     } catch (err: any) {
+   33 |       const errorMessage = err.message || err;
+   34 |       console.warn(`[WindowHelper:${tag}] Attempt ${attempt}/${maxAttempts} failed: ${errorMessage}`);
+   35 |       
+   36 |       // Check for specific error codes that indicate transient network issues
+   37 |       const isTransientError = errorMessage.includes('ERR_FAILED') || 
+   38 |                                errorMessage.includes('ERR_CONNECTION_REFUSED') ||
+   39 |                                errorMessage.includes('ERR_CONNECTION_RESET') ||
+   40 |                                errorMessage.includes('ERR_NAME_NOT_RESOLVED') ||
+   41 |                                errorMessage.includes('ERR_INTERNET_DISCONNECTED');
+   42 |       
+   43 |       if (!isTransientError) {
+   44 |         console.error(`[WindowHelper:${tag}] Non-transient error, stopping retries: ${errorMessage}`);
+   45 |         return false;
+   46 |       }
+   47 |       
+   48 |       if (attempt < maxAttempts) {
+   49 |         const delay = initialDelayMs * Math.pow(1.5, attempt - 1);
+   50 |         console.log(`[WindowHelper:${tag}] Retrying in ${delay}ms...`);
+   51 |         await new Promise((resolve) => setTimeout(resolve, delay));
+   52 |       }
+   53 |     }
+   54 |   }
+   55 |   console.error(`[WindowHelper:${tag}] All ${maxAttempts} loadURL attempts exhausted for ${url}`);
+   56 |   return false;
+   57 | }
+   58 | 
+   59 | export class WindowHelper {
+   60 |   private launcherWindow: BrowserWindow | null = null
+   61 |   private overlayWindow: BrowserWindow | null = null
+   62 |   private isWindowVisible: boolean = false
+   63 |   // Position/Size tracking for Launcher
+   64 |   private launcherPosition: { x: number; y: number } | null = null
+   65 |   private launcherSize: { width: number; height: number } | null = null
+   66 |   private overlayBounds: Electron.Rectangle | null = null
+   67 |   // Track current window mode (persists even when overlay is hidden via Cmd+B)
+   68 |   private currentWindowMode: 'launcher' | 'overlay' = 'launcher'
+   69 | 
+   70 |   private appState: AppState
+   71 |   private contentProtection: boolean = false
+   72 |   private opacityTimeout: NodeJS.Timeout | null = null
+   73 | 
+   74 |   // Constants
+   75 |   private static readonly OVERLAY_DEFAULT_WIDTH = 600;
+   76 |   private static readonly OVERLAY_MIN_HEIGHT = 216;
+   77 |   private static readonly OVERLAY_DEFAULT_TOP_RATIO = 0.035;
+   78 | 
+   79 |   // Movement variables (apply to active window)
+   80 |   private step: number = 20
+   81 | 
+   82 |   // Ctrl+B diagnostic correlation id (module-level so logs from
+   83 |   // ensureOverlayWindow / switchToOverlay / showOverlay / hideOverlay
+   84 |   // can be tied to one toggle operation).
+   85 |   private static _toggleOpCid: number = 0
+   86 |   private static _nextToggleCid(): number {
+   87 |     return ++WindowHelper._toggleOpCid
+   88 |   }
+   89 |   private _toggleOpCid: number = 0
+   90 | 
+   91 |   constructor(appState: AppState) {
+   92 |     this.appState = appState
+   93 |   }
+   94 | 
+   95 |   private getDisplayWorkArea(bounds?: Electron.Rectangle): Electron.Rectangle {
+   96 |     if (bounds) {
+   97 |       return screen.getDisplayMatching(bounds).workArea
+   98 |     }
+   99 |     if (this.overlayBounds) {
+  100 |       return screen.getDisplayMatching(this.overlayBounds).workArea
+  101 |     }
+  102 |     if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
+  103 |       return screen.getDisplayMatching(this.overlayWindow.getBounds()).workArea
+  104 |     }
+  105 |     return screen.getPrimaryDisplay().workArea
+  106 |   }
+  107 | 
+  108 |   public setContentProtection(enable: boolean): void {
+  109 |     this.contentProtection = enable
+  110 |     this.applyContentProtection(enable)
+  111 |   }
+  112 | 
+  113 |   private applyContentProtection(enable: boolean): void {
+  114 |     const windows = [this.launcherWindow, this.overlayWindow]
+  115 |     windows.forEach(win => {
+  116 |       if (win && !win.isDestroyed()) {
+  117 |         win.setContentProtection(enable);
+  118 |       }
+  119 |     });
+  120 |   }
+  121 | 
+  122 |   public setWindowDimensions(width: number, height: number): void {
+  123 |     const activeWindow = this.getMainWindow();
+  124 |     if (!activeWindow || activeWindow.isDestroyed()) return
+  125 | 
+  126 |     const [currentX, currentY] = activeWindow.getPosition()
+  127 |     const primaryDisplay = screen.getPrimaryDisplay()
+  128 |     const workArea = primaryDisplay.workAreaSize
+  129 |     const maxAllowedWidth = Math.floor(workArea.width * 0.9)
+  130 |     const newWidth = Math.min(width, maxAllowedWidth)
+  131 |     const newHeight = Math.ceil(height)
+  132 |     const maxX = workArea.width - newWidth
+  133 |     const newX = Math.min(Math.max(currentX, 0), maxX)
+  134 | 
+  135 |     activeWindow.setBounds({
+  136 |       x: newX,
+  137 |       y: currentY,
+  138 |       width: newWidth,
+  139 |       height: newHeight
+  140 |     })
+  141 | 
+  142 |     if (activeWindow === this.launcherWindow) {
+  143 |       this.launcherSize = { width: newWidth, height: newHeight }
+  144 |       this.launcherPosition = { x: newX, y: currentY }
+  145 |     }
+  146 |   }
+  147 | 
+  148 |   public setOverlayDimensions(width: number, height: number): void {
+  149 |     if (!this.overlayWindow || this.overlayWindow.isDestroyed()) return
+  150 |     console.log('[WindowHelper] setOverlayDimensions:', width, height);
+  151 | 
+  152 |     const currentBounds = this.overlayWindow.getBounds()
+  153 |     const currentX = currentBounds.x
+  154 |     const currentY = currentBounds.y
+  155 |     const workArea = this.getDisplayWorkArea(currentBounds)
+  156 |     const maxAllowedWidth = Math.floor(workArea.width * 0.9)
+  157 |     const maxAllowedHeight = Math.floor(workArea.height * 0.9)
+  158 |     const newWidth = Math.min(Math.max(width, 300), maxAllowedWidth)
+  159 |     const newHeight = Math.min(Math.max(height, 1), maxAllowedHeight)
+  160 |     const maxX = workArea.x + workArea.width - newWidth
+  161 |     const maxY = workArea.y + workArea.height - newHeight
+  162 |     const newX = Math.min(Math.max(currentX, workArea.x), maxX)
+  163 |     const newY = Math.min(Math.max(currentY, workArea.y), maxY)
+  164 | 
+  165 |     this.overlayWindow.setBounds({ x: newX, y: newY, width: newWidth, height: newHeight })
+  166 |     this.overlayBounds = this.overlayWindow.getBounds()
+  167 |   }
+  168 | 
+  169 |   public setOverlayDimensionsCentered(width: number, height: number): void {
+  170 |     if (!this.overlayWindow || this.overlayWindow.isDestroyed()) return
+  171 | 
+  172 |     const currentBounds = this.overlayWindow.getBounds()
+  173 |     const currentContentSize = this.overlayWindow.getContentSize()
+  174 |     const workArea = this.getDisplayWorkArea(currentBounds)
+  175 |     const maxAllowedWidth = Math.floor(workArea.width * 0.9)
+  176 |     const maxAllowedHeight = Math.floor(workArea.height * 0.9)
+  177 |     const newWidth = Math.min(Math.max(width, 300), maxAllowedWidth)
+  178 |     const newHeight = Math.min(Math.max(height, 1), maxAllowedHeight)
+  179 | 
+  180 |     const widthDelta = newWidth - currentContentSize[0]
+  181 |     const desiredX = currentBounds.x - Math.floor(widthDelta / 2)
+  182 | 
+  183 |     const maxX = workArea.x + workArea.width - newWidth
+  184 |     const newX = Math.min(Math.max(desiredX, workArea.x), maxX)
+  185 |     const maxY = workArea.y + workArea.height - newHeight
+  186 |     const newY = Math.min(Math.max(currentBounds.y, workArea.y), maxY)
+  187 | 
+  188 |     this.overlayWindow.setBounds({ x: newX, y: newY, width: newWidth, height: newHeight })
+  189 |     this.overlayBounds = this.overlayWindow.getBounds()
+  190 |   }
+  191 | 
+  192 |   public async createWindow(): Promise<void> {
+  193 |     if (this.launcherWindow !== null) return
+  194 | 
+  195 |     const primaryDisplay = screen.getPrimaryDisplay()
+  196 |     const workArea = primaryDisplay.workArea
+  197 | 
+  198 |     const width = 1200;
+  199 |     const height = 800;
+  200 | 
+  201 |     const x = Math.round(workArea.x + (workArea.width - width) / 2);
+  202 |     const topMargin = Math.round(workArea.height * 0.05);
+  203 |     const y = Math.round(workArea.y + topMargin);
+  204 | 
+  205 |     const isMac = process.platform === "darwin";
+  206 | 
+  207 |     // --- 1. Launcher Window Configuration ---
+  208 |     const launcherSettings: Electron.BrowserWindowConstructorOptions = {
+  209 |       width: width,
+  210 |       height: height,
+  211 |       x: x,
+  212 |       y: y,
+  213 |       minWidth: 600,
+  214 |       minHeight: 400,
+  215 |       webPreferences: {
+  216 |         nodeIntegration: false,
+  217 |         contextIsolation: true,
+  218 |         preload: path.join(__dirname, "preload.js"),
+  219 |         scrollBounce: true,
+  220 |         webSecurity: !isDev,
+  221 |         backgroundThrottling: false,
+  222 |       },
+  223 |       show: false,
+  224 |       skipTaskbar: true,
+  225 |       ...(isMac
+  226 |         ? { titleBarStyle: 'hiddenInset' as const, trafficLightPosition: { x: 14, y: 14 } }
+  227 |         : { frame: false, titleBarOverlay: false, autoHideMenuBar: true }),
+  228 |       ...(isMac ? { vibrancy: 'under-window' as const, visualEffectState: 'followWindow' as const } : {}),
+  229 |       transparent: isMac,
+  230 |       hasShadow: true,
+  231 |       backgroundColor: isMac ? "#00000000" : "#1E1E21",
+  232 |       focusable: true,
+  233 |       resizable: true,
+  234 |       movable: true,
+  235 |       center: true,
+  236 |       icon: (() => {
+  237 |         const isMacPlatform = process.platform === "darwin";
+  238 |         const isWin = process.platform === "win32";
+  239 |         const mode = this.appState.getDisguise();
+  240 | 
+  241 |         if (mode === 'none') {
+  242 |           if (isMacPlatform) {
+  243 |             return app.isPackaged
+  244 |               ? path.join(process.resourcesPath, "natively.icns")
+  245 |               : path.resolve(__dirname, "../../assets/natively.icns");
+  246 |           } else if (isWin) {
+  247 |             return app.isPackaged
+  248 |               ? path.join(process.resourcesPath, "assets/icons/win/icon.ico")
+  249 |               : path.resolve(__dirname, "../../assets/icons/win/icon.ico");
+  250 |           } else {
+  251 |             return app.isPackaged
+  252 |               ? path.join(process.resourcesPath, "icon.png")
+  253 |               : path.resolve(__dirname, "../../assets/icon.png");
+  254 |           }
+  255 |         }
+  256 | 
+  257 |         let iconName = "terminal.png";
+  258 |         if (mode === 'settings') iconName = "settings.png";
+  259 |         if (mode === 'activity') iconName = "activity.png";
+  260 | 
+  261 |         const platformDir = isWin ? "win" : "mac";
+  262 |         return app.isPackaged
+  263 |           ? path.join(process.resourcesPath, `assets/fakeicon/${platformDir}/${iconName}`)
+  264 |           : path.resolve(__dirname, `../../assets/fakeicon/${platformDir}/${iconName}`);
+  265 |       })()
+  266 |     }
+  267 | 
+  268 |     console.log(`[WindowHelper] Icon Path: ${launcherSettings.icon}`);
+  269 |     console.log(`[WindowHelper] Start URL: ${startUrl}`);
+  270 | 
+  271 |     try {
+  272 |       this.launcherWindow = new BrowserWindow(launcherSettings);
+  273 |       console.log('[WindowHelper] BrowserWindow created successfully');
+  274 |     } catch (err) {
+  275 |       console.error('[WindowHelper] Failed to create BrowserWindow:', err);
+  276 |       return;
+  277 |     }
+  278 | 
+  279 |     this.launcherWindow.setContentProtection(this.contentProtection);
+  280 | 
+  281 |     // Skip content protection in development mode to avoid black screen / GPU context issues
+  282 |     if (isDev) {
+  283 |       console.log('[WindowHelper:launcher] Skipping content protection in dev mode');
+  284 |       this.launcherWindow.setContentProtection(false);
+  285 |       // Open DevTools detached for diagnosing renderer/Vite issues
+  286 |       this.launcherWindow.webContents.openDevTools({ mode: 'detach' });
+  287 |     }
+  288 | 
+  289 |     // Comprehensive renderer error listeners
+  290 |     this.launcherWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+  291 |       console.error(`[WindowHelper:launcher] did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+  292 |     });
+  293 | 
+  294 |     this.launcherWindow.webContents.on('render-process-gone', (_event, details) => {
+  295 |       console.error('[WindowHelper:launcher] Renderer process crashed/gone:', details.reason, details.exitCode);
+  296 |       const launcherWindow = this.launcherWindow;
+  297 |       if (details.reason !== 'clean-exit' && launcherWindow && !launcherWindow.isDestroyed()) {
+  298 |         launcherWindow.reload();
+  299 |       }
+  300 |     });
+  301 | 
+  302 |     this.launcherWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+  303 |       console.log(`[Renderer Console:${level}] ${message} (${sourceId}:${line})`);
+  304 |     });
+  305 | 
+  306 |     // Register ready-to-show BEFORE loading URL
+  307 |     this.launcherWindow.once('ready-to-show', () => {
+  308 |       console.log('[WindowHelper:launcher] ready-to-show triggered');
+  309 |       // Do NOT show yet - wait for did-finish-load or renderer:ready IPC
+  310 |     });
+  311 | 
+  312 |     // Handle did-finish-load - only show after content is actually loaded
+  313 |     this.launcherWindow.webContents.once('did-finish-load', () => {
+  314 |       console.log('[WindowHelper:launcher] did-finish-load triggered, showing window');
+  315 |       this.switchToLauncher();
+  316 |       this.isWindowVisible = true;
+  317 |     });
+  318 | 
+  319 |     // Execute resilient URL load with retry
+  320 |     const loadSuccess = await loadUrlWithRetry(this.launcherWindow, `${startUrl}?window=launcher`, 'launcher', 10, 500);
+  321 |     if (!loadSuccess) {
+  322 |       console.error('[WindowHelper:launcher] Failed to load URL after all retries');
+  323 |       // Show error page or fallback
+  324 |     }
+  325 | 
+  326 |     // --- 2. Create Overlay Window (Hidden initially) ---
+  327 |     await this.ensureOverlayWindow();
+  328 | 
+  329 |     this.setupWindowListeners();
+  330 |   }
+  331 | 
+  332 |   private _overlayCreating: Promise<void> | null = null
+  333 | 
+  334 |   /**
+  335 |    * Creates the single assistant overlay BrowserWindow if it does not exist.
+  336 |    * Used at boot, on Start (hidden preparation) and after Stop destroyed it.
+  337 |    * Concurrent callers share one creation promise so two windows can never
+  338 |    * be created by a fast Start → Ctrl+B sequence.
+  339 |    */
+  340 |   public ensureOverlayWindow(cid?: number): Promise<void> {
+  341 |     if (!cid) cid = WindowHelper._nextToggleCid()
+  342 |     const tag = `[WindowHelper cid=${cid}]`
+  343 |     if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
+  344 |       console.log(`${tag} ensureOverlayWindow: existing overlay alive (destroyed=false)`)
+  345 |       return Promise.resolve()
+  346 |     }
+  347 |     console.log(`${tag} ensureOverlayWindow: creating overlay (overlayWindow=${this.overlayWindow ? 'present-but-destroyed' : 'null'})`)
+  348 |     if (this._overlayCreating) {
+  349 |       console.log(`${tag} ensureOverlayWindow: reusing in-flight creation promise`)
+  350 |       return this._overlayCreating
+  351 |     }
+  352 | 
+  353 |     this._overlayCreating = (async () => {
+  354 |       const isMac = process.platform === 'darwin'
+  355 |       const workArea = screen.getPrimaryDisplay().workArea
+  356 |       const overlayDefaultX = Math.floor(workArea.x + (workArea.width - WindowHelper.OVERLAY_DEFAULT_WIDTH) / 2)
+  357 |       const overlayDefaultY = Math.floor(workArea.y + workArea.height * WindowHelper.OVERLAY_DEFAULT_TOP_RATIO)
+  358 | 
+  359 |       const overlaySettings: Electron.BrowserWindowConstructorOptions = {
+  360 |         width: WindowHelper.OVERLAY_DEFAULT_WIDTH,
+  361 |         height: 1,
+  362 |         x: overlayDefaultX,
+  363 |         y: overlayDefaultY,
+  364 |         minWidth: 300,
+  365 |         minHeight: 1,
+  366 |         webPreferences: {
+  367 |           nodeIntegration: false,
+  368 |           contextIsolation: true,
+  369 |           preload: path.join(__dirname, "preload.js"),
+  370 |           scrollBounce: true,
+  371 |           backgroundThrottling: false,
+  372 |         },
+  373 |         show: false,
+  374 |         frame: false,
+  375 |         transparent: true,
+  376 |         backgroundColor: "#00000000",
+  377 |         alwaysOnTop: true,
+  378 |         focusable: true,
+  379 |         resizable: false,
+  380 |         movable: true,
+  381 |         skipTaskbar: true,
+  382 |         hasShadow: false,
+  383 |         ...(isMac ? { type: 'panel' as const } : {}),
+  384 |       }
+  385 | 
+  386 |       this.overlayWindow = new BrowserWindow(overlaySettings)
+  387 |       if (!isDev) {
+  388 |         this.overlayWindow.setContentProtection(this.contentProtection)
+  389 |       } else {
+  390 |         console.log('[WindowHelper:overlay] Skipping content protection in dev mode')
+  391 |       }
+  392 | 
+  393 |       if (process.platform === 'darwin') {
+  394 |         try {
+  395 |           const { StealthKeyboardManager } = require('./services/StealthKeyboardManager')
+  396 |           StealthKeyboardManager.getInstance().setOverlayWindow(this.overlayWindow)
+  397 |         } catch (e) {
+  398 |           console.error('[WindowHelper] failed to register overlay with StealthKeyboardManager:', e)
+  399 |         }
+  400 |       }
+  401 | 
+  402 |       if (process.platform === "darwin") {
+  403 |         this.overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  404 |         this.overlayWindow.setHiddenInMissionControl(true)
+  405 |         this.overlayWindow.setAlwaysOnTop(true, "floating")
+  406 |       } else if (process.platform === "win32") {
+  407 |         this.overlayWindow.setAlwaysOnTop(true, "screen-saver")
+  408 |       }
+  409 | 
+  410 |       this.overlayWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+  411 |         console.error(`${tag} did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`)
+  412 |       })
+  413 | 
+  414 |       this.overlayWindow.webContents.on('render-process-gone', (_event, details) => {
+  415 |         console.error(`${tag} render-process-gone: reason=${details.reason} exitCode=${details.exitCode}`)
+  416 |         const overlayWindow = this.overlayWindow
+  417 |         if (details.reason !== 'clean-exit' && overlayWindow && !overlayWindow.isDestroyed()) {
+  418 |           overlayWindow.reload()
+  419 |         }
+  420 |       })
+  421 | 
+  422 |       const loadOk = await loadUrlWithRetry(this.overlayWindow, `${startUrl}?window=overlay`, 'overlay', 10, 500)
+  423 |       console.log(`${tag} loadUrlWithRetry: success=${loadOk}`)
+  424 | 
+  425 |       const contents = this.overlayWindow?.webContents
+  426 |       console.log(`${tag} after-load: destroyed=${contents ? 'not-destroyed-yet' : 'null'}`,
+  427 |         contents && !contents.isDestroyed() ? ` isLoading=${contents.isLoading()}` : '')
+  428 | 
+  429 |       if (loadOk) {
+  430 |         this.setupOverlayWindowListeners()
+  431 |         // The overlay is shown explicitly (Ctrl+B), never on load.
+  432 |       }
+  433 | 
+  434 |       console.log(`${tag} ensureOverlayWindow: creation complete (overlayWindow=${this.overlayWindow ? 'present' : 'null'}, destroyed=${this.overlayWindow ? this.overlayWindow.isDestroyed() : 'n/a'})`)
+  435 |     })().finally(() => {
+  436 |       this._overlayCreating = null
+  437 |     })
+  438 | 
+  439 |     return this._overlayCreating
+  440 |   }
+  441 | 
+  442 |   /**
+  443 |    * Fully destroys the assistant overlay (Stop requirement). The next Start or
+  444 |    * Ctrl+B recreates it through ensureOverlayWindow().
+  445 |    */
+  446 |   public destroyOverlayWindow(): void {
+  447 |     const win = this.overlayWindow
+  448 |     this.overlayWindow = null
+  449 |     this.isWindowVisible = this.launcherWindow?.isVisible() ?? false
+  450 |     if (!win || win.isDestroyed()) return
+  451 |     try {
+  452 |       win.removeAllListeners('close')
+  453 |       win.destroy()
+  454 |       console.log('[WindowHelper] Assistant overlay destroyed')
+  455 |     } catch (err) {
+  456 |       console.error('[WindowHelper] Failed to destroy assistant overlay:', err)
+  457 |     }
+  458 |   }
+  459 | 
+  460 |   /** Restores, shows and focuses the existing launcher. Never creates one. */
+  461 |   public restoreLauncherWindow(): void {
+  462 |     const win = this.launcherWindow
+  463 |     if (!win || win.isDestroyed()) return
+  464 |     if (win.isMinimized()) win.restore()
+  465 |     win.show()
+  466 |     win.focus()
+  467 |     this.isWindowVisible = true
+  468 |   }
+  469 | 
+  470 |   private setupWindowListeners(): void {
+  471 |     if (!this.launcherWindow) return
+  472 | 
+  473 |     this.launcherWindow.on('system-context-menu', (e, point) => {
+  474 |       e.preventDefault();
+  475 |       if (!this.appState.getUndetectable()) {
+  476 |         this.showContextMenu(this.launcherWindow!, point);
+  477 |       }
+  478 |     });
+  479 | 
+  480 |     this.launcherWindow.on("move", () => {
+  481 |       if (this.launcherWindow) {
+  482 |         const bounds = this.launcherWindow.getBounds()
+  483 |         this.launcherPosition = { x: bounds.x, y: bounds.y }
+  484 |         this.appState.settingsWindowHelper.reposition(bounds)
+  485 |       }
+  486 |     })
+  487 | 
+  488 |     this.launcherWindow.on("resize", () => {
+  489 |       if (this.launcherWindow) {
+  490 |         const bounds = this.launcherWindow.getBounds()
+  491 |         this.launcherSize = { width: bounds.width, height: bounds.height }
+  492 |         this.appState.settingsWindowHelper.reposition(bounds)
+  493 |       }
+  494 |     })
+  495 | 
+  496 |     if (process.platform !== 'darwin') {
+  497 |       this.launcherWindow.on('close', (e) => {
+  498 |         if (!this.appState.isQuitting()) {
+  499 |           e.preventDefault();
+  500 |           this.launcherWindow?.hide();
+  501 |           this.isWindowVisible = false;
+  502 |         }
+  503 |       });
+  504 | 
+  505 |       this.launcherWindow.on('maximize', () => {
+  506 |         this.launcherWindow?.webContents.send('window-maximized-changed', true);
+  507 |       });
+  508 |       this.launcherWindow.on('unmaximize', () => {
+  509 |         this.launcherWindow?.webContents.send('window-maximized-changed', false);
+  510 |       });
+  511 |     }
+  512 | 
+  513 |     this.launcherWindow.on("closed", () => {
+  514 |       this.launcherWindow = null
+  515 |       if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
+  516 |         this.overlayWindow.close()
+  517 |       }
+  518 |       this.overlayWindow = null
+  519 |       this.isWindowVisible = false
+  520 |     })
+  521 | 
+  522 |   }
+  523 | 
+  524 |   /** Overlay-specific listeners. Re-attached whenever the overlay is recreated. */
+  525 |   private setupOverlayWindowListeners(): void {
+  526 |     if (!this.overlayWindow || this.overlayWindow.isDestroyed()) return
+  527 | 
+  528 |     this.overlayWindow.on("move", () => {
+  529 |       if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
+  530 |         this.overlayBounds = this.overlayWindow.getBounds()
+  531 |       }
+  532 |     })
+  533 | 
+  534 |     this.overlayWindow.on("resize", () => {
+  535 |       if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
+  536 |         this.overlayBounds = this.overlayWindow.getBounds()
+  537 |       }
+  538 |     })
+  539 | 
+  540 |     this.overlayWindow.on('system-context-menu', (e, point) => {
+  541 |       e.preventDefault()
+  542 |       if (!this.appState.getUndetectable()) {
+  543 |         this.showContextMenu(this.overlayWindow!, point)
+  544 |       }
+  545 |     })
+  546 | 
+  547 |     if (process.platform === 'win32') {
+  548 |       this.overlayWindow.on('blur', () => {
+  549 |         if (!this.overlayWindow || this.overlayWindow.isDestroyed()) return
+  550 |         if (!this.overlayWindow.isVisible()) return
+  551 |         this.overlayWindow.setAlwaysOnTop(true, 'screen-saver')
+  552 |       })
+  553 |     }
+  554 | 
+  555 |     this.overlayWindow.on('close', (e) => {
+  556 |       if (this.overlayWindow?.isVisible()) {
+  557 |         e.preventDefault()
+  558 |         if (this.appState.getIsMeetingActive()) {
+  559 |           this.hideOverlay()
+  560 |         } else {
+  561 |           this.switchToLauncher()
+  562 |         }
+  563 |       }
+  564 |     })
+  565 |   }
+  566 | 
+  567 |   public getMainWindow(): BrowserWindow | null {
+  568 |     if (this.currentWindowMode === 'overlay' && this.overlayWindow) {
+  569 |       return this.overlayWindow;
+  570 |     }
+  571 |     return this.launcherWindow;
+  572 |   }
+  573 | 
+  574 |   public getLauncherWindow(): BrowserWindow | null { return this.launcherWindow }
+  575 |   public getOverlayWindow(): BrowserWindow | null { return this.overlayWindow }
+  576 |   public getCurrentWindowMode(): 'launcher' | 'overlay' { return this.currentWindowMode }
+  577 | 
+  578 |   public resetOverlayPosition(): void {
+  579 |     this.overlayBounds = null;
+  580 |     console.log('[WindowHelper] Overlay position reset to default for next meeting.');
+  581 |   }
+  582 | 
+  583 |   public getLastOverlayBounds(): Electron.Rectangle | null {
+  584 |     if (this.overlayBounds) return { ...this.overlayBounds };
+  585 |     return null;
+  586 |   }
+  587 | 
+  588 |   public getLastOverlayDisplayId(): number | null {
+  589 |     if (!this.overlayWindow || this.overlayWindow.isDestroyed()) return null;
+  590 |     const bounds = this.overlayWindow.getBounds();
+  591 |     return screen.getDisplayMatching(bounds).id;
+  592 |   }
+  593 | 
+  594 |   public isVisible(): boolean {
+  595 |     return this.isWindowVisible
+  596 |   }
+  597 | 
+  598 |   public isMainWindowMaximized(): boolean {
+  599 |     const win = this.launcherWindow;
+  600 |     return !!win && !win.isDestroyed() && win.isMaximized();
+  601 |   }
+  602 | 
+  603 |   public hideMainWindow(): void {
+  604 |     this.launcherWindow?.setOpacity(0);
+  605 |     this.overlayWindow?.setOpacity(0);
+  606 |     this.launcherWindow?.hide()
+  607 |     this.overlayWindow?.hide()
+  608 |     this.isWindowVisible = false
+  609 |   }
+  610 | 
+  611 |   public syncOverlayInteractionPolicy(): void {
+  612 |     if (!this.overlayWindow || this.overlayWindow.isDestroyed()) return;
+  613 | 
+  614 |     const passthrough = this.appState.getOverlayMousePassthrough();
+  615 |     if (passthrough) {
+  616 |       this.overlayWindow.setIgnoreMouseEvents(true, { forward: true });
+  617 |       console.log('[WindowHelper] Overlay mouse passthrough ON');
+  618 |     } else {
+  619 |       this.overlayWindow.setIgnoreMouseEvents(false);
+  620 |       this.overlayWindow.setFocusable(true);
+  621 |       console.log('[WindowHelper] Overlay mouse passthrough OFF');
+  622 |     }
+  623 |   }
+  624 | 
+  625 |   public showOverlay(cid?: number): void {
+  626 |     if (!cid) cid = WindowHelper._nextToggleCid()
+  627 |     const tag = cid ? `[WindowHelper cid=${cid}]` : '[WindowHelper showOverlay]'
+  628 |     const overlay = this.overlayWindow
+  629 |     console.log(`${tag} showOverlay: overlay=${overlay ? 'present' : 'null'}, destroyed=${overlay ? overlay.isDestroyed() : 'n/a'}`)
+  630 |     if (!overlay || overlay.isDestroyed()) {
+  631 |       console.log(`${tag} showOverlay: no usable overlay — cannot show`)
+  632 |       return
+  633 |     }
+  634 | 
+  635 |     this.overlayWindow.setOpacity(1);
+  636 | 
+  637 |     if (process.platform === 'win32') {
+  638 |       this.overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  639 |     }
+  640 | 
+  641 |     if (this.appState.getOverlayMousePassthrough()) {
+  642 |       this.overlayWindow.showInactive();
+  643 |     } else {
+  644 |       this.overlayWindow.showInactive();
+  645 |       this.overlayWindow.focus();
+  646 |     }
+  647 | 
+  648 |     const after = this.overlayWindow
+  649 |     console.log(`${tag} showOverlay: showRequested=true`)
+  650 |     if (after) {
+  651 |       console.log(`${tag} showOverlay: immediately-after destroyed=${after.isDestroyed()} visible=${after.isVisible()} opacity=${after.getOpacity()} alwaysOnTop=${after.isAlwaysOnTop()} bounds=${JSON.stringify(after.getBounds())}`)
+  652 |     }
+  653 |   }
+  654 | 
+  655 |   public hideOverlay(cid?: number): void {
+  656 |     if (!cid) cid = WindowHelper._nextToggleCid()
+  657 |     const tag = cid ? `[WindowHelper cid=${cid}]` : '[WindowHelper hideOverlay]'
+  658 |     const overlay = this.overlayWindow
+  659 |     console.log(`${tag} hideOverlay: overlay=${overlay ? 'present' : 'null'}, destroyed=${overlay ? overlay.isDestroyed() : 'n/a'}`)
+  660 |     if (overlay && !overlay.isDestroyed()) {
+  661 |       overlay.hide()
+  662 |       console.log(`${tag} hideOverlay: hideRequested=true, immediately-after visible=${overlay.isVisible()}`)
+  663 |     } else {
+  664 |       console.log(`${tag} hideOverlay: no usable overlay — no-op`)
+  665 |     }
+  666 |   }
+  667 | 
+  668 |   public showMainWindow(inactive?: boolean): void {
+  669 |     if (this.currentWindowMode === 'overlay') {
+  670 |       this.switchToOverlay(inactive);
+  671 |     } else {
+  672 |       this.switchToLauncher(inactive);
+  673 |     }
+  674 |   }
+  675 | 
+  676 |   public toggleMainWindow(): void {
+  677 |     if (this.isWindowVisible) {
+  678 |       this.hideMainWindow()
+  679 |     } else {
+  680 |       this.showMainWindow(true)
+  681 |     }
+  682 |   }
+  683 | 
+  684 |   public toggleOverlayWindow(): void {
+  685 |     this.toggleMainWindow();
+  686 |   }
+  687 | 
+  688 |   public centerAndShowWindow(): void {
+  689 |     if (this.currentWindowMode === 'overlay') {
+  690 |       this.switchToOverlay();
+  691 |     } else {
+  692 |       this.switchToLauncher();
+  693 |       this.launcherWindow?.center();
+  694 |     }
+  695 |   }
+  696 | 
+  697 |   public switchToOverlay(inactive?: boolean): void {
+  698 |     console.log(`[WindowHelper] Switching to OVERLAY (inactive: ${!!inactive})`);
+  699 |     this.currentWindowMode = 'overlay';
+  700 |     KeybindManager.getInstance().setMode('overlay');
+  701 | 
+  702 |     this.overlayWindow?.webContents.send('ensure-expanded');
+  703 | 
+  704 |     if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
+  705 |       const currentBounds = this.overlayWindow.getBounds();
+  706 |       const savedBounds = this.overlayBounds
+  707 |         ? {
+  708 |             ...this.overlayBounds,
+  709 |             height: Math.max(this.overlayBounds.height, WindowHelper.OVERLAY_MIN_HEIGHT)
+  710 |           }
+  711 |         : null;
+  712 |       const workArea = this.getDisplayWorkArea(savedBounds ?? currentBounds);
+  713 |       const maxAllowedWidth = Math.floor(workArea.width * 0.9);
+  714 |       const maxAllowedHeight = Math.floor(workArea.height * 0.9);
+  715 |       const targetBounds = savedBounds
+  716 |         ? {
+  717 |             x: Math.min(Math.max(savedBounds.x, workArea.x), workArea.x + workArea.width - Math.min(savedBounds.width, maxAllowedWidth)),
+  718 |             y: Math.min(Math.max(savedBounds.y, workArea.y), workArea.y + workArea.height - Math.min(savedBounds.height, maxAllowedHeight)),
+  719 |             width: Math.min(savedBounds.width, maxAllowedWidth),
+  720 |             height: Math.min(savedBounds.height, maxAllowedHeight)
+  721 |           }
+  722 |         : {
+  723 |             x: Math.floor(workArea.x + (workArea.width - WindowHelper.OVERLAY_DEFAULT_WIDTH) / 2),
+  724 |             y: Math.floor(workArea.y + workArea.height * WindowHelper.OVERLAY_DEFAULT_TOP_RATIO),
+  725 |             width: WindowHelper.OVERLAY_DEFAULT_WIDTH,
+  726 |             height: Math.max(Math.min(currentBounds.height, maxAllowedHeight), WindowHelper.OVERLAY_MIN_HEIGHT)
+  727 |           };
+  728 | 
+  729 |       this.overlayWindow.setBounds(targetBounds);
+  730 |       this.overlayBounds = this.overlayWindow.getBounds();
+  731 | 
+  732 |       const showCall = () => {
+  733 |         if (process.platform === 'win32' && this.contentProtection) {
+  734 |           this.overlayWindow.setOpacity(0);
+  735 |           if (inactive) this.overlayWindow.showInactive(); else this.overlayWindow.show();
+  736 |           this.overlayWindow.setContentProtection(true);
+  737 | 
+  738 |           if (this.opacityTimeout) clearTimeout(this.opacityTimeout);
+  739 |           this.opacityTimeout = setTimeout(() => {
+  740 |             const w = this.overlayWindow;
+  741 |             if (w && !w.isDestroyed()) {
+  742 |               w.setOpacity(1);
+  743 |               w.setAlwaysOnTop(true, 'screen-saver');
+  744 |               if (!inactive) w.focus();
+  745 |             }
+  746 |           }, 60);
+  747 |         } else {
+  748 |           this.overlayWindow.setOpacity(1);
+  749 |           this.overlayWindow.setContentProtection(this.contentProtection);
+  750 |           if (process.platform === 'win32') {
+  751 |             this.overlayWindow.setAlwaysOnTop(true, 'screen-saver');
+  752 |           }
+  753 |           if (inactive) this.overlayWindow.showInactive(); else this.overlayWindow.show();
+  754 |           if (!inactive) this.overlayWindow.focus();
+  755 |         }
+  756 |         this.isWindowVisible = true;
+  757 |       };
+  758 | 
+  759 |       showCall();
+  760 |       const showMethodLabel = (process.platform === 'win32' && this.contentProtection)
+  761 |         ? 'deferred(60ms)'
+  762 |         : inactive
+  763 |           ? 'showInactive()'
+  764 |           : 'show()';
+  765 |       console.log(`[WindowHelper cid=${this._toggleOpCid}] switchToOverlay: showRequested=true showMethod=${showMethodLabel}`);
+  766 |       console.log(`[WindowHelper cid=${this._toggleOpCid}] switchToOverlay immediately-after: destroyed=${this.overlayWindow.isDestroyed()} visible=${this.overlayWindow.isVisible()} opacity=${this.overlayWindow.getOpacity()} alwaysOnTop=${this.overlayWindow.isAlwaysOnTop()} bounds=${JSON.stringify(this.overlayWindow.getBounds())}`);
+  767 | 
+  768 |       if (process.platform === 'win32' && this.contentProtection) {
+  769 |         setTimeout(() => {
+  770 |           const w = this.overlayWindow;
+  771 |           if (!w || w.isDestroyed()) return;
+  772 |           const _ = w.focus();
+  773 |           console.log(`[WindowHelper cid=${this._toggleOpCid}] switchToOverlay post-ramp: destroyed=${w.isDestroyed()} visible=${w.isVisible()} opacity=${w.getOpacity()} alwaysOnTop=${w.isAlwaysOnTop()} focus=called bounds=${JSON.stringify(w.getBounds())}`);
+  774 |         }, 70);
+  775 |       }
+  776 | 
+  777 |       console.log(`[WindowHelper cid=${this._toggleOpCid}] switchToOverlay: targetBounds=${JSON.stringify(targetBounds)} workArea.x=${workArea.x} workArea.y=${workArea.y} workArea.width=${workArea.width} workArea.height=${workArea.height} overlayDefaultX=${Math.floor(workArea.x + (workArea.width - WindowHelper.OVERLAY_DEFAULT_WIDTH) / 2)} overlayDefaultY=${Math.floor(workArea.y + workArea.height * WindowHelper.OVERLAY_DEFAULT_TOP_RATIO)}`);
+  778 | 
+  779 |     } else {
+  780 |       console.log(`[WindowHelper cid=${this._toggleOpCid}] switchToOverlay: no usable overlay — cannot show`);
+  781 |     }
+  782 | 
+  783 |     if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
+  784 |       this.launcherWindow.hide();
+  785 |     }
+  786 |   }
+  787 | 
+  788 |   public switchToLauncher(inactive?: boolean): void {
+  789 |     console.log(`[WindowHelper] Switching to LAUNCHER (inactive: ${!!inactive})`);
+  790 |     this.currentWindowMode = 'launcher';
+  791 |     KeybindManager.getInstance().setMode('launcher');
+  792 | 
+  793 |     if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
+  794 |       // Home icon / launcher switch must bring back a minimized window.
+  795 |       if (this.launcherWindow.isMinimized()) this.launcherWindow.restore()
+  796 |       if (process.platform === 'win32' && this.contentProtection) {
+  797 |         this.launcherWindow.setOpacity(0);
+  798 |         if (inactive) this.launcherWindow.showInactive(); else this.launcherWindow.show();
+  799 |         this.launcherWindow.setContentProtection(true);
+  800 | 
+  801 |         if (this.opacityTimeout) clearTimeout(this.opacityTimeout);
+  802 |         this.opacityTimeout = setTimeout(() => {
+  803 |           if (this.launcherWindow && !this.launcherWindow.isDestroyed()) {
+  804 |             this.launcherWindow.setOpacity(1);
+  805 |             if (!inactive) this.launcherWindow.focus();
+  806 |           }
+  807 |         }, 60);
+  808 |       } else {
+  809 |         this.launcherWindow.setOpacity(1);
+  810 |         // Skip content protection in development mode to avoid black screen /
+  811 |         // GPU context issues. DevTools opens once at window creation, never here.
+  812 |         if (!isDev) {
+  813 |           this.launcherWindow.setContentProtection(this.contentProtection);
+  814 |         }
+  815 |         if (inactive) this.launcherWindow.showInactive(); else this.launcherWindow.show();
+  816 |         if (!inactive) this.launcherWindow.focus();
+  817 |       }
+  818 |       this.isWindowVisible = true;
+  819 |     }
+  820 | 
+  821 |     if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
+  822 |       this.overlayWindow.hide();
+  823 |     }
+  824 |   }
+  825 | 
+  826 |   public setWindowMode(mode: 'launcher' | 'overlay', inactive?: boolean): void {
+  827 |     if (mode === 'launcher') {
+  828 |       this.switchToLauncher(inactive);
+  829 |     } else {
+  830 |       this.switchToOverlay(inactive);
+  831 |     }
+  832 |   }
+  833 | 
+  834 |   private moveActiveWindow(dx: number, dy: number): void {
+  835 |     const win = this.getMainWindow();
+  836 |     if (!win) return;
+  837 | 
+  838 |     const [x, y] = win.getPosition();
+  839 |     win.setPosition(x + dx, y + dy);
+  840 |   }
+  841 | 
+  842 |   public moveWindowRight(): void { this.moveActiveWindow(this.step, 0) }
+  843 |   public moveWindowLeft(): void { this.moveActiveWindow(-this.step, 0) }
+  844 |   public moveWindowDown(): void { this.moveActiveWindow(0, this.step) }
+  845 |   public moveWindowUp(): void { this.moveActiveWindow(0, -this.step) }
+  846 | 
+  847 |   private showContextMenu(win: BrowserWindow, point: { x: number; y: number }): void {
+  848 |     const template: Electron.MenuItemConstructorOptions[] = [
+  849 |       {
+  850 |         label: 'Developer Console',
+  851 |         click: () => { win.webContents.toggleDevTools(); }
+  852 |       },
+  853 |       { type: 'separator' },
+  854 |       { role: 'reload' },
+  855 |       { role: 'forceReload' },
+  856 |       { type: 'separator' },
+  857 |       { role: 'copy' },
+  858 |       { role: 'paste' },
+  859 |       { role: 'selectAll' },
+  860 |     ];
+  861 |     const menu = Menu.buildFromTemplate(template);
+  862 |     menu.popup({ window: win, x: point.x, y: point.y });
+  863 |   }
+  864 | 
+  865 |   public minimizeWindow(): void {
+  866 |     const win = this.launcherWindow;
+  867 |     if (!win || win.isDestroyed()) return;
+  868 |     if (this.opacityTimeout) clearTimeout(this.opacityTimeout);
+  869 |     win.minimize();
+  870 |   }
+  871 | 
+  872 |   public maximizeWindow(): void {
+  873 |     const win = this.launcherWindow;
+  874 |     if (!win || win.isDestroyed()) return;
+  875 |     if (win.isMaximized()) {
+  876 |       win.unmaximize();
+  877 |     } else {
+  878 |       win.maximize();
+  879 |     }
+  880 |   }
+  881 | 
+  882 |   public closeWindow(): void {
+  883 |     const win = this.launcherWindow;
+  884 |     if (!win || win.isDestroyed()) return;
+  885 |     if (this.opacityTimeout) clearTimeout(this.opacityTimeout);
+  886 |     win.close();
+  887 |   }
+  888 | }
+
+===== FILE: electron/WindowManager.ts | total lines: 477 =====
+    1 | /**
+    2 |  * Window Manager
+    3 |  * Enterprise-grade window lifecycle management for Electron
+    4 |  */
+    5 | 
+    6 | import { BrowserWindow, BrowserWindowConstructorOptions, screen, app, ipcMain } from 'electron';
+    7 | import * as path from 'path';
+    8 | 
+    9 | export interface WindowOptions {
+   10 |   id: string;
+   11 |   url: string;
+   12 |   options?: BrowserWindowConstructorOptions;
+   13 |   showOnReady?: boolean;
+   14 |   backgroundColor?: string;
+   15 |   retryAttempts?: number;
+   16 |   retryDelay?: number;
+   17 | }
+   18 | 
+   19 | export interface WindowMetrics {
+   20 |   windowId: string;
+   21 |   loadTime: number;
+   22 |   memoryUsage: number;
+   23 |   timestamp: number;
+   24 |   success: boolean;
+   25 |   error?: string;
+   26 | }
+   27 | 
+   28 | export class WindowManager {
+   29 |   private windows: Map<string, BrowserWindow> = new Map();
+   30 |   private windowOptions: Map<string, WindowOptions> = new Map();
+   31 |   private metrics: Map<string, WindowMetrics[]> = new Map();
+   32 |   private isDev: boolean;
+   33 |   private startUrl: string;
+   34 | 
+   35 |   constructor() {
+   36 |     this.isDev = process.env.NODE_ENV === 'development' && !app.isPackaged;
+   37 |     this.startUrl = this.isDev
+   38 |       ? 'http://localhost:5180'
+   39 |       : `file://${path.join(__dirname, '../../dist/index.html')}`;
+   40 | 
+   41 |     console.log(`[WindowManager] Initialized - isDev: ${this.isDev}, startUrl: ${this.startUrl}`);
+   42 |   }
+   43 | 
+   44 |   public createWindow(id: string, options: WindowOptions): BrowserWindow {
+   45 |     if (this.windows.has(id)) {
+   46 |       console.warn(`[WindowManager] Window ${id} already exists, returning existing`);
+   47 |       return this.windows.get(id)!;
+   48 |     }
+   49 | 
+   50 |     // Store options for retry logic
+   51 |     this.windowOptions.set(id, options);
+   52 | 
+   53 |     // Create window with optimized settings
+   54 |     const window = this.createOptimizedWindow(id, options);
+   55 |     this.windows.set(id, window);
+   56 | 
+   57 |     // Setup event handlers
+   58 |     this.setupWindowEvents(window, id, options);
+   59 | 
+   60 |     // Load URL with retry logic
+   61 |     this.loadWindowWithRetry(window, id, options);
+   62 | 
+   63 |     return window;
+   64 |   }
+   65 | 
+   66 |   private createOptimizedWindow(id: string, options: WindowOptions): BrowserWindow {
+   67 |     const defaultOptions: BrowserWindowConstructorOptions = {
+   68 |       show: false, // CRITICAL: Hide until ready-to-show
+   69 |       backgroundColor: options.backgroundColor || '#121212', // Match theme
+   70 |       webPreferences: {
+   71 |         preload: path.join(__dirname, 'preload.js'),
+   72 |         nodeIntegration: false,
+   73 |         contextIsolation: true,
+   74 |         sandbox: true,
+   75 |         enableWebSQL: false,
+   76 |         experimentalFeatures: false,
+   77 |         disableHtmlFullscreen: true,
+   78 |       },
+   79 |       ...options.options,
+   80 |     };
+   81 | 
+   82 |     const window = new BrowserWindow(defaultOptions);
+   83 |     console.log(`[WindowManager] Created window: ${id}`);
+   84 |     return window;
+   85 |   }
+   86 | 
+   87 |   private setupWindowEvents(window: BrowserWindow, id: string, options: WindowOptions): void {
+   88 |     // Handle ready-to-show
+   89 |     window.once('ready-to-show', () => {
+   90 |       if (options.showOnReady !== false) {
+   91 |         window.show();
+   92 |         console.log(`[WindowManager] Window ${id} shown after ready-to-show`);
+   93 |       }
+   94 |     });
+   95 | 
+   96 |     // Handle load errors
+   97 |     window.webContents.on('did-fail-load', (event, errorCode, errorDescription, url) => {
+   98 |       console.error(`[WindowManager] Window ${id} failed to load:`, errorCode, errorDescription);
+   99 |       this.handleLoadError(window, id, options, errorCode, errorDescription);
+  100 |     });
+  101 | 
+  102 |     // Handle renderer crashes
+  103 |     window.webContents.on('render-process-gone', (event, details) => {
+  104 |       console.error(`[WindowManager] Renderer crashed in window ${id}:`, details.reason);
+  105 |       this.handleRendererCrash(window, id, options, details);
+  106 |     });
+  107 | 
+  108 |     // Handle unresponsive
+  109 |     window.webContents.on('unresponsive', () => {
+  110 |       console.warn(`[WindowManager] Window ${id} became unresponsive`);
+  111 |     });
+  112 | 
+  113 |     window.webContents.on('responsive', () => {
+  114 |       console.log(`[WindowManager] Window ${id} became responsive again`);
+  115 |     });
+  116 | 
+  117 |     // Handle window close
+  118 |     window.on('closed', () => {
+  119 |       console.log(`[WindowManager] Window ${id} closed`);
+  120 |       this.windows.delete(id);
+  121 |       this.windowOptions.delete(id);
+  122 |     });
+  123 |   }
+  124 | 
+  125 |   private async loadWindowWithRetry(
+  126 |     window: BrowserWindow,
+  127 |     id: string,
+  128 |     options: WindowOptions
+  129 |   ): Promise<void> {
+  130 |     const maxAttempts = options.retryAttempts || 5;
+  131 |     const initialDelay = options.retryDelay || 600;
+  132 | 
+  133 |     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  134 |       try {
+  135 |         if (window.isDestroyed()) return;
+  136 | 
+  137 |         const startTime = Date.now();
+  138 |         await window.loadURL(options.url);
+  139 |         const loadTime = Date.now() - startTime;
+  140 | 
+  141 |         console.log(`[WindowManager] Window ${id} loaded successfully on attempt ${attempt} (${loadTime}ms)`);
+  142 | 
+  143 |         // Record success metrics
+  144 |         this.recordMetrics(id, {
+  145 |           windowId: id,
+  146 |           loadTime,
+  147 |           memoryUsage: process.getHeapStatistics().usedHeapSize / 1024 / 1024,
+  148 |           timestamp: Date.now(),
+  149 |           success: true,
+  150 |         });
+  151 | 
+  152 |         return;
+  153 |       } catch (error: any) {
+  154 |         console.warn(`[WindowManager] Window ${id} load attempt ${attempt}/${maxAttempts} failed:`, error.message);
+  155 | 
+  156 |         if (attempt < maxAttempts) {
+  157 |           const delay = initialDelay * Math.pow(1.5, attempt - 1);
+  158 |           await new Promise(resolve => setTimeout(resolve, delay));
+  159 |         } else {
+  160 |           console.error(`[WindowManager] All ${maxAttempts} load attempts exhausted for window ${id}`);
+  161 | 
+  162 |           // Record failure metrics
+  163 |           this.recordMetrics(id, {
+  164 |             windowId: id,
+  165 |             loadTime: 0,
+  166 |             memoryUsage: process.getHeapStatistics().usedHeapSize / 1024 / 1024,
+  167 |             timestamp: Date.now(),
+  168 |             success: false,
+  169 |             error: `All ${maxAttempts} attempts failed`,
+  170 |           });
+  171 | 
+  172 |           // Show error in window if possible
+  173 |           this.showLoadError(window, id);
+  174 |         }
+  175 |       }
+  176 |     }
+  177 |   }
+  178 | 
+  179 |   private handleLoadError(
+  180 |     window: BrowserWindow,
+  181 |     id: string,
+  182 |     options: WindowOptions,
+  183 |     errorCode: number,
+  184 |     errorDescription: string
+  185 |   ): void {
+  186 |     console.error(`[WindowManager] Load error for window ${id}:`, errorCode, errorDescription);
+  187 | 
+  188 |     // Attempt reload
+  189 |     if (!window.isDestroyed()) {
+  190 |       setTimeout(() => {
+  191 |         if (!window.isDestroyed()) {
+  192 |           console.log(`[WindowManager] Retrying load for window ${id}`);
+  193 |           window.reload();
+  194 |         }
+  195 |       }, 2000);
+  196 |     }
+  197 |   }
+  198 | 
+  199 |   private handleRendererCrash(
+  200 |     window: BrowserWindow,
+  201 |     id: string,
+  202 |     options: WindowOptions,
+  203 |     details: any
+  204 |   ): void {
+  205 |     console.error(`[WindowManager] Renderer crash in window ${id}:`, details.reason);
+  206 | 
+  207 |     // Attempt recovery
+  208 |     if (!window.isDestroyed()) {
+  209 |       if (details.reason !== 'clean-exit') {
+  210 |         console.log(`[WindowManager] Reloading window ${id} after renderer crash`);
+  211 |         window.reload();
+  212 |       }
+  213 |     }
+  214 | 
+  215 |     // Notify UI of crash
+  216 |     this.notifyRendererCrash(id, details);
+  217 |   }
+  218 | 
+  219 |   private showLoadError(window: BrowserWindow, id: string): void {
+  220 |     if (window.isDestroyed()) return;
+  221 | 
+  222 |     const errorHtml = `
+  223 |       <!DOCTYPE html>
+  224 |       <html>
+  225 |       <head>
+  226 |         <style>
+  227 |           body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 40px; background: #1a1a1a; color: #fff; text-align: center; }
+  228 |           .container { max-width: 400px; margin: 0 auto; }
+  229 |           .icon { font-size: 48px; margin-bottom: 20px; }
+  230 |           h1 { font-size: 24px; margin-bottom: 16px; }
+  231 |           p { color: #aaa; margin-bottom: 24px; }
+  232 |           button { background: #3b82f6; color: white; border: none; padding: 12px 24px; border-radius: 8px; cursor: pointer; font-size: 16px; }
+  233 |           button:hover { background: #2563eb; }
+  234 |         </style>
+  235 |       </head>
+  236 |       <body>
+  237 |         <div class="container">
+  238 |           <div class="icon">⚠</div>
+  239 |           <h1>Unable to Load</h1>
+  240 |           <p>Unable to load the application. Please check your connection and try again.</p>
+  241 |           <button onclick="window.location.reload()">Retry</button>
+  242 |         </div>
+  243 |       </body>
+  244 |       </html>
+  245 |     `;
+  246 | 
+  247 |     window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errorHtml)}`);
+  248 |   }
+  249 | 
+  250 |   private notifyRendererCrash(windowId: string, details: any): void {
+  251 |     // Notify all windows about the crash
+  252 |     for (const [id, window] of this.windows) {
+  253 |       if (!window.isDestroyed()) {
+  254 |         window.webContents.send('renderer-crash', {
+  255 |           windowId,
+  256 |           reason: details.reason,
+  257 |           timestamp: Date.now(),
+  258 |         });
+  259 |       }
+  260 |     }
+  261 |   }
+  262 | 
+  263 |   private recordMetrics(windowId: string, metric: WindowMetrics): void {
+  264 |     if (!this.metrics.has(windowId)) {
+  265 |       this.metrics.set(windowId, []);
+  266 |     }
+  267 | 
+  268 |     const windowMetrics = this.metrics.get(windowId)!;
+  269 |     windowMetrics.push(metric);
+  270 | 
+  271 |     // Keep only last 100 metrics per window
+  272 |     if (windowMetrics.length > 100) {
+  273 |       windowMetrics.shift();
+  274 |     }
+  275 | 
+  276 |     // Log slow loads
+  277 |     if (metric.success && metric.loadTime > 5000) {
+  278 |       console.warn(`[WindowManager] Slow load detected for window ${windowId}: ${metric.loadTime}ms`);
+  279 |     }
+  280 |   }
+  281 | 
+  282 |   // Public API
+  283 | 
+  284 |   public getWindow(id: string): BrowserWindow | undefined {
+  285 |     return this.windows.get(id);
+  286 |   }
+  287 | 
+  288 |   public getAllWindows(): BrowserWindow[] {
+  289 |     return Array.from(this.windows.values());
+  290 |   }
+  291 | 
+  292 |   public showWindow(id: string): void {
+  293 |     const window = this.windows.get(id);
+  294 |     if (window && !window.isDestroyed()) {
+  295 |       window.show();
+  296 |     }
+  297 |   }
+  298 | 
+  299 |   public hideWindow(id: string): void {
+  300 |     const window = this.windows.get(id);
+  301 |     if (window && !window.isDestroyed()) {
+  302 |       window.hide();
+  303 |     }
+  304 |   }
+  305 | 
+  306 |   public closeWindow(id: string): void {
+  307 |     const window = this.windows.get(id);
+  308 |     if (window && !window.isDestroyed()) {
+  309 |       window.close();
+  310 |     }
+  311 |   }
+  312 | 
+  313 |   public reloadWindow(id: string): void {
+  314 |     const window = this.windows.get(id);
+  315 |     if (window && !window.isDestroyed()) {
+  316 |       window.reload();
+  317 |     }
+  318 |   }
+  319 | 
+  320 |   public focusWindow(id: string): void {
+  321 |     const window = this.windows.get(id);
+  322 |     if (window && !window.isDestroyed()) {
+  323 |       window.focus();
+  324 |     }
+  325 |   }
+  326 | 
+  327 |   public getWindowBounds(id: string): Electron.Rectangle | null {
+  328 |     const window = this.windows.get(id);
+  329 |     if (window && !window.isDestroyed()) {
+  330 |       return window.getBounds();
+  331 |     }
+  332 |     return null;
+  333 |   }
+  334 | 
+  335 |   public setWindowBounds(id: string, bounds: Electron.Rectangle): void {
+  336 |     const window = this.windows.get(id);
+  337 |     if (window && !window.isDestroyed()) {
+  338 |       window.setBounds(bounds);
+  339 |     }
+  340 |   }
+  341 | 
+  342 |   public centerWindow(id: string): void {
+  343 |     const window = this.windows.get(id);
+  344 |     if (window && !window.isDestroyed()) {
+  345 |       window.center();
+  346 |     }
+  347 |   }
+  348 | 
+  349 |   // Metrics and monitoring
+  350 | 
+  351 |   public getMetrics(windowId: string): WindowMetrics[] {
+  352 |     return this.metrics.get(windowId) || [];
+  353 |   }
+  354 | 
+  355 |   public getAllMetrics(): Map<string, WindowMetrics[]> {
+  356 |     return new Map(this.metrics);
+  357 |   }
+  358 | 
+  359 |   public getAverageLoadTime(windowId: string): number {
+  360 |     const metrics = this.metrics.get(windowId) || [];
+  361 |     const successful = metrics.filter(m => m.success);
+  362 |     if (successful.length === 0) return 0;
+  363 | 
+  364 |     const sum = successful.reduce((sum, m) => sum + m.loadTime, 0);
+  365 |     return sum / successful.length;
+  366 |   }
+  367 | 
+  368 |   // Memory monitoring
+  369 |   public startMemoryMonitoring(intervalMs: number = 30000): void {
+  370 |     setInterval(() => {
+  371 |       const heapStats = process.getHeapStatistics();
+  372 |       const usedMemory = heapStats.usedHeapSize / 1024 / 1024; // MB
+  373 |       const totalMemory = heapStats.totalHeapSize / 1024 / 1024; // MB
+  374 |       const usagePercent = (usedMemory / totalMemory) * 100;
+  375 | 
+  376 |       if (usagePercent > 80) {
+  377 |         console.warn(`[WindowManager] High memory usage: ${usedMemory.toFixed(2)}MB / ${totalMemory.toFixed(2)}MB (${usagePercent.toFixed(1)}%)`);
+  378 |       }
+  379 |     }, intervalMs);
+  380 |   }
+  381 | 
+  382 |   // GPU acceleration handling
+  383 |   public disableHardwareAcceleration(): void {
+  384 |     app.disableHardwareAcceleration();
+  385 |     console.log('[WindowManager] Hardware acceleration disabled');
+  386 |   }
+  387 | 
+  388 |   // Cleanup
+  389 |   public closeAllWindows(): void {
+  390 |     for (const [id, window] of this.windows) {
+  391 |       if (!window.isDestroyed()) {
+  392 |         window.close();
+  393 |       }
+  394 |     }
+  395 |     this.windows.clear();
+  396 |     this.windowOptions.clear();
+  397 |     this.metrics.clear();
+  398 |   }
+  399 | }
+  400 | 
+  401 | // Singleton instance
+  402 | let windowManagerInstance: WindowManager | null = null;
+  403 | 
+  404 | export function getWindowManager(): WindowManager {
+  405 |   if (!windowManagerInstance) {
+  406 |     windowManagerInstance = new WindowManager();
+  407 |   }
+  408 |   return windowManagerInstance;
+  409 | }
+  410 | 
+  411 | export function initializeWindowManager(): WindowManager {
+  412 |   windowManagerInstance = new WindowManager();
+  413 |   return windowManagerInstance;
+  414 | }
+  415 | 
+  416 | // Predefined window configurations
+  417 | export const WINDOW_CONFIGS = {
+  418 |   launcher: {
+  419 |     id: 'launcher',
+  420 |     url: '',
+  421 |     options: {
+  422 |       width: 400,
+  423 |       height: 600,
+  424 |       minWidth: 320,
+  425 |       minHeight: 400,
+  426 |       frame: false,
+  427 |       transparent: true,
+  428 |       alwaysOnTop: false,
+  429 |       skipTaskbar: false,
+  430 |     },
+  431 |     backgroundColor: '#121212',
+  432 |   },
+  433 |   overlay: {
+  434 |     id: 'overlay',
+  435 |     url: '',
+  436 |     options: {
+  437 |       width: 600,
+  438 |       height: 400,
+  439 |       minWidth: 400,
+  440 |       minHeight: 200,
+  441 |       frame: false,
+  442 |       transparent: true,
+  443 |       alwaysOnTop: true,
+  444 |       skipTaskbar: true,
+  445 |       focusable: true,
+  446 |     },
+  447 |     backgroundColor: '#00000000',
+  448 |   },
+  449 |   cropper: {
+  450 |     id: 'cropper',
+  451 |     url: '',
+  452 |     options: {
+  453 |       width: 800,
+  454 |       height: 600,
+  455 |       frame: false,
+  456 |       transparent: true,
+  457 |       alwaysOnTop: true,
+  458 |       skipTaskbar: true,
+  459 |     },
+  460 |     backgroundColor: '#00000000',
+  461 |   },
+  462 |   settings: {
+  463 |     id: 'settings',
+  464 |     url: '',
+  465 |     options: {
+  466 |       width: 700,
+  467 |       height: 600,
+  468 |       minWidth: 600,
+  469 |       minHeight: 500,
+  470 |       frame: false,
+  471 |       transparent: true,
+  472 |       alwaysOnTop: false,
+  473 |       skipTaskbar: false,
+  474 |     },
+  475 |     backgroundColor: '#121212',
+  476 |   },
+  477 | };
+
+===== FILE: electron/ai-engine.ts | total lines: 105 =====
+    1 | // electron/ai-engine.ts
+    2 | // Multi-provider AI engine: Groq (free) → Gemini (free)
+    3 | 
+    4 | import { ipcMain } from 'electron';
+    5 | import Groq from 'groq-sdk';
+    6 | import { GoogleGenerativeAI } from '@google/generative-ai';
+    7 | 
+    8 | const SYSTEM_PROMPT = `You are a real-time AI interview assistant.
+    9 | The user is in a live job interview. Answer clearly and confidently.
+   10 | 
+   11 | Rules:
+   12 | - Keep answers under 120 words for general/behavioral questions
+   13 | - For coding questions: give approach first, then clean code with comments
+   14 | - For system design: give high-level architecture briefly
+   15 | - Sound natural and human — like a confident candidate
+   16 | - Never start with "Certainly!", "Great question!", or "Of course!"
+   17 | - Be direct, specific, and concise`;
+   18 | 
+   19 | export function registerAIHandlers() {
+   20 | 
+   21 |   // Setup providers
+   22 |   const groq = process.env.GROQ_API_KEY
+   23 |     ? new Groq({ apiKey: process.env.GROQ_API_KEY })
+   24 |     : null;
+   25 | 
+   26 |   const gemini = process.env.GEMINI_API_KEY
+   27 |     ? new GoogleGenerativeAI(process.env.GEMINI_API_KEY)
+   28 |     : null;
+   29 | 
+   30 |   ipcMain.handle('ai:get-answer', async (_event, question: string) => {
+   31 |     // Route stream events back to the window that invoked the handler,
+   32 |     // so both the overlay window AND the main dashboard can use triggerAnswer.
+   33 |     const sender = _event.sender;
+   34 | 
+   35 |     // ── PROVIDER 1: Groq (fastest free option) ──
+   36 |     if (groq) {
+   37 |       try {
+   38 |         console.log('[AI] Using Groq...');
+   39 | 
+   40 |         const stream = await groq.chat.completions.create({
+   41 |           model: 'llama-3.3-70b-versatile',
+   42 |           messages: [
+   43 |             { role: 'system', content: SYSTEM_PROMPT },
+   44 |             { role: 'user', content: question }
+   45 |           ],
+   46 |           stream: true,
+   47 |           max_tokens: 500,
+   48 |           temperature: 0.7,
+   49 |         });
+   50 | 
+   51 |         for await (const chunk of stream) {
+   52 |           const text = chunk.choices[0]?.delta?.content || '';
+   53 | 
+   54 |           if (text) {
+   55 |             sender.send('ai:answer-chunk', text);
+   56 |           }
+   57 |         }
+   58 | 
+   59 |         sender.send('ai:answer-done');
+   60 |         return;
+   61 | 
+   62 |       } catch (err: any) {
+   63 |         console.warn('[AI] Groq failed:', err.message, '— trying Gemini...');
+   64 |       }
+   65 |     }
+   66 | 
+   67 |     // ── PROVIDER 2: Gemini (free fallback) ──
+   68 |     if (gemini) {
+   69 |       try {
+   70 |         console.log('[AI] Using Gemini...');
+   71 | 
+   72 |         const model = gemini.getGenerativeModel({
+   73 |           model: 'gemini-2.0-flash',
+   74 |           systemInstruction: SYSTEM_PROMPT,
+   75 |         });
+   76 | 
+   77 |         const result = await model.generateContentStream(question);
+   78 | 
+   79 |         for await (const chunk of result.stream) {
+   80 |           const text = chunk.text();
+   81 | 
+   82 |           if (text) {
+   83 |             sender.send('ai:answer-chunk', text);
+   84 |           }
+   85 |         }
+   86 | 
+   87 |         sender.send('ai:answer-done');
+   88 |         return;
+   89 | 
+   90 |       } catch (err: any) {
+   91 |         console.warn('[AI] Gemini failed:', err.message);
+   92 |       }
+   93 |     }
+   94 | 
+   95 |     // ── NO PROVIDERS AVAILABLE ──
+   96 |     console.error('[AI] All providers failed');
+   97 | 
+   98 |     sender.send(
+   99 |       'ai:answer-chunk',
+  100 |       '⚠️ No AI provider available.\nCheck your GROQ_API_KEY or GEMINI_API_KEY in .env'
+  101 |     );
+  102 | 
+  103 |     sender.send('ai:answer-done');
+  104 |   });
+  105 | }
+

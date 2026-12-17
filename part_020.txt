@@ -1,0 +1,1835 @@
+===== FILE: dist-electron/electron/SessionTracker.js | total lines: 484 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/SessionTracker.ts
+   20 | var SessionTracker_exports = {};
+   21 | __export(SessionTracker_exports, {
+   22 |   SessionTracker: () => SessionTracker
+   23 | });
+   24 | module.exports = __toCommonJS(SessionTracker_exports);
+   25 | 
+   26 | // electron/verboseLog.ts
+   27 | var _verbose = false;
+   28 | var isVerboseLogging = () => _verbose;
+   29 | 
+   30 | // electron/SessionTracker.ts
+   31 | var SessionTracker = class _SessionTracker {
+   32 |   // Context management (mirrors Swift ContextManager)
+   33 |   contextItems = [];
+   34 |   contextWindowDuration = 120;
+   35 |   // 120 seconds
+   36 |   maxContextItems = 500;
+   37 |   // Last assistant message for follow-up mode
+   38 |   lastAssistantMessage = null;
+   39 |   // Temporal RAG: Track all assistant responses in session for anti-repetition
+   40 |   assistantResponseHistory = [];
+   41 |   // Meeting metadata
+   42 |   currentMeetingMetadata = null;
+   43 |   // Full Session Tracking (Persisted)
+   44 |   fullTranscript = [];
+   45 |   fullUsage = [];
+   46 |   // UsageInteraction
+   47 |   sessionStartTime = Date.now();
+   48 |   // Rolling summarization: epoch summaries preserve early context when arrays are compacted
+   49 |   static MAX_EPOCH_SUMMARIES = 5;
+   50 |   transcriptEpochSummaries = [];
+   51 |   isCompacting = false;
+   52 |   // Track interim interviewer segment
+   53 |   lastInterimInterviewer = null;
+   54 |   // Detected coding question from transcript or screenshot extraction
+   55 |   detectedCodingQuestion = null;
+   56 |   codingQuestionSource = null;
+   57 |   codingQuestionSetAt = null;
+   58 |   // Rolling buffer for multi-segment interviewer question detection
+   59 |   recentInterviewerBuffer = [];
+   60 |   static INTERVIEWER_BUFFER_WINDOW_MS = 5 * 60 * 1e3;
+   61 |   // 5 minutes
+   62 |   // Screenshot-detected question stays sticky for 3 min before transcript can override
+   63 |   static SCREENSHOT_STALE_MS = 3 * 60 * 1e3;
+   64 |   // Reference to RecapLLM for epoch summarization (injected later)
+   65 |   recapLLM = null;
+   66 |   // Optional sink for every completed prompt/output (e.g. text-file writer).
+   67 |   // Keeps SessionTracker Electron-free: the main-process side (IntelligenceManager)
+   68 |   // injects the listener; plain Node unit tests leave it unset.
+   69 |   usageListener = null;
+   70 |   // ============================================
+   71 |   // Configuration
+   72 |   // ============================================
+   73 |   setRecapLLM(recapLLM) {
+   74 |     this.recapLLM = recapLLM;
+   75 |   }
+   76 |   setUsageListener(listener) {
+   77 |     this.usageListener = listener;
+   78 |   }
+   79 |   notifyUsage(entry) {
+   80 |     if (!this.usageListener) return;
+   81 |     try {
+   82 |       this.usageListener(entry);
+   83 |     } catch (e) {
+   84 |       console.warn("[SessionTracker] usage listener failed (non-fatal):", e);
+   85 |     }
+   86 |   }
+   87 |   setMeetingMetadata(metadata) {
+   88 |     this.currentMeetingMetadata = metadata;
+   89 |   }
+   90 |   getMeetingMetadata() {
+   91 |     return this.currentMeetingMetadata;
+   92 |   }
+   93 |   clearMeetingMetadata() {
+   94 |     this.currentMeetingMetadata = null;
+   95 |   }
+   96 |   // ============================================
+   97 |   // Coding Question Tracking
+   98 |   // ============================================
+   99 |   /**
+  100 |    * Set the current coding question.
+  101 |    * Priority rules (avoids stale Q1 blocking Q2 detection in multi-question interviews):
+  102 |    *  - Screenshot → always stored immediately (explicit user action via Solve)
+  103 |    *  - Transcript → stored if nothing is known yet, OR if existing question is also from
+  104 |    *    transcript (newer detection = newer question), OR if screenshot question is stale
+  105 |    *    (> 3 min old — user likely moved to the next question)
+  106 |    */
+  107 |   setCodingQuestion(question, source) {
+  108 |     const now = Date.now();
+  109 |     const trimmed = question.trim();
+  110 |     if (!trimmed) return;
+  111 |     if (this.detectedCodingQuestion === null) {
+  112 |       this.detectedCodingQuestion = trimmed;
+  113 |       this.codingQuestionSource = source;
+  114 |       this.codingQuestionSetAt = now;
+  115 |       console.log(`[SessionTracker] Coding question stored`, { source, length: trimmed.length });
+  116 |       return;
+  117 |     }
+  118 |     if (source === "screenshot") {
+  119 |       this.detectedCodingQuestion = trimmed;
+  120 |       this.codingQuestionSource = source;
+  121 |       this.codingQuestionSetAt = now;
+  122 |       console.log(`[SessionTracker] Coding question updated via screenshot`, { length: trimmed.length });
+  123 |       return;
+  124 |     }
+  125 |     const isStale = this.codingQuestionSetAt !== null && now - this.codingQuestionSetAt > _SessionTracker.SCREENSHOT_STALE_MS;
+  126 |     const canOverride = this.codingQuestionSource === "transcript" || isStale;
+  127 |     if (canOverride) {
+  128 |       this.detectedCodingQuestion = trimmed;
+  129 |       this.codingQuestionSource = source;
+  130 |       this.codingQuestionSetAt = now;
+  131 |       console.log(`[SessionTracker] Coding question updated via transcript`, { source: this.codingQuestionSource, stale: isStale, length: trimmed.length });
+  132 |     } else {
+  133 |       console.log(`[SessionTracker] Transcript question ignored \u2014 screenshot question is recent (< ${_SessionTracker.SCREENSHOT_STALE_MS / 1e3}s)`);
+  134 |     }
+  135 |   }
+  136 |   getDetectedCodingQuestion() {
+  137 |     return { question: this.detectedCodingQuestion, source: this.codingQuestionSource };
+  138 |   }
+  139 |   clearCodingQuestion() {
+  140 |     this.detectedCodingQuestion = null;
+  141 |     this.codingQuestionSource = null;
+  142 |     this.codingQuestionSetAt = null;
+  143 |     this.recentInterviewerBuffer = [];
+  144 |   }
+  145 |   /**
+  146 |    * Clear all mode-specific transient context.
+  147 |    * Called when the user switches modes mid-meeting to prevent the old mode's
+  148 |    * context (Interviewer Q's, JD context, assistant responses, etc.) from
+  149 |    * bleeding into the new mode's responses.
+  150 |    */
+  151 |   clearSessionContext() {
+  152 |     this.contextItems = [];
+  153 |     this.detectedCodingQuestion = null;
+  154 |     this.codingQuestionSource = null;
+  155 |     this.codingQuestionSetAt = null;
+  156 |     this.recentInterviewerBuffer = [];
+  157 |     this.lastAssistantMessage = null;
+  158 |     this.assistantResponseHistory = [];
+  159 |     this.lastInterimInterviewer = null;
+  160 |     console.log("[SessionTracker] Mode-specific session context cleared");
+  161 |   }
+  162 |   /**
+  163 |    * Heuristic to decide if an interviewer statement looks like a coding question.
+  164 |    * Requires ≥2 of the signal patterns and minimum length to avoid false positives
+  165 |    * on casual conversation ("can you implement X?" → yes, "sounds good!" → no).
+  166 |    */
+  167 |   looksLikeCodingQuestion(text) {
+  168 |     if (text.length < 50) return false;
+  169 |     const patterns = [
+  170 |       /\b(implement|write|code|solve|design|build|create)\b/i,
+  171 |       /\b(given\s+(an?|the)\s+(array|string|list|tree|graph|matrix|number|integer|node|linked list|stack|queue|heap))\b/i,
+  172 |       /\b(return|find\s+(all|the|a|any)|count|check\s+if|determine|calculate|maximize|minimize|sort)\b/i,
+  173 |       /\b(function|method|algorithm|data structure|class)\b/i,
+  174 |       /\b(O\(n\)|time complexity|space complexity|optimal|efficient|brute force)\b/i,
+  175 |       /\b(two sum|three sum|binary search|dynamic programming|BFS|DFS|palindrome|anagram|substring|subarray|rotation)\b/i
+  176 |     ];
+  177 |     const matchCount = patterns.filter((p) => p.test(text)).length;
+  178 |     return matchCount >= 2;
+  179 |   }
+  180 |   // ============================================
+  181 |   // Context Management
+  182 |   // ============================================
+  183 |   /**
+  184 |    * Add a transcript segment to context.
+  185 |    * Only stores FINAL transcripts.
+  186 |    * Returns { role, isRefinementCandidate } so the engine can decide whether to trigger follow-up.
+  187 |    */
+  188 |   addTranscript(segment) {
+  189 |     if (!segment.final) return null;
+  190 |     const role = this.mapSpeakerToRole(segment.speaker);
+  191 |     const text = segment.text.trim();
+  192 |     if (!text) return null;
+  193 |     const lastItem = this.contextItems[this.contextItems.length - 1];
+  194 |     if (lastItem && lastItem.role === role && Math.abs(lastItem.timestamp - segment.timestamp) < 500 && lastItem.text === text) {
+  195 |       return null;
+  196 |     }
+  197 |     this.contextItems.push({
+  198 |       role,
+  199 |       text,
+  200 |       timestamp: segment.timestamp
+  201 |     });
+  202 |     this.evictOldEntries();
+  203 |     const isInternalPrompt = text.startsWith("You are a real-time interview assistant") || text.startsWith("You are a helper") || text.startsWith("CONTEXT:");
+  204 |     if (!isInternalPrompt) {
+  205 |       this.fullTranscript.push(segment);
+  206 |       void this.compactTranscriptIfNeeded().catch(
+  207 |         (e) => console.warn("[SessionTracker] compactTranscript error (non-fatal):", e)
+  208 |       );
+  209 |     }
+  210 |     return { role };
+  211 |   }
+  212 |   /**
+  213 |    * Add assistant-generated message to context
+  214 |    */
+  215 |   addAssistantMessage(text) {
+  216 |     console.log(`[SessionTracker] addAssistantMessage called`, { length: text.length });
+  217 |     if (!text) return;
+  218 |     const cleanText = text.trim();
+  219 |     if (cleanText.length < 10) {
+  220 |       console.warn(`[SessionTracker] Ignored short message (<10 chars)`);
+  221 |       return;
+  222 |     }
+  223 |     if (cleanText.includes("I'm not sure") || cleanText.includes("I can't answer")) {
+  224 |       console.warn(`[SessionTracker] Ignored fallback message`);
+  225 |       return;
+  226 |     }
+  227 |     this.contextItems.push({
+  228 |       role: "assistant",
+  229 |       text: cleanText,
+  230 |       timestamp: Date.now()
+  231 |     });
+  232 |     this.fullTranscript.push({
+  233 |       speaker: "assistant",
+  234 |       text: cleanText,
+  235 |       timestamp: Date.now(),
+  236 |       final: true,
+  237 |       confidence: 1
+  238 |     });
+  239 |     void this.compactTranscriptIfNeeded().catch(
+  240 |       (e) => console.warn("[SessionTracker] compactTranscript error (non-fatal):", e)
+  241 |     );
+  242 |     this.lastAssistantMessage = cleanText;
+  243 |     this.assistantResponseHistory.push({
+  244 |       text: cleanText,
+  245 |       timestamp: Date.now(),
+  246 |       questionContext: this.getLastInterviewerTurn() || "unknown"
+  247 |     });
+  248 |     if (this.assistantResponseHistory.length > 10) {
+  249 |       this.assistantResponseHistory = this.assistantResponseHistory.slice(-10);
+  250 |     }
+  251 |     console.log(`[SessionTracker] lastAssistantMessage updated, history size: ${this.assistantResponseHistory.length}`);
+  252 |     this.evictOldEntries();
+  253 |   }
+  254 |   /**
+  255 |    * Handle incoming transcript from native audio service
+  256 |    */
+  257 |   handleTranscript(segment) {
+  258 |     if (segment.speaker === "user") {
+  259 |       if (isVerboseLogging() && (Math.random() < 0.05 || segment.final)) {
+  260 |         console.log(`[SessionTracker] RX User Segment`, { final: segment.final, length: segment.text.length });
+  261 |       }
+  262 |     }
+  263 |     if (segment.speaker === "interviewer") {
+  264 |       if (isVerboseLogging() && (Math.random() < 0.05 || segment.final)) {
+  265 |         console.log(`[SessionTracker] RX Interviewer Segment`, { final: segment.final, length: segment.text.length });
+  266 |       }
+  267 |       if (!segment.final) {
+  268 |         this.lastInterimInterviewer = segment;
+  269 |       } else {
+  270 |         this.lastInterimInterviewer = null;
+  271 |         this.recentInterviewerBuffer.push({ text: segment.text, timestamp: segment.timestamp });
+  272 |         const bufferCutoff = Date.now() - _SessionTracker.INTERVIEWER_BUFFER_WINDOW_MS;
+  273 |         this.recentInterviewerBuffer = this.recentInterviewerBuffer.filter((e) => e.timestamp >= bufferCutoff);
+  274 |         if (this.looksLikeCodingQuestion(segment.text)) {
+  275 |           this.setCodingQuestion(segment.text, "transcript");
+  276 |         } else if (this.recentInterviewerBuffer.length > 1) {
+  277 |           const combinedText = this.recentInterviewerBuffer.map((e) => e.text).join(" ");
+  278 |           if (this.looksLikeCodingQuestion(combinedText)) {
+  279 |             this.setCodingQuestion(combinedText, "transcript");
+  280 |           }
+  281 |         }
+  282 |       }
+  283 |     }
+  284 |     return this.addTranscript(segment);
+  285 |   }
+  286 |   // ============================================
+  287 |   // Context Accessors
+  288 |   // ============================================
+  289 |   /**
+  290 |    * Get context items within the last N seconds
+  291 |    */
+  292 |   getContext(lastSeconds = 120) {
+  293 |     const cutoff = Date.now() - lastSeconds * 1e3;
+  294 |     return this.contextItems.filter((item) => item.timestamp >= cutoff);
+  295 |   }
+  296 |   getLastAssistantMessage() {
+  297 |     return this.lastAssistantMessage;
+  298 |   }
+  299 |   getAssistantResponseHistory() {
+  300 |     return this.assistantResponseHistory;
+  301 |   }
+  302 |   getLastInterimInterviewer() {
+  303 |     return this.lastInterimInterviewer;
+  304 |   }
+  305 |   /**
+  306 |    * Get formatted context string for LLM prompts
+  307 |    */
+  308 |   getFormattedContext(lastSeconds = 120) {
+  309 |     const items = this.getContext(lastSeconds);
+  310 |     return items.map((item) => {
+  311 |       const label = item.role === "interviewer" ? "INTERVIEWER" : item.role === "user" ? "ME" : "ASSISTANT (PREVIOUS SUGGESTION)";
+  312 |       return `[${label}]: ${item.text}`;
+  313 |     }).join("\n");
+  314 |   }
+  315 |   /**
+  316 |    * Get the last interviewer turn
+  317 |    */
+  318 |   getLastInterviewerTurn() {
+  319 |     for (let i = this.contextItems.length - 1; i >= 0; i--) {
+  320 |       if (this.contextItems[i].role === "interviewer") {
+  321 |         return this.contextItems[i].text;
+  322 |       }
+  323 |     }
+  324 |     return null;
+  325 |   }
+  326 |   /**
+  327 |    * Get full session context from accumulated transcript (User + Interviewer + Assistant)
+  328 |    */
+  329 |   getFullSessionContext() {
+  330 |     const recentTranscript = this.fullTranscript.map((segment) => {
+  331 |       const role = this.mapSpeakerToRole(segment.speaker);
+  332 |       const label = role === "interviewer" ? "INTERVIEWER" : role === "user" ? "ME" : "ASSISTANT";
+  333 |       return `[${label}]: ${segment.text}`;
+  334 |     }).join("\n");
+  335 |     if (this.transcriptEpochSummaries.length > 0) {
+  336 |       const epochContext = this.transcriptEpochSummaries.join("\n---\n");
+  337 |       return `[SESSION HISTORY - EARLIER DISCUSSION]
+  338 | ${epochContext}
+  339 | 
+  340 | [RECENT TRANSCRIPT]
+  341 | ${recentTranscript}`;
+  342 |     }
+  343 |     return recentTranscript;
+  344 |   }
+  345 |   // ============================================
+  346 |   // Session Data Accessors (for MeetingPersistence)
+  347 |   // ============================================
+  348 |   getFullTranscript() {
+  349 |     return this.fullTranscript;
+  350 |   }
+  351 |   getFullUsage() {
+  352 |     return this.fullUsage;
+  353 |   }
+  354 |   getSessionStartTime() {
+  355 |     return this.sessionStartTime;
+  356 |   }
+  357 |   // ============================================
+  358 |   // Usage Tracking
+  359 |   // ============================================
+  360 |   /**
+  361 |    * Cap usage array with simple eviction (usage doesn't need summarization)
+  362 |    */
+  363 |   capUsageArray() {
+  364 |     if (this.fullUsage.length > 500) {
+  365 |       this.fullUsage = this.fullUsage.slice(-500);
+  366 |     }
+  367 |   }
+  368 |   /**
+  369 |    * Public method to log usage from external sources (e.g. IPC direct chat)
+  370 |    */
+  371 |   logUsage(type, question, answer) {
+  372 |     const entry = {
+  373 |       type,
+  374 |       timestamp: Date.now(),
+  375 |       question,
+  376 |       answer
+  377 |     };
+  378 |     this.fullUsage.push(entry);
+  379 |     this.notifyUsage(entry);
+  380 |   }
+  381 |   pushUsage(entry) {
+  382 |     this.fullUsage.push(entry);
+  383 |     this.capUsageArray();
+  384 |     this.notifyUsage(entry);
+  385 |   }
+  386 |   // ============================================
+  387 |   // Interim Transcript Flush
+  388 |   // ============================================
+  389 |   /**
+  390 |    * Force-save any pending interim transcript (called on meeting stop)
+  391 |    */
+  392 |   flushInterimTranscript() {
+  393 |     if (this.lastInterimInterviewer) {
+  394 |       console.log("[SessionTracker] Force-saving pending interim transcript", { length: this.lastInterimInterviewer.text.length });
+  395 |       const finalSegment = { ...this.lastInterimInterviewer, final: true };
+  396 |       this.addTranscript(finalSegment);
+  397 |       this.lastInterimInterviewer = null;
+  398 |     }
+  399 |   }
+  400 |   // ============================================
+  401 |   // Reset
+  402 |   // ============================================
+  403 |   reset() {
+  404 |     this.contextItems = [];
+  405 |     this.fullTranscript = [];
+  406 |     this.fullUsage = [];
+  407 |     this.transcriptEpochSummaries = [];
+  408 |     this.sessionStartTime = Date.now();
+  409 |     this.lastAssistantMessage = null;
+  410 |     this.assistantResponseHistory = [];
+  411 |     this.lastInterimInterviewer = null;
+  412 |     this.detectedCodingQuestion = null;
+  413 |     this.codingQuestionSource = null;
+  414 |     this.codingQuestionSetAt = null;
+  415 |     this.recentInterviewerBuffer = [];
+  416 |   }
+  417 |   // ============================================
+  418 |   // Private Helpers
+  419 |   // ============================================
+  420 |   mapSpeakerToRole(speaker) {
+  421 |     if (speaker === "user") return "user";
+  422 |     if (speaker === "assistant") return "assistant";
+  423 |     return "interviewer";
+  424 |   }
+  425 |   evictOldEntries() {
+  426 |     const cutoff = Date.now() - this.contextWindowDuration * 1e3;
+  427 |     this.contextItems = this.contextItems.filter((item) => item.timestamp >= cutoff);
+  428 |     if (this.contextItems.length > this.maxContextItems) {
+  429 |       this.contextItems = this.contextItems.slice(-this.maxContextItems);
+  430 |     }
+  431 |   }
+  432 |   /**
+  433 |    * Compact transcript buffer by summarizing oldest entries into an epoch summary.
+  434 |    * Called instead of raw slice() to preserve early meeting context.
+  435 |    */
+  436 |   async compactTranscriptIfNeeded() {
+  437 |     if (this.fullTranscript.length <= 1800 || this.isCompacting) return;
+  438 |     this.isCompacting = true;
+  439 |     try {
+  440 |       const summarizeCount = 500;
+  441 |       const oldEntries = this.fullTranscript.slice(0, summarizeCount);
+  442 |       const summaryInput = oldEntries.map((seg) => {
+  443 |         const role = this.mapSpeakerToRole(seg.speaker);
+  444 |         const label = role === "interviewer" ? "INTERVIEWER" : role === "user" ? "ME" : "ASSISTANT";
+  445 |         return `[${label}]: ${seg.text}`;
+  446 |       }).join("\n");
+  447 |       if (this.recapLLM) {
+  448 |         try {
+  449 |           const epochSummary = await this.recapLLM.generate(
+  450 |             `Summarize this conversation segment into 3-5 concise bullet points preserving key topics, decisions, and questions:
+  451 | 
+  452 | ${summaryInput}`
+  453 |           );
+  454 |           if (epochSummary && epochSummary.trim().length > 0) {
+  455 |             this.transcriptEpochSummaries.push(epochSummary.trim());
+  456 |             console.log(`[SessionTracker] Epoch summary created (${this.transcriptEpochSummaries.length} total)`);
+  457 |           } else {
+  458 |             const marker = `[Earlier discussion: ${oldEntries.length} segments summarized without transcript snippets.]`;
+  459 |             this.transcriptEpochSummaries.push(marker);
+  460 |           }
+  461 |         } catch (e) {
+  462 |           const fallback = `[Earlier discussion: ${oldEntries.length} segments summarized without transcript snippets.]`;
+  463 |           this.transcriptEpochSummaries.push(fallback);
+  464 |           console.warn("[SessionTracker] Epoch summarization failed, using fallback marker");
+  465 |         }
+  466 |       } else {
+  467 |         const marker = `[Earlier discussion (no LLM): ${oldEntries.length} segments summarized without transcript snippets.]`;
+  468 |         this.transcriptEpochSummaries.push(marker);
+  469 |         console.warn("[SessionTracker] recapLLM not available \u2014 storing plain epoch marker");
+  470 |       }
+  471 |       if (this.transcriptEpochSummaries.length > _SessionTracker.MAX_EPOCH_SUMMARIES) {
+  472 |         this.transcriptEpochSummaries = this.transcriptEpochSummaries.slice(-_SessionTracker.MAX_EPOCH_SUMMARIES);
+  473 |       }
+  474 |       this.fullTranscript = this.fullTranscript.slice(summarizeCount);
+  475 |     } finally {
+  476 |       this.isCompacting = false;
+  477 |     }
+  478 |   }
+  479 | };
+  480 | // Annotate the CommonJS export names for ESM import in node:
+  481 | 0 && (module.exports = {
+  482 |   SessionTracker
+  483 | });
+  484 | //# sourceMappingURL=SessionTracker.js.map
+
+===== FILE: dist-electron/electron/SettingsWindowHelper.js | total lines: 517 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __esm = (fn, res) => function __init() {
+    8 |   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // electron/services/SettingsManager.ts
+   33 | var SettingsManager_exports = {};
+   34 | __export(SettingsManager_exports, {
+   35 |   SettingsManager: () => SettingsManager,
+   36 |   VALID_SCREEN_UNDERSTANDING_MODES: () => VALID_SCREEN_UNDERSTANDING_MODES
+   37 | });
+   38 | var import_electron, import_fs, import_path, VALID_SCREEN_UNDERSTANDING_MODES, LEGACY_SCREEN_MODE_MIGRATION, SettingsManager;
+   39 | var init_SettingsManager = __esm({
+   40 |   "electron/services/SettingsManager.ts"() {
+   41 |     import_electron = require("electron");
+   42 |     import_fs = __toESM(require("fs"));
+   43 |     import_path = __toESM(require("path"));
+   44 |     VALID_SCREEN_UNDERSTANDING_MODES = ["vision_first", "vision_only", "private_vision"];
+   45 |     LEGACY_SCREEN_MODE_MIGRATION = {
+   46 |       auto: "vision_first",
+   47 |       balanced: "vision_first",
+   48 |       best: "vision_first",
+   49 |       fast: "vision_first",
+   50 |       ocr_only: "vision_first",
+   51 |       private: "private_vision"
+   52 |     };
+   53 |     SettingsManager = class _SettingsManager {
+   54 |       static instance;
+   55 |       settings = {};
+   56 |       settingsPath;
+   57 |       constructor() {
+   58 |         if (!import_electron.app.isReady()) {
+   59 |           throw new Error("[SettingsManager] Cannot initialize before app.whenReady()");
+   60 |         }
+   61 |         this.settingsPath = import_path.default.join(import_electron.app.getPath("userData"), "settings.json");
+   62 |         this.loadSettings();
+   63 |       }
+   64 |       static getInstance() {
+   65 |         if (!_SettingsManager.instance) {
+   66 |           _SettingsManager.instance = new _SettingsManager();
+   67 |         }
+   68 |         return _SettingsManager.instance;
+   69 |       }
+   70 |       get(key) {
+   71 |         return this.settings[key];
+   72 |       }
+   73 |       set(key, value) {
+   74 |         this.settings[key] = value;
+   75 |         this.saveSettings();
+   76 |       }
+   77 |       // Resolved screen-understanding mode with default and runtime validation.
+   78 |       // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+   79 |       getScreenUnderstandingMode() {
+   80 |         const stored = this.settings.screenUnderstandingMode;
+   81 |         if (stored && VALID_SCREEN_UNDERSTANDING_MODES.includes(stored)) {
+   82 |           return stored;
+   83 |         }
+   84 |         return "vision_first";
+   85 |       }
+   86 |       setScreenUnderstandingMode(mode) {
+   87 |         if (!VALID_SCREEN_UNDERSTANDING_MODES.includes(mode)) {
+   88 |           throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+   89 |         }
+   90 |         this.settings.screenUnderstandingMode = mode;
+   91 |         this.saveSettings();
+   92 |       }
+   93 |       getTechnicalInterviewVisionFirst() {
+   94 |         return this.settings.technicalInterviewVisionFirst !== false;
+   95 |       }
+   96 |       loadSettings() {
+   97 |         try {
+   98 |           if (import_fs.default.existsSync(this.settingsPath)) {
+   99 |             const data = import_fs.default.readFileSync(this.settingsPath, "utf8");
+  100 |             try {
+  101 |               const parsed = JSON.parse(data);
+  102 |               if (typeof parsed === "object" && parsed !== null) {
+  103 |                 this.settings = parsed;
+  104 |                 this.migrateLegacySettings();
+  105 |                 console.log("[SettingsManager] Settings loaded successfully", { keys: Object.keys(this.settings).length });
+  106 |               } else {
+  107 |                 throw new Error("Settings JSON is not a valid object");
+  108 |               }
+  109 |             } catch (parseError) {
+  110 |               console.error("[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:", parseError);
+  111 |               this.settings = {};
+  112 |             }
+  113 |             console.log("[SettingsManager] Settings loaded");
+  114 |           }
+  115 |         } catch (e) {
+  116 |           console.error("[SettingsManager] Failed to read settings file:", e);
+  117 |           this.settings = {};
+  118 |         }
+  119 |       }
+  120 |       // Normalize legacy screen-understanding mode values written by older builds.
+  121 |       // Runs once on load; rewrites settings.json if any migration was applied.
+  122 |       migrateLegacySettings() {
+  123 |         const raw = this.settings.screenUnderstandingMode;
+  124 |         if (!raw) return;
+  125 |         if (VALID_SCREEN_UNDERSTANDING_MODES.includes(raw)) return;
+  126 |         const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  127 |         if (migrated) {
+  128 |           console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" \u2192 "${migrated}" (OCR runtime path removed)`);
+  129 |           this.settings.screenUnderstandingMode = migrated;
+  130 |           this.saveSettings();
+  131 |         } else {
+  132 |           console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" \u2014 defaulting to vision_first`);
+  133 |           this.settings.screenUnderstandingMode = "vision_first";
+  134 |           this.saveSettings();
+  135 |         }
+  136 |       }
+  137 |       saveSettings() {
+  138 |         try {
+  139 |           const tmpPath = this.settingsPath + ".tmp";
+  140 |           import_fs.default.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  141 |           import_fs.default.renameSync(tmpPath, this.settingsPath);
+  142 |         } catch (e) {
+  143 |           console.error("[SettingsManager] Failed to save settings:", e);
+  144 |         }
+  145 |       }
+  146 |     };
+  147 |   }
+  148 | });
+  149 | 
+  150 | // electron/audio/nativeModuleLoader.ts
+  151 | var nativeModuleLoader_exports = {};
+  152 | __export(nativeModuleLoader_exports, {
+  153 |   loadNativeModule: () => loadNativeModule
+  154 | });
+  155 | function validateNativeModule(mod) {
+  156 |   for (const fn of REQUIRED_METHODS) {
+  157 |     if (typeof mod[fn] !== "function") {
+  158 |       throw new Error(`NativeModule: missing or invalid method "${fn}" (expected function, got ${typeof mod[fn]})`);
+  159 |     }
+  160 |   }
+  161 |   for (const cls of REQUIRED_CONSTRUCTORS) {
+  162 |     if (typeof mod[cls] !== "function") {
+  163 |       throw new Error(`NativeModule: missing or invalid constructor "${cls}" (expected constructor, got ${typeof mod[cls]})`);
+  164 |     }
+  165 |   }
+  166 |   for (const fn of SOFT_REQUIRED_METHODS) {
+  167 |     if (typeof mod[fn] !== "function") {
+  168 |       console.warn(
+  169 |         `[nativeModuleLoader] WARNING: optional method "${fn}" not found in binary \u2014 Dodo license validation/deactivation will be unavailable until binary is rebuilt.`
+  170 |       );
+  171 |     }
+  172 |   }
+  173 |   let result;
+  174 |   try {
+  175 |     result = mod.getInputDevices();
+  176 |   } catch (e) {
+  177 |     const msg = e instanceof Error ? e.message : String(e);
+  178 |     throw new Error(`NativeModule: functional smoke-test threw (${msg}) \u2014 likely loaded asar stub instead of real binary`);
+  179 |   }
+  180 |   if (!Array.isArray(result)) {
+  181 |     throw new Error(
+  182 |       `NativeModule: getInputDevices() returned ${typeof result} instead of Array \u2014 likely loaded asar stub instead of real binary`
+  183 |     );
+  184 |   }
+  185 | }
+  186 | function getNativeBinaryName() {
+  187 |   const { platform, arch } = process;
+  188 |   const map = {
+  189 |     win32: {
+  190 |       x64: "index.win32-x64-msvc.node",
+  191 |       ia32: "index.win32-ia32-msvc.node",
+  192 |       arm64: "index.win32-arm64-msvc.node"
+  193 |     },
+  194 |     darwin: { x64: "index.darwin-x64.node", arm64: "index.darwin-arm64.node" },
+  195 |     linux: { x64: "index.linux-x64-gnu.node", arm64: "index.linux-arm64-gnu.node" }
+  196 |   };
+  197 |   return map[platform]?.[arch] ?? `index.${platform}-${arch}.node`;
+  198 | }
+  199 | function loadNativeModule() {
+  200 |   if (cached !== void 0) return cached;
+  201 |   let appPath;
+  202 |   let isDev2 = false;
+  203 |   let verboseLogging = false;
+  204 |   try {
+  205 |     const { app: app3 } = require("electron");
+  206 |     appPath = app3.getAppPath();
+  207 |     isDev2 = process.env.NODE_ENV === "development" && !app3.isPackaged;
+  208 |   } catch (e) {
+  209 |     console.error("[nativeModuleLoader] app.getAppPath() not available:", e);
+  210 |     cached = null;
+  211 |     return null;
+  212 |   }
+  213 |   try {
+  214 |     const { SettingsManager: SettingsManager2 } = (init_SettingsManager(), __toCommonJS(SettingsManager_exports));
+  215 |     verboseLogging = !!SettingsManager2.getInstance().get("verboseLogging");
+  216 |   } catch {
+  217 |   }
+  218 |   const binary = getNativeBinaryName();
+  219 |   const packagedPath = process.resourcesPath ? import_path2.default.join(process.resourcesPath, "app.asar.unpacked", "native-module", binary) : null;
+  220 |   const devPath = import_path2.default.join(appPath, "native-module", binary);
+  221 |   const devFallbackPath = import_path2.default.join(appPath, "..", "native-module", binary);
+  222 |   const candidates = isDev2 ? [devPath, devFallbackPath, ...packagedPath ? [packagedPath] : []] : [...packagedPath ? [packagedPath] : [], devPath, devFallbackPath];
+  223 |   for (const filePath of candidates) {
+  224 |     try {
+  225 |       const mod = require(filePath);
+  226 |       validateNativeModule(mod);
+  227 |       cached = mod;
+  228 |       if (verboseLogging) {
+  229 |         console.log(`[nativeModuleLoader] Loaded ${binary} from: ${filePath}`);
+  230 |       }
+  231 |       return cached;
+  232 |     } catch (err) {
+  233 |       const msg = err instanceof Error ? err.message : String(err);
+  234 |       if (verboseLogging) {
+  235 |         console.warn(`[nativeModuleLoader] Could not load from ${filePath}: ${msg}`);
+  236 |       }
+  237 |     }
+  238 |   }
+  239 |   console.error(`[nativeModuleLoader] Failed to load ${binary} from all ${candidates.length} candidate paths.`);
+  240 |   cached = null;
+  241 |   return null;
+  242 | }
+  243 | var import_path2, REQUIRED_METHODS, REQUIRED_CONSTRUCTORS, SOFT_REQUIRED_METHODS, cached;
+  244 | var init_nativeModuleLoader = __esm({
+  245 |   "electron/audio/nativeModuleLoader.ts"() {
+  246 |     import_path2 = __toESM(require("path"));
+  247 |     REQUIRED_METHODS = ["getHardwareId", "verifyGumroadKey", "getInputDevices", "getOutputDevices"];
+  248 |     REQUIRED_CONSTRUCTORS = ["SystemAudioCapture", "MicrophoneCapture"];
+  249 |     SOFT_REQUIRED_METHODS = ["verifyDodoKey", "validateDodoKey", "deactivateDodoKey"];
+  250 |     cached = void 0;
+  251 |   }
+  252 | });
+  253 | 
+  254 | // electron/SettingsWindowHelper.ts
+  255 | var SettingsWindowHelper_exports = {};
+  256 | __export(SettingsWindowHelper_exports, {
+  257 |   SettingsWindowHelper: () => SettingsWindowHelper
+  258 | });
+  259 | module.exports = __toCommonJS(SettingsWindowHelper_exports);
+  260 | var import_electron2 = require("electron");
+  261 | var import_node_path = __toESM(require("node:path"));
+  262 | var isDev = process.env.NODE_ENV === "development";
+  263 | var startUrl = isDev ? "http://localhost:5180" : `file://${import_node_path.default.join(import_electron2.app.getAppPath(), "dist/index.html")}`;
+  264 | async function loadUrlWithRetry(win, url, tag, maxAttempts = 10, initialDelayMs = 500) {
+  265 |   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  266 |     try {
+  267 |       if (win.isDestroyed()) return false;
+  268 |       await win.loadURL(url);
+  269 |       console.log(`[SettingsWindowHelper:${tag}] Successfully loaded ${url} on attempt ${attempt}`);
+  270 |       return true;
+  271 |     } catch (err) {
+  272 |       const errorMessage = err.message || err;
+  273 |       console.warn(`[SettingsWindowHelper:${tag}] Attempt ${attempt}/${maxAttempts} failed: ${errorMessage}`);
+  274 |       const isTransientError = errorMessage.includes("ERR_FAILED") || errorMessage.includes("ERR_CONNECTION_REFUSED") || errorMessage.includes("ERR_CONNECTION_RESET") || errorMessage.includes("ERR_NAME_NOT_RESOLVED") || errorMessage.includes("ERR_INTERNET_DISCONNECTED");
+  275 |       if (!isTransientError) {
+  276 |         console.error(`[SettingsWindowHelper:${tag}] Non-transient error, stopping retries: ${errorMessage}`);
+  277 |         return false;
+  278 |       }
+  279 |       if (attempt < maxAttempts) {
+  280 |         const delay = 500 * Math.pow(1.5, attempt - 1);
+  281 |         console.log(`[SettingsWindowHelper:${tag}] Retrying in ${delay}ms...`);
+  282 |         await new Promise((resolve) => setTimeout(resolve, delay));
+  283 |       }
+  284 |     }
+  285 |   }
+  286 |   console.error(`[SettingsWindowHelper:${tag}] All 10 loadURL attempts exhausted for ${url}`);
+  287 |   return false;
+  288 | }
+  289 | var SettingsWindowHelper = class {
+  290 |   settingsWindow = null;
+  291 |   windowHelper = null;
+  292 |   contentProtection = false;
+  293 |   offsetX = 0;
+  294 |   offsetY = 0;
+  295 |   lastBlurTime = 0;
+  296 |   ignoreBlur = false;
+  297 |   constructor() {
+  298 |   }
+  299 |   setIgnoreBlur(ignore) {
+  300 |     this.ignoreBlur = ignore;
+  301 |   }
+  302 |   toggleWindow(x, y) {
+  303 |     const mainWindow = import_electron2.BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w !== this.settingsWindow);
+  304 |     if (mainWindow && x !== void 0 && y !== void 0) {
+  305 |       const bounds = mainWindow.getBounds();
+  306 |       this.offsetX = x - bounds.x;
+  307 |       this.offsetY = y - (bounds.y + bounds.height);
+  308 |     }
+  309 |     if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+  310 |       if (!this.settingsWindow.isVisible() && Date.now() - this.lastBlurTime < 250) {
+  311 |         return;
+  312 |       }
+  313 |       if (this.settingsWindow.isVisible()) {
+  314 |         this.closeWindow();
+  315 |       } else {
+  316 |         this.showWindow(x, y);
+  317 |       }
+  318 |     } else {
+  319 |       this.createWindow(x, y);
+  320 |     }
+  321 |   }
+  322 |   showWindow(x, y, options = {}) {
+  323 |     if (!this.settingsWindow || this.settingsWindow.isDestroyed()) {
+  324 |       this.createWindow(x, y);
+  325 |       return;
+  326 |     }
+  327 |     const activate = options.activate ?? true;
+  328 |     const mainWin = this.windowHelper?.getMainWindow();
+  329 |     if (mainWin && !mainWin.isDestroyed()) {
+  330 |       this.settingsWindow.setParentWindow(mainWin);
+  331 |     }
+  332 |     if (x !== void 0 && y !== void 0) {
+  333 |       this.settingsWindow.setPosition(Math.round(x), Math.round(y));
+  334 |     }
+  335 |     this.ensureVisibleOnScreen();
+  336 |     if (process.platform === "win32" && this.contentProtection && !isDev) {
+  337 |       this.settingsWindow.setContentProtection(true);
+  338 |       if (activate) this.settingsWindow.show();
+  339 |       else this.settingsWindow.showInactive();
+  340 |       if (activate) this.settingsWindow.focus();
+  341 |     } else {
+  342 |       if (!isDev && this.contentProtection) {
+  343 |         this.settingsWindow.setContentProtection(this.contentProtection);
+  344 |       }
+  345 |       if (activate) this.settingsWindow.show();
+  346 |       else this.settingsWindow.showInactive();
+  347 |       if (activate) this.settingsWindow.focus();
+  348 |     }
+  349 |     if (process.platform === "win32" && this.settingsWindow.isVisible()) {
+  350 |       this.settingsWindow.moveTop();
+  351 |     }
+  352 |     if (isDev) {
+  353 |       this.settingsWindow.webContents.openDevTools({ mode: "detach" });
+  354 |     }
+  355 |     this.settingsWindow.webContents.on("did-fail-load", (_event, errorCode, errorDescription, validatedURL) => {
+  356 |       console.error(`[SettingsWindowHelper] did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+  357 |     });
+  358 |     this.settingsWindow.webContents.on("render-process-gone", (_event, details) => {
+  359 |       console.error("[SettingsWindowHelper] Renderer crashed:", details.reason);
+  360 |       const settingsWindow = this.settingsWindow;
+  361 |       if (details.reason !== "clean-exit" && settingsWindow && !settingsWindow.isDestroyed()) {
+  362 |         settingsWindow.reload();
+  363 |       }
+  364 |     });
+  365 |     this.settingsWindow.webContents.on("console-message", (_event, level, message, line, sourceId) => {
+  366 |       console.log(`[Renderer Console:${level}] ${message} (${sourceId}:${line})`);
+  367 |     });
+  368 |     this.emitVisibilityChange(true);
+  369 |   }
+  370 |   reposition(mainBounds) {
+  371 |     if (!this.settingsWindow || !this.settingsWindow.isVisible() || this.settingsWindow.isDestroyed()) return;
+  372 |     const newX = mainBounds.x + this.offsetX;
+  373 |     const newY = mainBounds.y + mainBounds.height + this.offsetY;
+  374 |     this.settingsWindow.setPosition(Math.round(newX), Math.round(newY));
+  375 |   }
+  376 |   closeWindow() {
+  377 |     if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+  378 |       this.settingsWindow.hide();
+  379 |       this.emitVisibilityChange(false);
+  380 |     }
+  381 |   }
+  382 |   emitVisibilityChange(isVisible) {
+  383 |     const mainWindow = import_electron2.BrowserWindow.getAllWindows().find((w) => !w.isDestroyed() && w !== this.settingsWindow);
+  384 |     if (mainWindow) {
+  385 |       mainWindow.webContents.send("settings-visibility-changed", isVisible);
+  386 |     }
+  387 |   }
+  388 |   async createWindow(x, y, showWhenReady = true) {
+  389 |     const isMac = process.platform === "darwin";
+  390 |     const windowSettings = {
+  391 |       width: 200,
+  392 |       height: 238,
+  393 |       frame: false,
+  394 |       transparent: true,
+  395 |       resizable: false,
+  396 |       fullscreenable: false,
+  397 |       hasShadow: false,
+  398 |       alwaysOnTop: true,
+  399 |       backgroundColor: "#00000000",
+  400 |       show: false,
+  401 |       skipTaskbar: true,
+  402 |       webPreferences: {
+  403 |         nodeIntegration: false,
+  404 |         contextIsolation: true,
+  405 |         preload: import_node_path.default.join(__dirname, "preload.js"),
+  406 |         backgroundThrottling: false
+  407 |       },
+  408 |       ...isMac ? { type: "panel" } : {}
+  409 |     };
+  410 |     if (x !== void 0 && y !== void 0) {
+  411 |       windowSettings.x = Math.round(x);
+  412 |       windowSettings.y = Math.round(y);
+  413 |     }
+  414 |     this.settingsWindow = new import_electron2.BrowserWindow(windowSettings);
+  415 |     if (process.platform === "win32") {
+  416 |       this.settingsWindow.setAlwaysOnTop(true, "screen-saver");
+  417 |     }
+  418 |     if (process.platform === "darwin") {
+  419 |       this.settingsWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  420 |       this.settingsWindow.setHiddenInMissionControl(true);
+  421 |       this.settingsWindow.setAlwaysOnTop(true, "floating");
+  422 |     }
+  423 |     console.log(`[SettingsWindowHelper] Creating Settings Window with Content Protection: ${this.contentProtection}`);
+  424 |     if (!isDev && this.contentProtection) {
+  425 |       this.settingsWindow.setContentProtection(this.contentProtection);
+  426 |     } else if (isDev) {
+  427 |       console.log("[SettingsWindowHelper] Skipping content protection in dev mode");
+  428 |     }
+  429 |     const settingsUrl = isDev ? `${startUrl}?window=settings` : `${startUrl}?window=settings`;
+  430 |     this.settingsWindow.once("ready-to-show", () => {
+  431 |       console.log("[SettingsWindowHelper] ready-to-show triggered");
+  432 |       if (process.platform === "darwin" && this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+  433 |         try {
+  434 |           const { loadNativeModule: loadNativeModule2 } = (init_nativeModuleLoader(), __toCommonJS(nativeModuleLoader_exports));
+  435 |           const native = loadNativeModule2();
+  436 |           if (native && typeof native.applyStealthToWindow === "function") {
+  437 |             native.applyStealthToWindow(this.settingsWindow.getNativeWindowHandle());
+  438 |           }
+  439 |         } catch (e) {
+  440 |           console.error("[SettingsWindowHelper] applyStealthToWindow failed:", e);
+  441 |         }
+  442 |       }
+  443 |     });
+  444 |     this.settingsWindow.webContents.once("did-finish-load", () => {
+  445 |       console.log("[SettingsWindowHelper] did-finish-load triggered, showing window");
+  446 |       if (showWhenReady) {
+  447 |         this.showWindow(this.settingsWindow?.getBounds().x || 0, this.settingsWindow?.getBounds().y || 0);
+  448 |       }
+  449 |     });
+  450 |     this.settingsWindow.webContents.on("render-process-gone", (_event, details) => {
+  451 |       console.error("[SettingsWindowHelper] Renderer crashed:", details.reason);
+  452 |       if (details.reason !== "clean-exit") {
+  453 |         this.settingsWindow.reload();
+  454 |       }
+  455 |     });
+  456 |     const loadSuccess = await loadUrlWithRetry(this.settingsWindow, settingsUrl, "settings");
+  457 |     if (!loadSuccess) {
+  458 |       console.error("[SettingsWindowHelper] Failed to load URL after all retries");
+  459 |     }
+  460 |   }
+  461 |   ensureVisibleOnScreen() {
+  462 |     if (!this.settingsWindow) return;
+  463 |     const { x, y, width, height } = this.settingsWindow.getBounds();
+  464 |     const display = import_electron2.screen.getDisplayNearestPoint({ x, y });
+  465 |     const bounds = display.workArea;
+  466 |     let newX = x;
+  467 |     let newY = y;
+  468 |     if (x + width > bounds.x + bounds.width) {
+  469 |       newX = bounds.x + bounds.width - width;
+  470 |     }
+  471 |     if (y + height > bounds.y + bounds.height) {
+  472 |       newY = bounds.y + bounds.height - height;
+  473 |     }
+  474 |     this.settingsWindow.setPosition(newX, newY);
+  475 |   }
+  476 |   setContentProtection(enable) {
+  477 |     console.log(`[SettingsWindowHelper] Setting content protection to: ${enable}`);
+  478 |     this.contentProtection = enable;
+  479 |     if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
+  480 |       this.settingsWindow.setContentProtection(enable);
+  481 |     }
+  482 |   }
+  483 |   setWindowHelper(wh) {
+  484 |     this.windowHelper = wh;
+  485 |   }
+  486 |   setWindowDimensions(width, height) {
+  487 |     const mainWindow = this.windowHelper?.getMainWindow();
+  488 |     if (!mainWindow || mainWindow.isDestroyed()) return;
+  489 |     const [currentX, currentY] = mainWindow.getPosition();
+  490 |     const primaryDisplay = import_electron2.screen.getPrimaryDisplay();
+  491 |     const workArea = primaryDisplay.workAreaSize;
+  492 |     const maxAllowedWidth = Math.floor(workArea.width * 0.9);
+  493 |     const newWidth = Math.min(width, maxAllowedWidth);
+  494 |     const newHeight = Math.ceil(height);
+  495 |     const maxX = workArea.width - newWidth;
+  496 |     const newX = Math.min(Math.max(currentX, 0), maxX);
+  497 |     mainWindow.setBounds({
+  498 |       x: newX,
+  499 |       y: currentY,
+  500 |       width: newWidth,
+  501 |       height: newHeight
+  502 |     });
+  503 |   }
+  504 |   preloadWindow() {
+  505 |     if (!this.settingsWindow || this.settingsWindow.isDestroyed()) {
+  506 |       this.createWindow(0, 0, false);
+  507 |     }
+  508 |   }
+  509 |   getSettingsWindow() {
+  510 |     return this.settingsWindow;
+  511 |   }
+  512 | };
+  513 | // Annotate the CommonJS export names for ESM import in node:
+  514 | 0 && (module.exports = {
+  515 |   SettingsWindowHelper
+  516 | });
+  517 | //# sourceMappingURL=SettingsWindowHelper.js.map
+
+===== FILE: dist-electron/electron/SilenceDetector.js | total lines: 97 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/SilenceDetector.ts
+   20 | var SilenceDetector_exports = {};
+   21 | __export(SilenceDetector_exports, {
+   22 |   SilenceDetector: () => SilenceDetector
+   23 | });
+   24 | module.exports = __toCommonJS(SilenceDetector_exports);
+   25 | var SILENCE_THRESHOLD_MS = 1e3;
+   26 | var HALO_PATTERNS = [
+   27 |   "Thanks for watching",
+   28 |   "Thank you for watching",
+   29 |   "Chao",
+   30 |   "Like and subscribe",
+   31 |   "Subscribe",
+   32 |   "Bye",
+   33 |   "See you"
+   34 | ];
+   35 | var SilenceDetector = class {
+   36 |   isSpeaking = false;
+   37 |   questionComplete = false;
+   38 |   silenceStartTime = null;
+   39 |   lastSpeechTime = null;
+   40 |   currentBuffer = "";
+   41 |   speaker = null;
+   42 |   feedAudio(isSilence, speaker) {
+   43 |     const now = Date.now();
+   44 |     if (!isSilence) {
+   45 |       this.isSpeaking = true;
+   46 |       this.speaker = speaker;
+   47 |       this.lastSpeechTime = now;
+   48 |       this.silenceStartTime = null;
+   49 |     } else {
+   50 |       if (this.isSpeaking && this.silenceStartTime === null) {
+   51 |         this.silenceStartTime = now;
+   52 |       }
+   53 |     }
+   54 |     if (this.isSpeaking && this.silenceStartTime !== null && now - this.silenceStartTime >= SILENCE_THRESHOLD_MS) {
+   55 |       this.isSpeaking = false;
+   56 |       this.questionComplete = true;
+   57 |     }
+   58 |     return this.getState();
+   59 |   }
+   60 |   feedTranscript(text, speaker, isFinal) {
+   61 |     const filtered = this.isHaloArtifact(text);
+   62 |     const outputText = filtered ? "" : text;
+   63 |     if (filtered && isFinal) {
+   64 |       return { text: outputText, isComplete: false, filtered };
+   65 |     }
+   66 |     const isComplete = this.questionComplete || isFinal && this.lastSpeechTime !== null && (this.silenceStartTime === null || Date.now() - this.silenceStartTime >= SILENCE_THRESHOLD_MS);
+   67 |     return { text: outputText, isComplete, filtered };
+   68 |   }
+   69 |   isHaloArtifact(text) {
+   70 |     if (!text) return false;
+   71 |     const lower = text.toLowerCase();
+   72 |     return HALO_PATTERNS.some((pattern) => lower.includes(pattern.toLowerCase()));
+   73 |   }
+   74 |   reset() {
+   75 |     this.isSpeaking = false;
+   76 |     this.questionComplete = false;
+   77 |     this.silenceStartTime = null;
+   78 |     this.lastSpeechTime = null;
+   79 |     this.currentBuffer = "";
+   80 |     this.speaker = null;
+   81 |   }
+   82 |   getState() {
+   83 |     return {
+   84 |       isSpeaking: this.isSpeaking,
+   85 |       questionComplete: this.questionComplete,
+   86 |       silenceStartTime: this.silenceStartTime,
+   87 |       lastSpeechTime: this.lastSpeechTime,
+   88 |       currentBuffer: this.currentBuffer,
+   89 |       speaker: this.speaker
+   90 |     };
+   91 |   }
+   92 | };
+   93 | // Annotate the CommonJS export names for ESM import in node:
+   94 | 0 && (module.exports = {
+   95 |   SilenceDetector
+   96 | });
+   97 | //# sourceMappingURL=SilenceDetector.js.map
+
+===== FILE: dist-electron/electron/SpeakerDiarization.js | total lines: 84 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/SpeakerDiarization.ts
+   20 | var SpeakerDiarization_exports = {};
+   21 | __export(SpeakerDiarization_exports, {
+   22 |   SpeakerDiarization: () => SpeakerDiarization,
+   23 |   speakerDiarization: () => speakerDiarization
+   24 | });
+   25 | module.exports = __toCommonJS(SpeakerDiarization_exports);
+   26 | var SpeakerDiarization = class {
+   27 |   interviewerSpeaking = false;
+   28 |   candidateSpeaking = false;
+   29 |   lastActiveSpeaker = null;
+   30 |   interviewerUtterances = 0;
+   31 |   candidateUtterances = 0;
+   32 |   routeSource(config) {
+   33 |     if (config.sourceType === "desktopCapturer") {
+   34 |       config.speaker = "INTERVIEWER";
+   35 |     } else if (config.sourceType === "microphone") {
+   36 |       config.speaker = "CANDIDATE";
+   37 |     }
+   38 |     return config;
+   39 |   }
+   40 |   enforceCandidateGate(speaker, text) {
+   41 |     if (speaker === "CANDIDATE") {
+   42 |       return { blocked: true, reason: "CANDIDATE_GATE" };
+   43 |     }
+   44 |     return { blocked: false };
+   45 |   }
+   46 |   getDiarizationState() {
+   47 |     return {
+   48 |       interviewerSpeaking: this.interviewerSpeaking,
+   49 |       candidateSpeaking: this.candidateSpeaking,
+   50 |       lastActiveSpeaker: this.lastActiveSpeaker,
+   51 |       interviewerUtterances: this.interviewerUtterances,
+   52 |       candidateUtterances: this.candidateUtterances
+   53 |     };
+   54 |   }
+   55 |   updateSpeakingState(speaker, isSpeaking) {
+   56 |     if (speaker === "INTERVIEWER") {
+   57 |       this.interviewerSpeaking = isSpeaking;
+   58 |     } else {
+   59 |       this.candidateSpeaking = isSpeaking;
+   60 |     }
+   61 |     if (isSpeaking) {
+   62 |       this.lastActiveSpeaker = speaker;
+   63 |       if (speaker === "INTERVIEWER") {
+   64 |         this.interviewerUtterances++;
+   65 |       } else {
+   66 |         this.candidateUtterances++;
+   67 |       }
+   68 |     }
+   69 |   }
+   70 |   reset() {
+   71 |     this.interviewerSpeaking = false;
+   72 |     this.candidateSpeaking = false;
+   73 |     this.lastActiveSpeaker = null;
+   74 |     this.interviewerUtterances = 0;
+   75 |     this.candidateUtterances = 0;
+   76 |   }
+   77 | };
+   78 | var speakerDiarization = new SpeakerDiarization();
+   79 | // Annotate the CommonJS export names for ESM import in node:
+   80 | 0 && (module.exports = {
+   81 |   SpeakerDiarization,
+   82 |   speakerDiarization
+   83 | });
+   84 | //# sourceMappingURL=SpeakerDiarization.js.map
+
+===== FILE: dist-electron/electron/ThemeManager.js | total lines: 120 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/ThemeManager.ts
+   30 | var ThemeManager_exports = {};
+   31 | __export(ThemeManager_exports, {
+   32 |   ThemeManager: () => ThemeManager
+   33 | });
+   34 | module.exports = __toCommonJS(ThemeManager_exports);
+   35 | var import_electron = require("electron");
+   36 | var path = __toESM(require("path"));
+   37 | var fs = __toESM(require("fs"));
+   38 | var ThemeManager = class _ThemeManager {
+   39 |   static instance;
+   40 |   mode = "system";
+   41 |   configPath;
+   42 |   constructor() {
+   43 |     this.configPath = path.join(import_electron.app.getPath("userData"), "theme-config.json");
+   44 |     this.loadConfig();
+   45 |     this.setupListeners();
+   46 |   }
+   47 |   static getInstance() {
+   48 |     if (!_ThemeManager.instance) {
+   49 |       _ThemeManager.instance = new _ThemeManager();
+   50 |     }
+   51 |     return _ThemeManager.instance;
+   52 |   }
+   53 |   loadConfig() {
+   54 |     try {
+   55 |       if (fs.existsSync(this.configPath)) {
+   56 |         const data = fs.readFileSync(this.configPath, "utf8");
+   57 |         const config = JSON.parse(data);
+   58 |         if (["system", "light", "dark"].includes(config.mode)) {
+   59 |           this.mode = config.mode;
+   60 |         }
+   61 |       }
+   62 |     } catch (error) {
+   63 |       console.error("Failed to load theme config:", error);
+   64 |     }
+   65 |   }
+   66 |   saveConfig() {
+   67 |     try {
+   68 |       const config = { mode: this.mode };
+   69 |       const tmpPath = this.configPath + ".tmp";
+   70 |       fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2));
+   71 |       fs.renameSync(tmpPath, this.configPath);
+   72 |     } catch (error) {
+   73 |       console.error("[ThemeManager] Failed to save config:", error);
+   74 |     }
+   75 |   }
+   76 |   setupListeners() {
+   77 |     import_electron.nativeTheme.on("updated", () => {
+   78 |       if (this.mode === "system") {
+   79 |         this.broadcastThemeChange();
+   80 |       }
+   81 |     });
+   82 |   }
+   83 |   getMode() {
+   84 |     return this.mode;
+   85 |   }
+   86 |   setMode(mode) {
+   87 |     this.mode = mode;
+   88 |     this.saveConfig();
+   89 |     if (mode === "dark") {
+   90 |       import_electron.nativeTheme.themeSource = "dark";
+   91 |     } else if (mode === "light") {
+   92 |       import_electron.nativeTheme.themeSource = "light";
+   93 |     } else {
+   94 |       import_electron.nativeTheme.themeSource = "system";
+   95 |     }
+   96 |     this.broadcastThemeChange();
+   97 |   }
+   98 |   getResolvedTheme() {
+   99 |     if (this.mode === "system") {
+  100 |       return import_electron.nativeTheme.shouldUseDarkColors ? "dark" : "light";
+  101 |     }
+  102 |     return this.mode;
+  103 |   }
+  104 |   broadcastThemeChange() {
+  105 |     const payload = {
+  106 |       mode: this.mode,
+  107 |       resolved: this.getResolvedTheme()
+  108 |     };
+  109 |     import_electron.BrowserWindow.getAllWindows().forEach((win) => {
+  110 |       if (!win.isDestroyed()) {
+  111 |         win.webContents.send("theme:changed", payload);
+  112 |       }
+  113 |     });
+  114 |   }
+  115 | };
+  116 | // Annotate the CommonJS export names for ESM import in node:
+  117 | 0 && (module.exports = {
+  118 |   ThemeManager
+  119 | });
+  120 | //# sourceMappingURL=ThemeManager.js.map
+
+===== FILE: dist-electron/electron/WindowManager.js | total lines: 400 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/WindowManager.ts
+   30 | var WindowManager_exports = {};
+   31 | __export(WindowManager_exports, {
+   32 |   WINDOW_CONFIGS: () => WINDOW_CONFIGS,
+   33 |   WindowManager: () => WindowManager,
+   34 |   getWindowManager: () => getWindowManager,
+   35 |   initializeWindowManager: () => initializeWindowManager
+   36 | });
+   37 | module.exports = __toCommonJS(WindowManager_exports);
+   38 | var import_electron = require("electron");
+   39 | var path = __toESM(require("path"));
+   40 | var WindowManager = class {
+   41 |   windows = /* @__PURE__ */ new Map();
+   42 |   windowOptions = /* @__PURE__ */ new Map();
+   43 |   metrics = /* @__PURE__ */ new Map();
+   44 |   isDev;
+   45 |   startUrl;
+   46 |   constructor() {
+   47 |     this.isDev = process.env.NODE_ENV === "development" && !import_electron.app.isPackaged;
+   48 |     this.startUrl = this.isDev ? "http://localhost:5180" : `file://${path.join(__dirname, "../../dist/index.html")}`;
+   49 |     console.log(`[WindowManager] Initialized - isDev: ${this.isDev}, startUrl: ${this.startUrl}`);
+   50 |   }
+   51 |   createWindow(id, options) {
+   52 |     if (this.windows.has(id)) {
+   53 |       console.warn(`[WindowManager] Window ${id} already exists, returning existing`);
+   54 |       return this.windows.get(id);
+   55 |     }
+   56 |     this.windowOptions.set(id, options);
+   57 |     const window = this.createOptimizedWindow(id, options);
+   58 |     this.windows.set(id, window);
+   59 |     this.setupWindowEvents(window, id, options);
+   60 |     this.loadWindowWithRetry(window, id, options);
+   61 |     return window;
+   62 |   }
+   63 |   createOptimizedWindow(id, options) {
+   64 |     const defaultOptions = {
+   65 |       show: false,
+   66 |       // CRITICAL: Hide until ready-to-show
+   67 |       backgroundColor: options.backgroundColor || "#121212",
+   68 |       // Match theme
+   69 |       webPreferences: {
+   70 |         preload: path.join(__dirname, "preload.js"),
+   71 |         nodeIntegration: false,
+   72 |         contextIsolation: true,
+   73 |         sandbox: true,
+   74 |         enableWebSQL: false,
+   75 |         experimentalFeatures: false,
+   76 |         disableHtmlFullscreen: true
+   77 |       },
+   78 |       ...options.options
+   79 |     };
+   80 |     const window = new import_electron.BrowserWindow(defaultOptions);
+   81 |     console.log(`[WindowManager] Created window: ${id}`);
+   82 |     return window;
+   83 |   }
+   84 |   setupWindowEvents(window, id, options) {
+   85 |     window.once("ready-to-show", () => {
+   86 |       if (options.showOnReady !== false) {
+   87 |         window.show();
+   88 |         console.log(`[WindowManager] Window ${id} shown after ready-to-show`);
+   89 |       }
+   90 |     });
+   91 |     window.webContents.on("did-fail-load", (event, errorCode, errorDescription, url) => {
+   92 |       console.error(`[WindowManager] Window ${id} failed to load:`, errorCode, errorDescription);
+   93 |       this.handleLoadError(window, id, options, errorCode, errorDescription);
+   94 |     });
+   95 |     window.webContents.on("render-process-gone", (event, details) => {
+   96 |       console.error(`[WindowManager] Renderer crashed in window ${id}:`, details.reason);
+   97 |       this.handleRendererCrash(window, id, options, details);
+   98 |     });
+   99 |     window.webContents.on("unresponsive", () => {
+  100 |       console.warn(`[WindowManager] Window ${id} became unresponsive`);
+  101 |     });
+  102 |     window.webContents.on("responsive", () => {
+  103 |       console.log(`[WindowManager] Window ${id} became responsive again`);
+  104 |     });
+  105 |     window.on("closed", () => {
+  106 |       console.log(`[WindowManager] Window ${id} closed`);
+  107 |       this.windows.delete(id);
+  108 |       this.windowOptions.delete(id);
+  109 |     });
+  110 |   }
+  111 |   async loadWindowWithRetry(window, id, options) {
+  112 |     const maxAttempts = options.retryAttempts || 5;
+  113 |     const initialDelay = options.retryDelay || 600;
+  114 |     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+  115 |       try {
+  116 |         if (window.isDestroyed()) return;
+  117 |         const startTime = Date.now();
+  118 |         await window.loadURL(options.url);
+  119 |         const loadTime = Date.now() - startTime;
+  120 |         console.log(`[WindowManager] Window ${id} loaded successfully on attempt ${attempt} (${loadTime}ms)`);
+  121 |         this.recordMetrics(id, {
+  122 |           windowId: id,
+  123 |           loadTime,
+  124 |           memoryUsage: process.getHeapStatistics().usedHeapSize / 1024 / 1024,
+  125 |           timestamp: Date.now(),
+  126 |           success: true
+  127 |         });
+  128 |         return;
+  129 |       } catch (error) {
+  130 |         console.warn(`[WindowManager] Window ${id} load attempt ${attempt}/${maxAttempts} failed:`, error.message);
+  131 |         if (attempt < maxAttempts) {
+  132 |           const delay = initialDelay * Math.pow(1.5, attempt - 1);
+  133 |           await new Promise((resolve) => setTimeout(resolve, delay));
+  134 |         } else {
+  135 |           console.error(`[WindowManager] All ${maxAttempts} load attempts exhausted for window ${id}`);
+  136 |           this.recordMetrics(id, {
+  137 |             windowId: id,
+  138 |             loadTime: 0,
+  139 |             memoryUsage: process.getHeapStatistics().usedHeapSize / 1024 / 1024,
+  140 |             timestamp: Date.now(),
+  141 |             success: false,
+  142 |             error: `All ${maxAttempts} attempts failed`
+  143 |           });
+  144 |           this.showLoadError(window, id);
+  145 |         }
+  146 |       }
+  147 |     }
+  148 |   }
+  149 |   handleLoadError(window, id, options, errorCode, errorDescription) {
+  150 |     console.error(`[WindowManager] Load error for window ${id}:`, errorCode, errorDescription);
+  151 |     if (!window.isDestroyed()) {
+  152 |       setTimeout(() => {
+  153 |         if (!window.isDestroyed()) {
+  154 |           console.log(`[WindowManager] Retrying load for window ${id}`);
+  155 |           window.reload();
+  156 |         }
+  157 |       }, 2e3);
+  158 |     }
+  159 |   }
+  160 |   handleRendererCrash(window, id, options, details) {
+  161 |     console.error(`[WindowManager] Renderer crash in window ${id}:`, details.reason);
+  162 |     if (!window.isDestroyed()) {
+  163 |       if (details.reason !== "clean-exit") {
+  164 |         console.log(`[WindowManager] Reloading window ${id} after renderer crash`);
+  165 |         window.reload();
+  166 |       }
+  167 |     }
+  168 |     this.notifyRendererCrash(id, details);
+  169 |   }
+  170 |   showLoadError(window, id) {
+  171 |     if (window.isDestroyed()) return;
+  172 |     const errorHtml = `
+  173 |       <!DOCTYPE html>
+  174 |       <html>
+  175 |       <head>
+  176 |         <style>
+  177 |           body { font-family: -apple-system, BlinkMacSystemFont, sans-serif; margin: 0; padding: 40px; background: #1a1a1a; color: #fff; text-align: center; }
+  178 |           .container { max-width: 400px; margin: 0 auto; }
+  179 |           .icon { font-size: 48px; margin-bottom: 20px; }
+  180 |           h1 { font-size: 24px; margin-bottom: 16px; }
+  181 |           p { color: #aaa; margin-bottom: 24px; }
+  182 |           button { background: #3b82f6; color: white; border: none; padding: 12px 24px; border-radius: 8px; cursor: pointer; font-size: 16px; }
+  183 |           button:hover { background: #2563eb; }
+  184 |         </style>
+  185 |       </head>
+  186 |       <body>
+  187 |         <div class="container">
+  188 |           <div class="icon">\u26A0</div>
+  189 |           <h1>Unable to Load</h1>
+  190 |           <p>Unable to load the application. Please check your connection and try again.</p>
+  191 |           <button onclick="window.location.reload()">Retry</button>
+  192 |         </div>
+  193 |       </body>
+  194 |       </html>
+  195 |     `;
+  196 |     window.loadURL(`data:text/html;charset=utf-8,${encodeURIComponent(errorHtml)}`);
+  197 |   }
+  198 |   notifyRendererCrash(windowId, details) {
+  199 |     for (const [id, window] of this.windows) {
+  200 |       if (!window.isDestroyed()) {
+  201 |         window.webContents.send("renderer-crash", {
+  202 |           windowId,
+  203 |           reason: details.reason,
+  204 |           timestamp: Date.now()
+  205 |         });
+  206 |       }
+  207 |     }
+  208 |   }
+  209 |   recordMetrics(windowId, metric) {
+  210 |     if (!this.metrics.has(windowId)) {
+  211 |       this.metrics.set(windowId, []);
+  212 |     }
+  213 |     const windowMetrics = this.metrics.get(windowId);
+  214 |     windowMetrics.push(metric);
+  215 |     if (windowMetrics.length > 100) {
+  216 |       windowMetrics.shift();
+  217 |     }
+  218 |     if (metric.success && metric.loadTime > 5e3) {
+  219 |       console.warn(`[WindowManager] Slow load detected for window ${windowId}: ${metric.loadTime}ms`);
+  220 |     }
+  221 |   }
+  222 |   // Public API
+  223 |   getWindow(id) {
+  224 |     return this.windows.get(id);
+  225 |   }
+  226 |   getAllWindows() {
+  227 |     return Array.from(this.windows.values());
+  228 |   }
+  229 |   showWindow(id) {
+  230 |     const window = this.windows.get(id);
+  231 |     if (window && !window.isDestroyed()) {
+  232 |       window.show();
+  233 |     }
+  234 |   }
+  235 |   hideWindow(id) {
+  236 |     const window = this.windows.get(id);
+  237 |     if (window && !window.isDestroyed()) {
+  238 |       window.hide();
+  239 |     }
+  240 |   }
+  241 |   closeWindow(id) {
+  242 |     const window = this.windows.get(id);
+  243 |     if (window && !window.isDestroyed()) {
+  244 |       window.close();
+  245 |     }
+  246 |   }
+  247 |   reloadWindow(id) {
+  248 |     const window = this.windows.get(id);
+  249 |     if (window && !window.isDestroyed()) {
+  250 |       window.reload();
+  251 |     }
+  252 |   }
+  253 |   focusWindow(id) {
+  254 |     const window = this.windows.get(id);
+  255 |     if (window && !window.isDestroyed()) {
+  256 |       window.focus();
+  257 |     }
+  258 |   }
+  259 |   getWindowBounds(id) {
+  260 |     const window = this.windows.get(id);
+  261 |     if (window && !window.isDestroyed()) {
+  262 |       return window.getBounds();
+  263 |     }
+  264 |     return null;
+  265 |   }
+  266 |   setWindowBounds(id, bounds) {
+  267 |     const window = this.windows.get(id);
+  268 |     if (window && !window.isDestroyed()) {
+  269 |       window.setBounds(bounds);
+  270 |     }
+  271 |   }
+  272 |   centerWindow(id) {
+  273 |     const window = this.windows.get(id);
+  274 |     if (window && !window.isDestroyed()) {
+  275 |       window.center();
+  276 |     }
+  277 |   }
+  278 |   // Metrics and monitoring
+  279 |   getMetrics(windowId) {
+  280 |     return this.metrics.get(windowId) || [];
+  281 |   }
+  282 |   getAllMetrics() {
+  283 |     return new Map(this.metrics);
+  284 |   }
+  285 |   getAverageLoadTime(windowId) {
+  286 |     const metrics = this.metrics.get(windowId) || [];
+  287 |     const successful = metrics.filter((m) => m.success);
+  288 |     if (successful.length === 0) return 0;
+  289 |     const sum = successful.reduce((sum2, m) => sum2 + m.loadTime, 0);
+  290 |     return sum / successful.length;
+  291 |   }
+  292 |   // Memory monitoring
+  293 |   startMemoryMonitoring(intervalMs = 3e4) {
+  294 |     setInterval(() => {
+  295 |       const heapStats = process.getHeapStatistics();
+  296 |       const usedMemory = heapStats.usedHeapSize / 1024 / 1024;
+  297 |       const totalMemory = heapStats.totalHeapSize / 1024 / 1024;
+  298 |       const usagePercent = usedMemory / totalMemory * 100;
+  299 |       if (usagePercent > 80) {
+  300 |         console.warn(`[WindowManager] High memory usage: ${usedMemory.toFixed(2)}MB / ${totalMemory.toFixed(2)}MB (${usagePercent.toFixed(1)}%)`);
+  301 |       }
+  302 |     }, intervalMs);
+  303 |   }
+  304 |   // GPU acceleration handling
+  305 |   disableHardwareAcceleration() {
+  306 |     import_electron.app.disableHardwareAcceleration();
+  307 |     console.log("[WindowManager] Hardware acceleration disabled");
+  308 |   }
+  309 |   // Cleanup
+  310 |   closeAllWindows() {
+  311 |     for (const [id, window] of this.windows) {
+  312 |       if (!window.isDestroyed()) {
+  313 |         window.close();
+  314 |       }
+  315 |     }
+  316 |     this.windows.clear();
+  317 |     this.windowOptions.clear();
+  318 |     this.metrics.clear();
+  319 |   }
+  320 | };
+  321 | var windowManagerInstance = null;
+  322 | function getWindowManager() {
+  323 |   if (!windowManagerInstance) {
+  324 |     windowManagerInstance = new WindowManager();
+  325 |   }
+  326 |   return windowManagerInstance;
+  327 | }
+  328 | function initializeWindowManager() {
+  329 |   windowManagerInstance = new WindowManager();
+  330 |   return windowManagerInstance;
+  331 | }
+  332 | var WINDOW_CONFIGS = {
+  333 |   launcher: {
+  334 |     id: "launcher",
+  335 |     url: "",
+  336 |     options: {
+  337 |       width: 400,
+  338 |       height: 600,
+  339 |       minWidth: 320,
+  340 |       minHeight: 400,
+  341 |       frame: false,
+  342 |       transparent: true,
+  343 |       alwaysOnTop: false,
+  344 |       skipTaskbar: false
+  345 |     },
+  346 |     backgroundColor: "#121212"
+  347 |   },
+  348 |   overlay: {
+  349 |     id: "overlay",
+  350 |     url: "",
+  351 |     options: {
+  352 |       width: 600,
+  353 |       height: 400,
+  354 |       minWidth: 400,
+  355 |       minHeight: 200,
+  356 |       frame: false,
+  357 |       transparent: true,
+  358 |       alwaysOnTop: true,
+  359 |       skipTaskbar: true,
+  360 |       focusable: true
+  361 |     },
+  362 |     backgroundColor: "#00000000"
+  363 |   },
+  364 |   cropper: {
+  365 |     id: "cropper",
+  366 |     url: "",
+  367 |     options: {
+  368 |       width: 800,
+  369 |       height: 600,
+  370 |       frame: false,
+  371 |       transparent: true,
+  372 |       alwaysOnTop: true,
+  373 |       skipTaskbar: true
+  374 |     },
+  375 |     backgroundColor: "#00000000"
+  376 |   },
+  377 |   settings: {
+  378 |     id: "settings",
+  379 |     url: "",
+  380 |     options: {
+  381 |       width: 700,
+  382 |       height: 600,
+  383 |       minWidth: 600,
+  384 |       minHeight: 500,
+  385 |       frame: false,
+  386 |       transparent: true,
+  387 |       alwaysOnTop: false,
+  388 |       skipTaskbar: false
+  389 |     },
+  390 |     backgroundColor: "#121212"
+  391 |   }
+  392 | };
+  393 | // Annotate the CommonJS export names for ESM import in node:
+  394 | 0 && (module.exports = {
+  395 |   WINDOW_CONFIGS,
+  396 |   WindowManager,
+  397 |   getWindowManager,
+  398 |   initializeWindowManager
+  399 | });
+  400 | //# sourceMappingURL=WindowManager.js.map
+
+===== FILE: dist-electron/electron/logger.js | total lines: 119 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/logger.ts
+   30 | var logger_exports = {};
+   31 | __export(logger_exports, {
+   32 |   ensureLogDirectory: () => ensureLogDirectory,
+   33 |   logNetworkError: () => logNetworkError,
+   34 |   logSystemError: () => logSystemError,
+   35 |   logUIEvent: () => logUIEvent
+   36 | });
+   37 | module.exports = __toCommonJS(logger_exports);
+   38 | var import_electron = require("electron");
+   39 | var import_fs = __toESM(require("fs"));
+   40 | var import_path = __toESM(require("path"));
+   41 | function getLogPath() {
+   42 |   const absolute = import_path.default.join("E:", "Project", "logs", "app.log");
+   43 |   try {
+   44 |     import_fs.default.accessSync(import_path.default.dirname(absolute), import_fs.default.constants.W_OK);
+   45 |     return absolute;
+   46 |   } catch {
+   47 |     const fallbackDir = import_path.default.join(import_electron.app.getPath("userData"), "logs");
+   48 |     try {
+   49 |       import_fs.default.mkdirSync(fallbackDir, { recursive: true });
+   50 |     } catch {
+   51 |     }
+   52 |     return import_path.default.join(fallbackDir, "app.log");
+   53 |   }
+   54 | }
+   55 | function ensureLogDirectory() {
+   56 |   const logPath = getLogPath();
+   57 |   const dir = import_path.default.dirname(logPath);
+   58 |   try {
+   59 |     import_fs.default.mkdirSync(dir, { recursive: true });
+   60 |   } catch {
+   61 |   }
+   62 | }
+   63 | function logNetworkError(error) {
+   64 |   const logPath = getLogPath();
+   65 |   const timestamp = (/* @__PURE__ */ new Date()).toLocaleString();
+   66 |   let entry = `[${timestamp}] [NETWORK ERROR]`;
+   67 |   const status = error?.response?.status;
+   68 |   const statusText = error?.response?.statusText;
+   69 |   const url = error?.config?.url;
+   70 |   const data = error?.response?.data;
+   71 |   const headers = error?.response?.headers || {};
+   72 |   if (status) entry += ` Axios ${status} ${statusText || ""}`;
+   73 |   entry += `
+   74 | - URL: ${url || "unknown"}`;
+   75 |   if (status) entry += `
+   76 | - Status Code: ${status}`;
+   77 |   const limit = headers["x-ratelimit-limit-requests"];
+   78 |   const remaining = headers["x-ratelimit-remaining-requests"];
+   79 |   const reset = headers["x-ratelimit-reset-requests"];
+   80 |   if (limit) entry += `
+   81 | - RateLimit-Limit: ${limit}`;
+   82 |   if (remaining) entry += `
+   83 | - RateLimit-Remaining: ${remaining}`;
+   84 |   if (reset) entry += `
+   85 | - RateLimit-Reset: ${reset}`;
+   86 |   if (data) entry += `
+   87 | - Error Payload: ${JSON.stringify(data)}`;
+   88 |   entry += "\n============================================================\n";
+   89 |   try {
+   90 |     import_fs.default.appendFileSync(logPath, entry, "utf8");
+   91 |   } catch {
+   92 |   }
+   93 | }
+   94 | function logSystemError(message) {
+   95 |   const logPath = getLogPath();
+   96 |   const entry = `[${(/* @__PURE__ */ new Date()).toLocaleString()}] [SYSTEM ERROR] ${message}
+   97 | `;
+   98 |   try {
+   99 |     import_fs.default.appendFileSync(logPath, entry, "utf8");
+  100 |   } catch {
+  101 |   }
+  102 | }
+  103 | function logUIEvent(event, payload) {
+  104 |   const logPath = getLogPath();
+  105 |   const entry = `[${(/* @__PURE__ */ new Date()).toLocaleString()}] [UI EVENT] [${event}] ${payload ?? ""}
+  106 | `;
+  107 |   try {
+  108 |     import_fs.default.appendFileSync(logPath, entry, "utf8");
+  109 |   } catch {
+  110 |   }
+  111 | }
+  112 | // Annotate the CommonJS export names for ESM import in node:
+  113 | 0 && (module.exports = {
+  114 |   ensureLogDirectory,
+  115 |   logNetworkError,
+  116 |   logSystemError,
+  117 |   logUIEvent
+  118 | });
+  119 | //# sourceMappingURL=logger.js.map
+

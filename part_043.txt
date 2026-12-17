@@ -1,0 +1,732 @@
+===== FILE: dist-electron/electron/llm/GeminiPromptCache.js | total lines: 125 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/llm/GeminiPromptCache.ts
+   30 | var GeminiPromptCache_exports = {};
+   31 | __export(GeminiPromptCache_exports, {
+   32 |   GeminiPromptCache: () => GeminiPromptCache
+   33 | });
+   34 | module.exports = __toCommonJS(GeminiPromptCache_exports);
+   35 | var import_crypto = __toESM(require("crypto"));
+   36 | var MIN_PROMPT_CHARS = 4500;
+   37 | var CACHE_TTL_SECONDS = 3600;
+   38 | var RENEWAL_WINDOW_MS = 5 * 60 * 1e3;
+   39 | var GeminiPromptCache = class {
+   40 |   entries = /* @__PURE__ */ new Map();
+   41 |   /** In-flight creation promises keyed by hash — for dedupe under concurrency. */
+   42 |   inflight = /* @__PURE__ */ new Map();
+   43 |   /**
+   44 |    * Return the cache resource name for (model, systemPrompt), creating it if
+   45 |    * absent or near-expired. Returns null when caching is not viable —
+   46 |    * callers must fall back to passing `systemInstruction` directly.
+   47 |    */
+   48 |   async getOrCreate(client, model, systemPrompt) {
+   49 |     if (!systemPrompt || systemPrompt.length < MIN_PROMPT_CHARS) return null;
+   50 |     const key = this.hashKey(model, systemPrompt);
+   51 |     const now = Date.now();
+   52 |     const existing = this.entries.get(key);
+   53 |     if (existing) {
+   54 |       if (!existing.name && existing.expiresAt > now) return null;
+   55 |       if (existing.name && existing.expiresAt - now > RENEWAL_WINDOW_MS) {
+   56 |         return existing.name;
+   57 |       }
+   58 |     }
+   59 |     const pending = this.inflight.get(key);
+   60 |     if (pending) return pending;
+   61 |     const creation = this.create(client, model, systemPrompt, key).finally(() => {
+   62 |       this.inflight.delete(key);
+   63 |     });
+   64 |     this.inflight.set(key, creation);
+   65 |     return creation;
+   66 |   }
+   67 |   /**
+   68 |    * Drop a stale entry when the server reports the cache no longer exists
+   69 |    * (e.g. expired between our last use and now). Safe to call with any name.
+   70 |    */
+   71 |   invalidate(name) {
+   72 |     for (const [k, v] of this.entries) {
+   73 |       if (v.name === name) {
+   74 |         this.entries.delete(k);
+   75 |         return;
+   76 |       }
+   77 |     }
+   78 |   }
+   79 |   /** For diagnostics. */
+   80 |   size() {
+   81 |     return this.entries.size;
+   82 |   }
+   83 |   async create(client, model, systemPrompt, key) {
+   84 |     try {
+   85 |       const response = await client.caches.create({
+   86 |         model,
+   87 |         config: {
+   88 |           contents: [{ role: "user", parts: [{ text: "_" }] }],
+   89 |           systemInstruction: { parts: [{ text: systemPrompt }] },
+   90 |           ttl: `${CACHE_TTL_SECONDS}s`,
+   91 |           displayName: `natively-sys-${key.slice(0, 8)}`
+   92 |         }
+   93 |       });
+   94 |       const name = response?.name;
+   95 |       if (!name) {
+   96 |         console.warn("[GeminiPromptCache] caches.create returned no name; skipping cache");
+   97 |         return null;
+   98 |       }
+   99 |       this.entries.set(key, {
+  100 |         name,
+  101 |         expiresAt: Date.now() + CACHE_TTL_SECONDS * 1e3
+  102 |       });
+  103 |       console.log(`[GeminiPromptCache] created ${name} for model=${model} (${systemPrompt.length} chars)`);
+  104 |       return name;
+  105 |     } catch (err) {
+  106 |       console.warn(
+  107 |         `[GeminiPromptCache] caches.create failed for model=${model}: ${err?.message || err}. Falling back to systemInstruction.`
+  108 |       );
+  109 |       this.entries.set(key, {
+  110 |         name: "",
+  111 |         expiresAt: Date.now() + 5 * 60 * 1e3
+  112 |         // 5min cooldown before retrying create
+  113 |       });
+  114 |       return null;
+  115 |     }
+  116 |   }
+  117 |   hashKey(model, systemPrompt) {
+  118 |     return import_crypto.default.createHash("sha1").update(model).update("\0").update(systemPrompt).digest("hex");
+  119 |   }
+  120 | };
+  121 | // Annotate the CommonJS export names for ESM import in node:
+  122 | 0 && (module.exports = {
+  123 |   GeminiPromptCache
+  124 | });
+  125 | //# sourceMappingURL=GeminiPromptCache.js.map
+
+===== FILE: dist-electron/electron/llm/IntentClassifier.js | total lines: 214 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/llm/IntentClassifier.ts
+   30 | var IntentClassifier_exports = {};
+   31 | __export(IntentClassifier_exports, {
+   32 |   classifyIntent: () => classifyIntent,
+   33 |   getAnswerShapeGuidance: () => getAnswerShapeGuidance,
+   34 |   warmupIntentClassifier: () => warmupIntentClassifier
+   35 | });
+   36 | module.exports = __toCommonJS(IntentClassifier_exports);
+   37 | var import_path = __toESM(require("path"));
+   38 | var import_electron = require("electron");
+   39 | var INTENT_ANSWER_SHAPES = {
+   40 |   clarification: "Give a direct, focused 1-2 sentence clarification. No setup, no context-setting.",
+   41 |   follow_up: "Continue the narrative naturally. 1-2 sentences. No recap of what was already said.",
+   42 |   deep_dive: "Provide a structured but concise explanation. Use concrete specifics, not abstract concepts.",
+   43 |   behavioral: "Use a specific story only when grounded candidate/profile context exists. Without grounding, use the required no-context admission opener and keep any example illustrative, unnamed, modest, and qualitative.",
+   44 |   example_request: "Provide one concrete example from grounded context when available. Without grounding, label it as illustrative and avoid invented names, companies, dates, metrics, or first-person claims.",
+   45 |   summary_probe: "Confirm the summary briefly and add one clarifying point if needed.",
+   46 |   coding: "Provide a FULL, complete, working and production-ready code implementation (including necessary boilerplate like Java imports/classes). Start with a brief approach description, then the fully runnable code block, then a concise explanation of why this approach works.",
+   47 |   general: "Respond naturally based on context. Keep it conversational and direct."
+   48 | };
+   49 | var ZERO_SHOT_LABELS = {
+   50 |   "asking for clarification or explanation": "clarification",
+   51 |   "asking about what happened next or follow-up": "follow_up",
+   52 |   "requesting more detail or deeper explanation": "deep_dive",
+   53 |   "asking for a personal experience or behavioral example": "behavioral",
+   54 |   "requesting a concrete example or instance": "example_request",
+   55 |   "summarizing or confirming understanding": "summary_probe",
+   56 |   "asking about code, programming, or implementation": "coding",
+   57 |   "general conversation or question": "general"
+   58 | };
+   59 | var ZERO_SHOT_LABEL_KEYS = Object.keys(ZERO_SHOT_LABELS);
+   60 | var SLM_CONFIDENCE_THRESHOLD = 0.35;
+   61 | var ZeroShotClassifier = class _ZeroShotClassifier {
+   62 |   static instance = null;
+   63 |   pipe = null;
+   64 |   loadingPromise = null;
+   65 |   loadFailed = false;
+   66 |   constructor() {
+   67 |   }
+   68 |   static getInstance() {
+   69 |     if (!_ZeroShotClassifier.instance) {
+   70 |       _ZeroShotClassifier.instance = new _ZeroShotClassifier();
+   71 |     }
+   72 |     return _ZeroShotClassifier.instance;
+   73 |   }
+   74 |   /**
+   75 |    * Lazy-load the zero-shot classification model.
+   76 |    * Uses Xenova/mobilebert-uncased-mnli — tiny (~100MB quantized), fast (~10-50ms inference).
+   77 |    */
+   78 |   async ensureLoaded() {
+   79 |     if (this.pipe) return;
+   80 |     if (this.loadFailed) return;
+   81 |     if (this.loadingPromise) {
+   82 |       await this.loadingPromise;
+   83 |       return;
+   84 |     }
+   85 |     this.loadingPromise = (async () => {
+   86 |       try {
+   87 |         const { pipeline, env } = await new Function("return import('@huggingface/transformers')")();
+   88 |         if (import_electron.app.isPackaged) {
+   89 |           env.allowRemoteModels = false;
+   90 |           env.localModelPath = import_path.default.join(process.resourcesPath, "models");
+   91 |         } else {
+   92 |           env.allowRemoteModels = true;
+   93 |           env.cacheDir = import_path.default.join(__dirname, "../../resources/models");
+   94 |         }
+   95 |         console.log("[IntentClassifier] Loading zero-shot classifier (mobilebert-uncased-mnli)...");
+   96 |         this.pipe = await pipeline(
+   97 |           "zero-shot-classification",
+   98 |           "Xenova/mobilebert-uncased-mnli",
+   99 |           { local_files_only: import_electron.app.isPackaged }
+  100 |         );
+  101 |         console.log("[IntentClassifier] Zero-shot classifier loaded successfully.");
+  102 |       } catch (e) {
+  103 |         console.warn("[IntentClassifier] Failed to load zero-shot model, regex-only fallback:", e);
+  104 |         this.loadFailed = true;
+  105 |         this.pipe = null;
+  106 |       }
+  107 |     })();
+  108 |     try {
+  109 |       await this.loadingPromise;
+  110 |     } catch {
+  111 |       this.loadingPromise = null;
+  112 |     }
+  113 |   }
+  114 |   /**
+  115 |    * Classify text using the zero-shot model.
+  116 |    * Returns null if the model isn't loaded or classification fails.
+  117 |    */
+  118 |   async classify(text) {
+  119 |     await this.ensureLoaded();
+  120 |     if (!this.pipe) return null;
+  121 |     try {
+  122 |       const result = await this.pipe(text, ZERO_SHOT_LABEL_KEYS, {
+  123 |         multi_label: false
+  124 |       });
+  125 |       const topLabel = result.labels[0];
+  126 |       const topScore = result.scores[0];
+  127 |       if (topScore < SLM_CONFIDENCE_THRESHOLD) {
+  128 |         return null;
+  129 |       }
+  130 |       const intent = ZERO_SHOT_LABELS[topLabel] || "general";
+  131 |       console.log(`[IntentClassifier] SLM classified`, { intent, confidence: topScore, textLength: text.length });
+  132 |       return {
+  133 |         intent,
+  134 |         confidence: topScore,
+  135 |         answerShape: INTENT_ANSWER_SHAPES[intent]
+  136 |       };
+  137 |     } catch (e) {
+  138 |       console.warn("[IntentClassifier] SLM classification error:", e);
+  139 |       return null;
+  140 |     }
+  141 |   }
+  142 |   /**
+  143 |    * Warm up the model in background (non-blocking).
+  144 |    * Call this early in app lifecycle to avoid cold-start latency.
+  145 |    */
+  146 |   warmup() {
+  147 |     this.ensureLoaded().catch(() => {
+  148 |     });
+  149 |   }
+  150 | };
+  151 | function detectIntentByPattern(lastInterviewerTurn) {
+  152 |   const text = lastInterviewerTurn.toLowerCase().trim();
+  153 |   if (/(can you explain|what do you mean|clarify|could you elaborate on that specific)/i.test(text)) {
+  154 |     return { intent: "clarification", confidence: 0.9, answerShape: INTENT_ANSWER_SHAPES.clarification };
+  155 |   }
+  156 |   if (/(what happened|then what|and after that|what.s next|how did that go)/i.test(text)) {
+  157 |     return { intent: "follow_up", confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.follow_up };
+  158 |   }
+  159 |   if (/(tell me more|dive deeper|explain further|walk me through|how does that work)/i.test(text)) {
+  160 |     return { intent: "deep_dive", confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.deep_dive };
+  161 |   }
+  162 |   if (/(give me an example|tell me about a time|describe a situation|when have you|share an experience)/i.test(text)) {
+  163 |     return { intent: "behavioral", confidence: 0.9, answerShape: INTENT_ANSWER_SHAPES.behavioral };
+  164 |   }
+  165 |   if (/(for example|concrete example|specific instance|like what|such as)/i.test(text)) {
+  166 |     return { intent: "example_request", confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.example_request };
+  167 |   }
+  168 |   if (/(so to summarize|in summary|so basically|so you.re saying|let me make sure)/i.test(text)) {
+  169 |     return { intent: "summary_probe", confidence: 0.85, answerShape: INTENT_ANSWER_SHAPES.summary_probe };
+  170 |   }
+  171 |   if (/(write code|program|implement|function for|algorithm|how to code|setup a .* project|using .* library|debug this|snippet|boilerplate|example of .* in .*|optimize|refactor|best practice for .* code|utility method|component for|logic for)/i.test(text)) {
+  172 |     return { intent: "coding", confidence: 0.9, answerShape: INTENT_ANSWER_SHAPES.coding };
+  173 |   }
+  174 |   return null;
+  175 | }
+  176 | function detectIntentByContext(recentTranscript, assistantMessageCount) {
+  177 |   if (assistantMessageCount >= 2) {
+  178 |     const lines = recentTranscript.split("\n");
+  179 |     const interviewerLines = lines.filter((l) => l.includes("[INTERVIEWER"));
+  180 |     const lastInterviewerLine = interviewerLines[interviewerLines.length - 1] || "";
+  181 |     if (lastInterviewerLine.length < 50 && assistantMessageCount >= 2) {
+  182 |       return { intent: "follow_up", confidence: 0.7, answerShape: INTENT_ANSWER_SHAPES.follow_up };
+  183 |     }
+  184 |   }
+  185 |   return { intent: "general", confidence: 0.5, answerShape: INTENT_ANSWER_SHAPES.general };
+  186 | }
+  187 | async function classifyIntent(lastInterviewerTurn, recentTranscript, assistantMessageCount) {
+  188 |   if (lastInterviewerTurn) {
+  189 |     const patternResult = detectIntentByPattern(lastInterviewerTurn);
+  190 |     if (patternResult) {
+  191 |       return patternResult;
+  192 |     }
+  193 |     if (lastInterviewerTurn.trim().length > 5) {
+  194 |       const slmResult = await ZeroShotClassifier.getInstance().classify(lastInterviewerTurn);
+  195 |       if (slmResult) {
+  196 |         return slmResult;
+  197 |       }
+  198 |     }
+  199 |   }
+  200 |   return detectIntentByContext(recentTranscript, assistantMessageCount);
+  201 | }
+  202 | function getAnswerShapeGuidance(intent) {
+  203 |   return INTENT_ANSWER_SHAPES[intent];
+  204 | }
+  205 | function warmupIntentClassifier() {
+  206 |   ZeroShotClassifier.getInstance().warmup();
+  207 | }
+  208 | // Annotate the CommonJS export names for ESM import in node:
+  209 | 0 && (module.exports = {
+  210 |   classifyIntent,
+  211 |   getAnswerShapeGuidance,
+  212 |   warmupIntentClassifier
+  213 | });
+  214 | //# sourceMappingURL=IntentClassifier.js.map
+
+===== FILE: dist-electron/electron/llm/PlannerDecision.js | total lines: 80 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/PlannerDecision.ts
+   20 | var PlannerDecision_exports = {};
+   21 | __export(PlannerDecision_exports, {
+   22 |   planNextAssistantAction: () => planNextAssistantAction
+   23 | });
+   24 | module.exports = __toCommonJS(PlannerDecision_exports);
+   25 | var QUESTION_PATTERN = /\b(what|how|why|where|when|which|who|can you|could you|tell me|explain|describe|walk me through|talk me through|should i|would you)\b/i;
+   26 | var BRAINSTORM_PATTERN = /\b(brainstorm|options|strategy|ways to solve|possible solutions)\b/i;
+   27 | var CLARIFY_PATTERN = /\b(clarify|not clear|ambiguous|what do they mean|ask a follow|scope|constraints?)\b/i;
+   28 | var RESTATEMENT_PATTERN = /\b(sorry[,\s]+let me (?:restate|restart|say that again)|let me (?:restate|restart|say that again)|i(?:'| a)?m going to restate|that came out wrong|not what i meant)\b/i;
+   29 | var INCOMPLETE_TECHNICAL_PATTERN = /\b(the thing|unclear|not clear|missing|incomplete|ambiguous|contradictory|constraints? (?:are )?unclear|input unclear|output unclear|not sure|audio cut|didn(?:'|o)?t catch|garbled)\b/i;
+   30 | var RECAP_PATTERN = /\b(recap|summari[sz]e|catch me up|what happened|key points|takeaways)\b/i;
+   31 | var FOLLOW_UP_PATTERN = /\b(follow[- ]?up questions?|questions should i ask|what should i ask|ask next)\b/i;
+   32 | function normalize(text) {
+   33 |   return (text ?? "").trim();
+   34 | }
+   35 | function hasQuestionSignal(text) {
+   36 |   return text.endsWith("?") || QUESTION_PATTERN.test(text);
+   37 | }
+   38 | function intentSupportsAnswer(intent) {
+   39 |   return intent === "coding" || intent === "behavioral" || intent === "deep_dive" || intent === "example_request" || intent === "follow_up" || intent === "clarification" || intent === "general";
+   40 | }
+   41 | function planNextAssistantAction(input) {
+   42 |   const text = normalize(input.triggerQuestion || input.transcriptContext);
+   43 |   const confidence = input.confidence || input.intentResult?.confidence || 0;
+   44 |   const now = input.now ?? Date.now();
+   45 |   const cooldownMs = input.cooldownMs ?? 3e3;
+   46 |   const lastTriggerTime = input.lastTriggerTime ?? 0;
+   47 |   if (!text && !input.hasImages) {
+   48 |     return { kind: "silent", reason: "no_context", confidence };
+   49 |   }
+   50 |   if (!input.hasImages && now - lastTriggerTime < cooldownMs) {
+   51 |     return { kind: "silent", reason: "cooldown", confidence };
+   52 |   }
+   53 |   if (confidence < 0.5 && !input.hasImages) {
+   54 |     return { kind: "silent", reason: "low_confidence", confidence };
+   55 |   }
+   56 |   if (RESTATEMENT_PATTERN.test(text) && INCOMPLETE_TECHNICAL_PATTERN.test(text)) {
+   57 |     return { kind: "clarify", reason: "incomplete_technical_restatement", confidence };
+   58 |   }
+   59 |   if (RECAP_PATTERN.test(text)) {
+   60 |     return { kind: "recap", reason: "recap_request", confidence };
+   61 |   }
+   62 |   if (FOLLOW_UP_PATTERN.test(text)) {
+   63 |     return { kind: "follow_up_questions", reason: "follow_up_questions_request", confidence };
+   64 |   }
+   65 |   if (CLARIFY_PATTERN.test(text)) {
+   66 |     return { kind: "clarify", reason: "clarify_request", confidence };
+   67 |   }
+   68 |   if (BRAINSTORM_PATTERN.test(text) || input.hasImages || input.hasDetectedCodingQuestion) {
+   69 |     return { kind: "brainstorm", reason: input.hasImages ? "visual_problem_context" : "strategy_request", confidence };
+   70 |   }
+   71 |   if (intentSupportsAnswer(input.intentResult?.intent) || hasQuestionSignal(text)) {
+   72 |     return { kind: "answer", reason: "answerable_question", confidence };
+   73 |   }
+   74 |   return { kind: "silent", reason: "no_actionable_question", confidence };
+   75 | }
+   76 | // Annotate the CommonJS export names for ESM import in node:
+   77 | 0 && (module.exports = {
+   78 |   planNextAssistantAction
+   79 | });
+   80 | //# sourceMappingURL=PlannerDecision.js.map
+
+===== FILE: dist-electron/electron/llm/ProviderRouter.js | total lines: 305 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/ProviderRouter.ts
+   20 | var ProviderRouter_exports = {};
+   21 | __export(ProviderRouter_exports, {
+   22 |   CircuitBreaker: () => CircuitBreaker,
+   23 |   ProviderRouter: () => ProviderRouter,
+   24 |   ProviderScopeError: () => ProviderScopeError,
+   25 |   assertProviderDataScopes: () => assertProviderDataScopes,
+   26 |   getDeniedDataScopes: () => getDeniedDataScopes,
+   27 |   routeLLMProviders: () => routeLLMProviders
+   28 | });
+   29 | module.exports = __toCommonJS(ProviderRouter_exports);
+   30 | var ProviderScopeError = class extends Error {
+   31 |   constructor(provider, deniedScopes) {
+   32 |     super(`Provider ${provider} blocked by data scope policy: ${deniedScopes.join(", ")}`);
+   33 |     this.provider = provider;
+   34 |     this.deniedScopes = deniedScopes;
+   35 |     this.name = "ProviderScopeError";
+   36 |   }
+   37 | };
+   38 | function getDeniedDataScopes(scopes = [], policy) {
+   39 |   return scopes.filter((scope) => policy?.[scope] === false);
+   40 | }
+   41 | function assertProviderDataScopes(provider, scopes = [], policy) {
+   42 |   const denied = getDeniedDataScopes(scopes, policy);
+   43 |   if (denied.length > 0) {
+   44 |     throw new ProviderScopeError(provider, denied);
+   45 |   }
+   46 | }
+   47 | function statusFor(spec, capability, deniedScopes = []) {
+   48 |   if (!spec.supports.includes(capability)) {
+   49 |     return { status: "unavailable", unavailableReason: "unsupported_capability" };
+   50 |   }
+   51 |   if (deniedScopes.length > 0) {
+   52 |     return { status: "unavailable", unavailableReason: "disabled" };
+   53 |   }
+   54 |   if (spec.available) return { status: "available" };
+   55 |   return { status: "unavailable", unavailableReason: spec.unavailableReason ?? "missing_api_key" };
+   56 | }
+   57 | function routeLLMProviders(options) {
+   58 |   const availability = { ...options.availability };
+   59 |   const models = { ...options.models };
+   60 |   const capability = options.capability;
+   61 |   const natively = {
+   62 |     provider: "natively",
+   63 |     name: "Natively API",
+   64 |     model: models.natively,
+   65 |     available: Boolean(availability.hasNatively),
+   66 |     unavailableReason: "missing_api_key",
+   67 |     supports: ["chat", "stream_chat", "vision"]
+   68 |   };
+   69 |   const groq = {
+   70 |     provider: "groq",
+   71 |     name: `Groq (${models.groq ?? "default"})`,
+   72 |     model: models.groq,
+   73 |     available: Boolean(availability.hasGroq) && !availability.groqDisabled,
+   74 |     unavailableReason: availability.groqDisabled ? "disabled" : "missing_api_key",
+   75 |     supports: ["chat", "stream_chat", "structured", "vision"]
+   76 |   };
+   77 |   const codex = {
+   78 |     provider: "codex",
+   79 |     name: `Codex CLI (${models.codex ?? "default"})`,
+   80 |     model: models.codex,
+   81 |     available: Boolean(availability.hasCodex),
+   82 |     unavailableReason: "missing_config",
+   83 |     supports: ["chat", "stream_chat", "structured", "vision"]
+   84 |   };
+   85 |   const geminiFlash = {
+   86 |     provider: "gemini_flash",
+   87 |     name: `Gemini Flash (${models.geminiFlash ?? "default"})`,
+   88 |     model: models.geminiFlash,
+   89 |     available: Boolean(availability.hasGemini),
+   90 |     unavailableReason: "missing_api_key",
+   91 |     supports: ["chat", "stream_chat", "vision"]
+   92 |   };
+   93 |   const geminiPro = {
+   94 |     provider: "gemini_pro",
+   95 |     name: `Gemini Pro (${models.geminiPro ?? "default"})`,
+   96 |     model: models.geminiPro,
+   97 |     available: Boolean(availability.hasGemini),
+   98 |     unavailableReason: "missing_api_key",
+   99 |     supports: ["chat", "stream_chat", "structured", "vision"]
+  100 |   };
+  101 |   const openai = {
+  102 |     provider: "openai",
+  103 |     name: `OpenAI (${models.openai ?? "default"})`,
+  104 |     model: models.openai,
+  105 |     available: Boolean(availability.hasOpenAI),
+  106 |     unavailableReason: "missing_api_key",
+  107 |     supports: ["chat", "stream_chat", "structured", "vision"]
+  108 |   };
+  109 |   const claude = {
+  110 |     provider: "claude",
+  111 |     name: `Claude (${models.claude ?? "default"})`,
+  112 |     model: models.claude,
+  113 |     available: Boolean(availability.hasClaude),
+  114 |     unavailableReason: "missing_api_key",
+  115 |     supports: ["chat", "stream_chat", "structured", "vision"]
+  116 |   };
+  117 |   const orderedSpecs = options.multimodal ? [natively, codex, openai, geminiFlash, claude, geminiPro, groq] : [natively, groq, codex, geminiFlash, geminiPro, openai, claude];
+  118 |   const deniedScopes = getDeniedDataScopes(options.dataScopes, options.scopePolicy);
+  119 |   return orderedSpecs.map((spec) => ({
+  120 |     provider: spec.provider,
+  121 |     name: spec.name,
+  122 |     capability,
+  123 |     model: spec.model,
+  124 |     ...statusFor(spec, capability, deniedScopes)
+  125 |   }));
+  126 | }
+  127 | var VISION_PROVIDERS = ["gemini", "claude", "openai", "groq"];
+  128 | var LOW_LATENCY_PROVIDERS = ["groq", "gemini"];
+  129 | var QUALITY_PROVIDERS = ["claude", "openai", "gemini_pro"];
+  130 | var CircuitBreaker = class {
+  131 |   constructor(provider, config) {
+  132 |     this.provider = provider;
+  133 |     this.config = config;
+  134 |   }
+  135 |   failureCount = 0;
+  136 |   lastFailure = 0;
+  137 |   state = "closed";
+  138 |   halfOpenCalls = 0;
+  139 |   recordSuccess() {
+  140 |     this.failureCount = 0;
+  141 |     this.state = "closed";
+  142 |     this.halfOpenCalls = 0;
+  143 |   }
+  144 |   recordFailure() {
+  145 |     this.failureCount++;
+  146 |     this.lastFailure = Date.now();
+  147 |     if (this.state === "half-open") {
+  148 |       this.halfOpenCalls++;
+  149 |       if (this.halfOpenCalls >= this.config.halfOpenMaxCalls) {
+  150 |         this.state = "open";
+  151 |       }
+  152 |     } else if (this.failureCount >= this.config.threshold) {
+  153 |       this.state = "open";
+  154 |     }
+  155 |   }
+  156 |   canExecute() {
+  157 |     if (this.state === "closed") return true;
+  158 |     if (this.state === "open") {
+  159 |       const elapsed = Date.now() - this.lastFailure;
+  160 |       if (elapsed >= this.config.resetTimeout) {
+  161 |         this.state = "half-open";
+  162 |         this.halfOpenCalls = 0;
+  163 |         return true;
+  164 |       }
+  165 |       return false;
+  166 |     }
+  167 |     return this.halfOpenCalls < this.config.halfOpenMaxCalls;
+  168 |   }
+  169 |   get timeUntilRetry() {
+  170 |     if (this.state !== "open") return 0;
+  171 |     const elapsed = Date.now() - this.lastFailure;
+  172 |     return Math.max(0, this.config.resetTimeout - elapsed);
+  173 |   }
+  174 | };
+  175 | var ProviderRouter = class {
+  176 |   circuitBreakers = /* @__PURE__ */ new Map();
+  177 |   defaultCircuitConfig = {
+  178 |     threshold: 5,
+  179 |     resetTimeout: 3e4,
+  180 |     halfOpenMaxCalls: 1
+  181 |   };
+  182 |   constructor(circuitConfig) {
+  183 |     const config = { ...this.defaultCircuitConfig, ...circuitConfig };
+  184 |     ["gemini", "groq", "openai", "claude", "natively", "codex"].forEach((provider) => {
+  185 |       this.circuitBreakers.set(provider, new CircuitBreaker(provider, config));
+  186 |     });
+  187 |   }
+  188 |   /**
+  189 |    * Select the best provider based on routing policy
+  190 |    */
+  191 |   selectProvider(policy) {
+  192 |     const health = policy.providerHealth || {};
+  193 |     if (policy.privacySetting === "local-only") {
+  194 |       return {
+  195 |         provider: "ollama",
+  196 |         model: "local",
+  197 |         reason: "local-only mode: using local provider"
+  198 |       };
+  199 |     }
+  200 |     const availableProviders = this.filterHealthyProviders(
+  201 |       ["gemini", "groq", "openai", "claude", "natively", "codex"],
+  202 |       health
+  203 |     );
+  204 |     if (availableProviders.length === 0) {
+  205 |       return {
+  206 |         provider: "gemini",
+  207 |         model: "gemini-3.1-flash-lite-preview",
+  208 |         reason: "all providers unhealthy, using Gemini as last resort"
+  209 |       };
+  210 |     }
+  211 |     if (policy.needsVision) {
+  212 |       const visionProvider = this.selectFromCapabilities(availableProviders, VISION_PROVIDERS, "vision", health);
+  213 |       if (visionProvider) return visionProvider;
+  214 |     }
+  215 |     if (policy.preferLowLatency) {
+  216 |       const fastProvider = this.selectFromCapabilities(availableProviders, LOW_LATENCY_PROVIDERS, "low-latency", health);
+  217 |       if (fastProvider) return fastProvider;
+  218 |     }
+  219 |     if (policy.actionType === "summary" || policy.actionType === "recap") {
+  220 |       const qualityProvider = this.selectFromCapabilities(availableProviders, QUALITY_PROVIDERS, "quality", health);
+  221 |       if (qualityProvider) return qualityProvider;
+  222 |     }
+  223 |     if (policy.mode) {
+  224 |       const modeProvider = this.getModeProvider(policy.mode, availableProviders, health);
+  225 |       if (modeProvider) return modeProvider;
+  226 |     }
+  227 |     return {
+  228 |       provider: "groq",
+  229 |       model: "llama-3.3-70b-versatile",
+  230 |       reason: "default routing: Groq (fastest free tier)"
+  231 |     };
+  232 |   }
+  233 |   filterHealthyProviders(providers, health) {
+  234 |     return providers.filter((p) => {
+  235 |       const status = health[p];
+  236 |       return status !== "down" && this.getCircuitBreaker(p).canExecute();
+  237 |     });
+  238 |   }
+  239 |   selectFromCapabilities(available, preference, reason, health) {
+  240 |     for (const provider of preference) {
+  241 |       if (available.includes(provider) && health[provider] !== "down") {
+  242 |         return {
+  243 |           provider,
+  244 |           model: this.getDefaultModel(provider),
+  245 |           reason: `${reason}: selected ${provider}`
+  246 |         };
+  247 |       }
+  248 |     }
+  249 |     return null;
+  250 |   }
+  251 |   getModeProvider(mode, available, health) {
+  252 |     const modePreferences = {
+  253 |       "sales": ["groq", "gemini", "openai"],
+  254 |       "recruiting": ["claude", "groq", "gemini"],
+  255 |       "interview": ["gemini", "groq", "openai"],
+  256 |       "default": ["groq", "gemini", "openai"]
+  257 |     };
+  258 |     const preferences = modePreferences[mode] || modePreferences["default"];
+  259 |     return this.selectFromCapabilities(available, preferences, `mode:${mode}`, health);
+  260 |   }
+  261 |   getDefaultModel(provider) {
+  262 |     const models = {
+  263 |       "gemini": "gemini-3.1-flash-lite-preview",
+  264 |       "groq": "llama-3.3-70b-versatile",
+  265 |       "openai": "gpt-5.4",
+  266 |       "claude": "claude-sonnet-4-6",
+  267 |       "natively": "default",
+  268 |       "codex": "default"
+  269 |     };
+  270 |     return models[provider] || "default";
+  271 |   }
+  272 |   getCircuitBreaker(provider) {
+  273 |     let cb = this.circuitBreakers.get(provider);
+  274 |     if (!cb) {
+  275 |       cb = new CircuitBreaker(provider, this.defaultCircuitConfig);
+  276 |       this.circuitBreakers.set(provider, cb);
+  277 |     }
+  278 |     return cb;
+  279 |   }
+  280 |   recordSuccess(provider) {
+  281 |     this.getCircuitBreaker(provider).recordSuccess();
+  282 |   }
+  283 |   recordFailure(provider) {
+  284 |     this.getCircuitBreaker(provider).recordFailure();
+  285 |   }
+  286 |   getProviderHealth() {
+  287 |     const health = {};
+  288 |     this.circuitBreakers.forEach((cb, provider) => {
+  289 |       if (cb.state === "closed") health[provider] = "healthy";
+  290 |       else if (cb.state === "half-open") health[provider] = "degraded";
+  291 |       else health[provider] = "down";
+  292 |     });
+  293 |     return health;
+  294 |   }
+  295 | };
+  296 | // Annotate the CommonJS export names for ESM import in node:
+  297 | 0 && (module.exports = {
+  298 |   CircuitBreaker,
+  299 |   ProviderRouter,
+  300 |   ProviderScopeError,
+  301 |   assertProviderDataScopes,
+  302 |   getDeniedDataScopes,
+  303 |   routeLLMProviders
+  304 | });
+  305 | //# sourceMappingURL=ProviderRouter.js.map
+

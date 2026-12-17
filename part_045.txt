@@ -1,0 +1,913 @@
+===== FILE: dist-electron/electron/llm/ScreenCaptureRouter.js | total lines: 411 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/ScreenCaptureRouter.ts
+   20 | var ScreenCaptureRouter_exports = {};
+   21 | __export(ScreenCaptureRouter_exports, {
+   22 |   routeScreenCapture: () => routeScreenCapture
+   23 | });
+   24 | module.exports = __toCommonJS(ScreenCaptureRouter_exports);
+   25 | function buildContextualSummary(pipeline) {
+   26 |   const contextLabels = {
+   27 |     code_editor_ide: "the user is viewing a code editor or IDE",
+   28 |     app_web_ui: "the user is viewing an application or web UI",
+   29 |     chart_graph_table: "the user is viewing a chart, graph, or data table",
+   30 |     complex_text_document: "the user is viewing a dense text document",
+   31 |     technical_question_problem: "the user is viewing a technical question or problem statement",
+   32 |     natural_random_image: "the user is viewing a natural image or non-technical content",
+   33 |     error_trace_console: "the user is viewing an error trace or console output",
+   34 |     unknown: ""
+   35 |   };
+   36 |   return contextLabels[pipeline.semanticContext.contextType] || "";
+   37 | }
+   38 | async function routeScreenCapture(llmHelper, pipelineResult, imagePaths, activeProvider) {
+   39 |   const { semanticContext } = pipelineResult;
+   40 |   const contextSummary = buildContextualSummary(pipelineResult);
+   41 |   switch (semanticContext.contextType) {
+   42 |     case "natural_random_image": {
+   43 |       const prompt = buildGeminiNaturalImagePrompt(pipelineResult);
+   44 |       const response = await llmHelper.chatWithGemini(prompt, imagePaths);
+   45 |       return {
+   46 |         type: "descriptive_summary",
+   47 |         summary: response
+   48 |       };
+   49 |     }
+   50 |     case "technical_question_problem":
+   51 |     case "code_editor_ide": {
+   52 |       const prompt = buildCodeAnalysisPrompt(pipelineResult, activeProvider);
+   53 |       const response = await llmHelper.chatWithGemini(prompt, imagePaths);
+   54 |       const fallbackCode = generateMultiLanguageCode(pipelineResult.textExtraction.rawText, semanticContext.detectedLanguages);
+   55 |       const extractedCode = extractCodeBlocks(response);
+   56 |       const code = { ...fallbackCode, ...extractedCode };
+   57 |       const bullets = extractBulletPoints(response);
+   58 |       return {
+   59 |         type: "multi_language_code",
+   60 |         summary: `${contextSummary}. ${pipelineResult.summary}`,
+   61 |         explanation: bullets.length > 0 ? bullets.join("\n") : void 0,
+   62 |         approach: extractApproach(response),
+   63 |         edgeCases: extractEdgeCases(response),
+   64 |         code
+   65 |       };
+   66 |     }
+   67 |     case "error_trace_console": {
+   68 |       const prompt = buildTerminalLogPrompt(pipelineResult, activeProvider);
+   69 |       const response = await llmHelper.chatWithGemini(prompt, imagePaths);
+   70 |       const fallbackCode = generateMultiLanguageCode(pipelineResult.textExtraction.rawText, semanticContext.detectedLanguages);
+   71 |       const extractedCode = extractCodeBlocks(response);
+   72 |       const code = { ...fallbackCode, ...extractedCode };
+   73 |       return {
+   74 |         type: "multi_language_code",
+   75 |         summary: `${contextSummary}. ${pipelineResult.summary}`,
+   76 |         explanation: response,
+   77 |         approach: extractCausalSteps(response),
+   78 |         edgeCases: extractEdgeCases(response),
+   79 |         code: Object.keys(code).length > 0 ? code : void 0
+   80 |       };
+   81 |     }
+   82 |     case "app_web_ui": {
+   83 |       const prompt = buildUIAnalysisPrompt(pipelineResult, activeProvider);
+   84 |       const response = await llmHelper.chatWithGemini(prompt, imagePaths);
+   85 |       const fallbackCode = generateMultiLanguageCode(pipelineResult.textExtraction.rawText, semanticContext.detectedLanguages);
+   86 |       const extractedCode = extractCodeBlocks(response);
+   87 |       const code = { ...fallbackCode, ...extractedCode };
+   88 |       return {
+   89 |         type: "multi_language_code",
+   90 |         summary: `${contextSummary}. ${pipelineResult.summary}`,
+   91 |         explanation: response,
+   92 |         code
+   93 |       };
+   94 |     }
+   95 |     case "chart_graph_table": {
+   96 |       const prompt = buildChartAnalysisPrompt(pipelineResult, activeProvider);
+   97 |       const response = await llmHelper.chatWithGemini(prompt, imagePaths);
+   98 |       return {
+   99 |         type: "technical_solution",
+  100 |         summary: `${contextSummary}. ${pipelineResult.summary}`,
+  101 |         explanation: response
+  102 |       };
+  103 |     }
+  104 |     case "complex_text_document": {
+  105 |       const prompt = buildDocumentSummaryPrompt(pipelineResult, activeProvider);
+  106 |       const response = await llmHelper.chatWithGemini(prompt, imagePaths);
+  107 |       return {
+  108 |         type: "technical_solution",
+  109 |         summary: `${contextSummary}. ${pipelineResult.summary}`,
+  110 |         explanation: response
+  111 |       };
+  112 |     }
+  113 |     default: {
+  114 |       const prompt = buildDefaultAnalysisPrompt(pipelineResult, activeProvider);
+  115 |       const response = await llmHelper.chatWithGemini(prompt, imagePaths);
+  116 |       const fallbackCode = generateMultiLanguageCode(pipelineResult.textExtraction.rawText, semanticContext.detectedLanguages);
+  117 |       const extractedCode = extractCodeBlocks(response);
+  118 |       const code = { ...fallbackCode, ...extractedCode };
+  119 |       return {
+  120 |         type: pipelineResult.isCodeLayout ? "multi_language_code" : "technical_solution",
+  121 |         summary: `${contextSummary}. ${pipelineResult.summary}`,
+  122 |         explanation: response,
+  123 |         code: pipelineResult.isCodeLayout ? code : void 0
+  124 |       };
+  125 |     }
+  126 |   }
+  127 | }
+  128 | function buildGeminiNaturalImagePrompt(result) {
+  129 |   return `You are an image describer. Describe this image in detail \u2014 identify physical objects, colors, environmental components, and scene composition. Provide a clear, literal identification of what is shown.
+  130 | 
+  131 | Geometric bounds: ${JSON.stringify(result.geometry.layoutBounds)}
+  132 | Orientation: ${result.geometry.componentOrientation}
+  133 | Detected text: "${result.textExtraction.rawText.slice(0, 300)}"
+  134 | `;
+  135 | }
+  136 | function buildCodeAnalysisPrompt(result, provider) {
+  137 |   return `You are analyzing a screenshot of a code workspace or IDE. Execute deep logical debugging and raw syntax extraction.
+  138 | 
+  139 | Context: ${result.semanticContext.description}
+  140 | Detected text: ${result.textExtraction.rawText}
+  141 | Technical domains: ${result.semanticContext.technicalDomains.join(", ")}
+  142 | Detected languages: ${result.semanticContext.detectedLanguages.join(", ")}
+  143 | 
+  144 | You must:
+  145 | 1. Explicitly isolate why a failure occurred \u2014 identify the root cause.
+  146 | 2. Give rapid syntax validation \u2014 flag any syntax errors, type mismatches, or logic bugs.
+  147 | 3. Suggest structural refactors \u2014 propose cleaner architecture where applicable.
+  148 | 4. Output side-by-side programmatic corrections with clean, copyable code blocks across: Java, JavaScript, ReactJS, HTML, CSS, and MySQL. Use standard markdown code blocks with correct language identifiers (java, javascript, jsx, html, css, sql).
+  149 | 5. Do NOT write placeholders or TODO comments. Write complete, functional code implementations for the solution.
+  150 | 
+  151 | Return a structured response with: approach, edge cases, and a detailed solution with code blocks.`;
+  152 | }
+  153 | function buildTerminalLogPrompt(result, provider) {
+  154 |   return `You are analyzing a screenshot of a terminal, console, or system log output. Treat raw text dumps, console anomalies, and error stack screenshots as critical engineering data.
+  155 | 
+  156 | Detected log text:
+  157 | ${result.textExtraction.rawText}
+  158 | 
+  159 | You must:
+  160 | 1. Read the raw text dumps without demanding a code editor screenshot.
+  161 | 2. Explain what the error code or trace means step-by-step.
+  162 | 3. Outline common architectural pitfalls that cause this type of error.
+  163 | 4. Output the necessary code corrections or system commands to patch the issue. Use standard markdown code blocks with correct language identifiers (java, javascript, jsx, html, css, sql) for any code snippets.
+  164 | 5. Do NOT write placeholders or TODO comments. Write complete, functional code implementations for the solution.
+  165 | 
+  166 | Return a structured response with: error explanation, root cause analysis, and corrective code/commands.`;
+  167 | }
+  168 | function buildUIAnalysisPrompt(result, provider) {
+  169 |   return `Analyze this application or web user interface screenshot.
+  170 | Detected text: ${result.textExtraction.rawText}
+  171 | 
+  172 | ${provider === "gemini" ? "Enforce deep visual component mapping: audit the UI, map navigation flows, identify form structures, and call out accessibility gaps." : "Detail the functional purpose of the UI: describe the underlying application state machine and produce clean starter logic or layout code."}
+  173 | 
+  174 | Use standard markdown code blocks with correct language identifiers (java, javascript, jsx, html, css, sql) for any UI layout or component starter code. Do NOT write placeholders or TODO comments. Write complete, functional code implementations for the solution.
+  175 | 
+  176 | Return: UI component breakdown, navigation structure, and any detected patterns.`;
+  177 | }
+  178 | function buildChartAnalysisPrompt(result, provider) {
+  179 |   return `Analyze this chart, graph, or data table screenshot.
+  180 | Detected text: ${result.textExtraction.rawText}
+  181 | 
+  182 | ${provider === "gemini" ? "Apply strict visual trend and pattern tracking: read legends/plots precisely and provide clean row/column data cross-referencing." : "Deliver a high-level summary of analytical takeaways: flag data anomalies and deduce the structural logic or calculation principles behind the numbers."}
+  183 | 
+  184 | Return: key trends, data points, and interpretations.`;
+  185 | }
+  186 | function buildDocumentSummaryPrompt(result, provider) {
+  187 |   return `Analyze this text document screenshot.
+  188 | Detected text: ${result.textExtraction.rawText}
+  189 | Lines detected: ${result.textExtraction.lines.length}
+  190 | 
+  191 | ${provider === "gemini" ? "Process the full document without truncation. Create a comprehensive structural data outline." : "Apply beautiful markdown formatting. Prioritize concise conceptual summaries and actionable points."}
+  192 | 
+  193 | Return: document outline, key concepts, and actionable takeaways.`;
+  194 | }
+  195 | function buildDefaultAnalysisPrompt(result, provider) {
+  196 |   return `Analyze this screenshot comprehensively.
+  197 | Context: ${result.semanticContext.description}
+  198 | Detected text: ${result.textExtraction.rawText}
+  199 | Contains code: ${result.isCodeLayout}
+  200 | 
+  201 | Provide a detailed analysis with explanations, code if applicable, and actionable insights. Use standard markdown code blocks with correct language identifiers (java, javascript, jsx, html, css, sql). Do NOT write placeholders or TODO comments. Write complete, functional code implementations for the solution.`;
+  202 | }
+  203 | function extractCodeBlocks(text) {
+  204 |   const code = {};
+  205 |   const regex = /```(java|javascript|js|jsx|react|reactjs|html|css|sql|mysql)?\s*\n([\s\S]*?)\n```/gi;
+  206 |   let match;
+  207 |   while ((match = regex.exec(text)) !== null) {
+  208 |     const lang = (match[1] || "").toLowerCase();
+  209 |     const codeContent = match[2].trim();
+  210 |     if (lang === "java") {
+  211 |       code.java = codeContent;
+  212 |     } else if (lang === "javascript" || lang === "js") {
+  213 |       code.javascript = codeContent;
+  214 |     } else if (lang === "jsx" || lang === "react" || lang === "reactjs") {
+  215 |       code.reactjs = codeContent;
+  216 |     } else if (lang === "html") {
+  217 |       code.html = codeContent;
+  218 |     } else if (lang === "css") {
+  219 |       code.css = codeContent;
+  220 |     } else if (lang === "sql" || lang === "mysql") {
+  221 |       code.mysql = codeContent;
+  222 |     }
+  223 |   }
+  224 |   return code;
+  225 | }
+  226 | function extractBulletPoints(text) {
+  227 |   const lines = text.split("\n");
+  228 |   return lines.filter((l) => l.trim().startsWith("-") || l.trim().startsWith("*") || /^\d+\./.test(l.trim())).map((l) => l.replace(/^[-*\d.]+\s*/, "").trim()).filter(Boolean);
+  229 | }
+  230 | function extractApproach(text) {
+  231 |   const lines = text.split("\n");
+  232 |   const approachLines = [];
+  233 |   let inApproach = false;
+  234 |   for (const line of lines) {
+  235 |     if (/approach|solution|algorithm|methodology/i.test(line) && (line.includes(":") || line.includes("\u2014"))) {
+  236 |       inApproach = true;
+  237 |     }
+  238 |     if (inApproach) {
+  239 |       const trimmed = line.trim().replace(/^[-*\d.]+\s*/, "");
+  240 |       if (trimmed) approachLines.push(trimmed);
+  241 |       if (line.trim() === "") inApproach = false;
+  242 |     }
+  243 |   }
+  244 |   return approachLines.slice(0, 5);
+  245 | }
+  246 | function extractEdgeCases(text) {
+  247 |   const lines = text.split("\n");
+  248 |   const edgeLines = [];
+  249 |   let inEdge = false;
+  250 |   for (const line of lines) {
+  251 |     if (/edge case|boundary|corner|empty|null|invalid|negative/i.test(line) && (line.includes(":") || line.includes("\u2014") || line.startsWith("-"))) {
+  252 |       inEdge = true;
+  253 |     }
+  254 |     if (inEdge) {
+  255 |       const trimmed = line.trim().replace(/^[-*\d.]+\s*/, "");
+  256 |       if (trimmed) edgeLines.push(trimmed);
+  257 |       if (line.trim() === "") inEdge = false;
+  258 |     }
+  259 |   }
+  260 |   return edgeLines.slice(0, 5);
+  261 | }
+  262 | function extractCausalSteps(text) {
+  263 |   const lines = text.split("\n");
+  264 |   const causalLines = [];
+  265 |   let inCausal = false;
+  266 |   for (const line of lines) {
+  267 |     if (/step|cause|root|reason|why|because|trigger|origin/i.test(line) && (line.includes(":") || line.includes("\u2014") || line.startsWith("-"))) {
+  268 |       inCausal = true;
+  269 |     }
+  270 |     if (inCausal) {
+  271 |       const trimmed = line.trim().replace(/^[-*\d.]+\s*/, "");
+  272 |       if (trimmed) causalLines.push(trimmed);
+  273 |       if (line.trim() === "") inCausal = false;
+  274 |     }
+  275 |   }
+  276 |   return causalLines.slice(0, 5);
+  277 | }
+  278 | function generateMultiLanguageCode(problemText, detectedLangs) {
+  279 |   const code = {};
+  280 |   const hasJava = detectedLangs.includes("java") || /java/i.test(problemText);
+  281 |   const hasJs = detectedLangs.includes("javascript") || /javascript|js|node/i.test(problemText);
+  282 |   const hasReact = detectedLangs.includes("jsx") || detectedLangs.includes("reactjs") || /react/i.test(problemText);
+  283 |   const hasHtml = detectedLangs.includes("html") || /html/i.test(problemText);
+  284 |   const hasSql = detectedLangs.includes("sql") || /sql|database|table|query/i.test(problemText);
+  285 |   const isSorting = /sort|order|sorted|arrange/i.test(problemText);
+  286 |   const isSearch = /search|find|lookup|query|binary|linear/i.test(problemText);
+  287 |   const isString = /string|palindrome|anagram|substring|reverse/i.test(problemText);
+  288 |   const isArray = /array|list|collection|two.?sum|subarray|prefix/i.test(problemText);
+  289 |   const isTreeNode = /tree|node|binary|bst|traversal|graph/i.test(problemText);
+  290 |   const isDP = /dynamic|dp|fibonacci|memo|tabulation|knap|coin/i.test(problemText);
+  291 |   if (hasJava || isSorting || isSearch || isArray || isString || isDP || isTreeNode) {
+  292 |     code.java = `import java.util.*;
+  293 | 
+  294 | public class Solution {
+  295 |     public static void main(String[] args) {
+  296 |         Solution sol = new Solution();
+  297 |         // Test with sample input
+  298 |         Object result = sol.solve(new Object[]{/* input */});
+  299 |         System.out.println(result);
+  300 |     }
+  301 | 
+  302 |     public Object solve(Object input) {
+  303 |         // TODO: Implement solution based on: ${problemText.slice(0, 100)}
+  304 |         return null;
+  305 |     }
+  306 | }`;
+  307 |   }
+  308 |   if (hasJs || isSorting || isSearch || isArray || isString || isDP || isTreeNode) {
+  309 |     code.javascript = `/**
+  310 |  * Solution based on: ${problemText.slice(0, 100)}
+  311 |  */
+  312 | function solve(input) {
+  313 |     // TODO: Implement solution
+  314 |     return null;
+  315 | }
+  316 | 
+  317 | // Test
+  318 | const result = solve(/* input */);
+  319 | console.log(result);
+  320 | `;
+  321 |   }
+  322 |   if (hasReact) {
+  323 |     code.reactjs = `import React, { useState, useEffect } from 'react';
+  324 | 
+  325 | const Solution = () => {
+  326 |     const [data, setData] = useState(null);
+  327 | 
+  328 |     useEffect(() => {
+  329 |         // TODO: Initialize based on: ${problemText.slice(0, 80)}
+  330 |     }, []);
+  331 | 
+  332 |     return (
+  333 |         <div className="solution">
+  334 |             {/* TODO: Render solution UI */}
+  335 |         </div>
+  336 |     );
+  337 | };
+  338 | 
+  339 | export default Solution;
+  340 | `;
+  341 |   }
+  342 |   if (hasHtml) {
+  343 |     code.html = `<!DOCTYPE html>
+  344 | <html lang="en">
+  345 | <head>
+  346 |     <meta charset="UTF-8">
+  347 |     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  348 |     <title>Solution</title>
+  349 |     <link rel="stylesheet" href="styles.css">
+  350 | </head>
+  351 | <body>
+  352 |     <div id="app">
+  353 |         <!-- TODO: Implement UI for: ${problemText.slice(0, 80)} -->
+  354 |     </div>
+  355 |     <script src="app.js"></script>
+  356 | </body>
+  357 | </html>
+  358 | `;
+  359 |   }
+  360 |   if (hasHtml) {
+  361 |     code.css = `/* Styles for solution */
+  362 | * {
+  363 |     margin: 0;
+  364 |     padding: 0;
+  365 |     box-sizing: border-box;
+  366 | }
+  367 | 
+  368 | body {
+  369 |     font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  370 |     line-height: 1.6;
+  371 |     color: #333;
+  372 |     background: #f5f5f5;
+  373 | }
+  374 | 
+  375 | #app {
+  376 |     max-width: 1200px;
+  377 |     margin: 0 auto;
+  378 |     padding: 20px;
+  379 | }
+  380 | `;
+  381 |   }
+  382 |   if (hasSql) {
+  383 |     code.mysql = `-- Database schema and queries based on: ${problemText.slice(0, 100)}
+  384 | CREATE TABLE IF NOT EXISTS items (
+  385 |     id INT AUTO_INCREMENT PRIMARY KEY,
+  386 |     name VARCHAR(255) NOT NULL,
+  387 |     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+  388 | );
+  389 | 
+  390 | -- TODO: Add solution queries here
+  391 | SELECT * FROM items;
+  392 | `;
+  393 |   }
+  394 |   if (!hasJava && !hasJs && !hasReact && !hasHtml && !hasSql) {
+  395 |     code.java = `public class Solution {
+  396 |     public static void main(String[] args) {
+  397 |         System.out.println("Solution based on: " + args.length > 0 ? args[0] : "analysis");
+  398 |     }
+  399 | }`;
+  400 |     code.javascript = `function solve(input) {
+  401 |     return input;
+  402 | }
+  403 | console.log(solve("Solution analysis complete"));`;
+  404 |   }
+  405 |   return code;
+  406 | }
+  407 | // Annotate the CommonJS export names for ESM import in node:
+  408 | 0 && (module.exports = {
+  409 |   routeScreenCapture
+  410 | });
+  411 | //# sourceMappingURL=ScreenCaptureRouter.js.map
+
+===== FILE: dist-electron/electron/llm/TemporalContextBuilder.js | total lines: 135 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/TemporalContextBuilder.ts
+   20 | var TemporalContextBuilder_exports = {};
+   21 | __export(TemporalContextBuilder_exports, {
+   22 |   buildTemporalContext: () => buildTemporalContext,
+   23 |   formatTemporalContextForPrompt: () => formatTemporalContextForPrompt
+   24 | });
+   25 | module.exports = __toCommonJS(TemporalContextBuilder_exports);
+   26 | function extractToneSignals(responses) {
+   27 |   const signals = [];
+   28 |   if (responses.length === 0) return signals;
+   29 |   const combinedText = responses.map((r) => r.text).join(" ").toLowerCase();
+   30 |   const technicalPatterns = [
+   31 |     /\b(implement|architecture|api|function|component|module|database|algorithm)\b/g,
+   32 |     /```[\s\S]*?```/g,
+   33 |     // Code blocks
+   34 |     /\b(async|await|promise|callback)\b/g
+   35 |   ];
+   36 |   const technicalMatches = technicalPatterns.reduce((sum, p) => sum + (combinedText.match(p)?.length || 0), 0);
+   37 |   if (technicalMatches > 2) {
+   38 |     signals.push({ type: "technical", confidence: Math.min(technicalMatches / 5, 1) });
+   39 |   }
+   40 |   const formalPatterns = [
+   41 |     /\b(therefore|consequently|furthermore|moreover|regarding)\b/g,
+   42 |     /\b(I would recommend|It is important to note|As mentioned previously)\b/gi
+   43 |   ];
+   44 |   const formalMatches = formalPatterns.reduce((sum, p) => sum + (combinedText.match(p)?.length || 0), 0);
+   45 |   if (formalMatches > 1) {
+   46 |     signals.push({ type: "formal", confidence: Math.min(formalMatches / 3, 1) });
+   47 |   }
+   48 |   const casualPatterns = [
+   49 |     /\b(so basically|you know|pretty much|kind of|sort of)\b/gi,
+   50 |     /\b(honestly|actually|literally)\b/gi
+   51 |   ];
+   52 |   const casualMatches = casualPatterns.reduce((sum, p) => sum + (combinedText.match(p)?.length || 0), 0);
+   53 |   if (casualMatches > 1) {
+   54 |     signals.push({ type: "casual", confidence: Math.min(casualMatches / 3, 1) });
+   55 |   }
+   56 |   const conversationalPatterns = [
+   57 |     /\b(I think|In my experience|I've found|What I usually do)\b/gi,
+   58 |     /\b(good question|let me|I'd say)\b/gi
+   59 |   ];
+   60 |   const conversationalMatches = conversationalPatterns.reduce((sum, p) => sum + (combinedText.match(p)?.length || 0), 0);
+   61 |   if (conversationalMatches > 1) {
+   62 |     signals.push({ type: "conversational", confidence: Math.min(conversationalMatches / 3, 1) });
+   63 |   }
+   64 |   return signals;
+   65 | }
+   66 | function detectRoleContext(contextItems) {
+   67 |   const recent = contextItems.slice(-5);
+   68 |   if (recent.length === 0) return "general";
+   69 |   for (let i = recent.length - 1; i >= 0; i--) {
+   70 |     if (recent[i].role === "interviewer") {
+   71 |       return "responding_to_interviewer";
+   72 |     }
+   73 |     if (recent[i].role === "user") {
+   74 |       return "responding_to_user";
+   75 |     }
+   76 |   }
+   77 |   return "general";
+   78 | }
+   79 | function formatPreviousResponses(responses, maxResponses = 3) {
+   80 |   if (responses.length === 0) return [];
+   81 |   const recent = responses.slice(-maxResponses);
+   82 |   return recent.map((r) => {
+   83 |     const text = r.text.length > 200 ? r.text.substring(0, 200) + "..." : r.text;
+   84 |     return text;
+   85 |   });
+   86 | }
+   87 | function formatTranscript(items) {
+   88 |   return items.map((item) => {
+   89 |     if (item.role === "interviewer") {
+   90 |       return `[INTERVIEWER \u2013 IMPORTANT]: ${item.text}`;
+   91 |     } else if (item.role === "user") {
+   92 |       return `[ME]: ${item.text}`;
+   93 |     } else {
+   94 |       return `[ASSISTANT (MY PREVIOUS RESPONSE)]: ${item.text}`;
+   95 |     }
+   96 |   }).join("\n");
+   97 | }
+   98 | function buildTemporalContext(contextItems, assistantHistory, windowSeconds = 180) {
+   99 |   const now = Date.now();
+  100 |   const cutoff = now - windowSeconds * 1e3;
+  101 |   const recentItems = contextItems.filter((item) => item.timestamp >= cutoff);
+  102 |   const recentResponses = assistantHistory.filter((r) => r.timestamp >= cutoff);
+  103 |   return {
+  104 |     recentTranscript: formatTranscript(recentItems),
+  105 |     previousResponses: formatPreviousResponses(recentResponses),
+  106 |     roleContext: detectRoleContext(recentItems),
+  107 |     toneSignals: extractToneSignals(recentResponses),
+  108 |     hasRecentResponses: recentResponses.length > 0
+  109 |   };
+  110 | }
+  111 | function formatTemporalContextForPrompt(ctx) {
+  112 |   const parts = [];
+  113 |   if (ctx.previousResponses.length > 0) {
+  114 |     parts.push(`<previous_responses_to_avoid_repeating>`);
+  115 |     ctx.previousResponses.forEach((resp, i) => {
+  116 |       parts.push(`Response ${i + 1}: "${resp}"`);
+  117 |     });
+  118 |     parts.push(`</previous_responses_to_avoid_repeating>`);
+  119 |   }
+  120 |   if (ctx.toneSignals.length > 0) {
+  121 |     const primary = ctx.toneSignals.sort((a, b) => b.confidence - a.confidence)[0];
+  122 |     parts.push(`<tone_guidance>Maintain ${primary.type} tone to stay consistent with your previous responses.</tone_guidance>`);
+  123 |   }
+  124 |   if (ctx.roleContext !== "general") {
+  125 |     const roleDesc = ctx.roleContext === "responding_to_interviewer" ? "You are responding to the interviewer's question." : "You are helping the user formulate their response.";
+  126 |     parts.push(`<role_context>${roleDesc}</role_context>`);
+  127 |   }
+  128 |   return parts.join("\n");
+  129 | }
+  130 | // Annotate the CommonJS export names for ESM import in node:
+  131 | 0 && (module.exports = {
+  132 |   buildTemporalContext,
+  133 |   formatTemporalContextForPrompt
+  134 | });
+  135 | //# sourceMappingURL=TemporalContextBuilder.js.map
+
+===== FILE: dist-electron/electron/llm/modelCapabilities.js | total lines: 171 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/modelCapabilities.ts
+   20 | var modelCapabilities_exports = {};
+   21 | __export(modelCapabilities_exports, {
+   22 |   estimateTokens: () => estimateTokens,
+   23 |   getModelCapabilities: () => getModelCapabilities,
+   24 |   parseOllamaSize: () => parseOllamaSize,
+   25 |   selectPromptTier: () => selectPromptTier,
+   26 |   truncateTranscriptToFit: () => truncateTranscriptToFit
+   27 | });
+   28 | module.exports = __toCommonJS(modelCapabilities_exports);
+   29 | var TIER_BUDGETS = {
+   30 |   "cloud": { max: 128e3, system: 4e3, output: 4e3 },
+   31 |   "local-large": { max: 32e3, system: 1500, output: 4e3 },
+   32 |   "local-small": { max: 8e3, system: 800, output: 2e3 }
+   33 | };
+   34 | var KNOWN_OLLAMA_NATIVE_CTX = [
+   35 |   [/^qwen3/i, 32e3],
+   36 |   [/^qwen2\.5/i, 32e3],
+   37 |   [/^llama3\.1/i, 128e3],
+   38 |   [/^llama3\.2/i, 128e3],
+   39 |   [/^llama3(?![.\d])/i, 8e3],
+   40 |   [/^phi3/i, 128e3],
+   41 |   [/^gemma2/i, 8e3],
+   42 |   [/^mistral/i, 32e3],
+   43 |   [/^codellama/i, 16e3],
+   44 |   [/^deepseek-coder/i, 16e3]
+   45 | ];
+   46 | function isCloudIdentifier(id) {
+   47 |   const s = id.toLowerCase();
+   48 |   if (s === "natively" || s.startsWith("natively-")) return true;
+   49 |   if (s.startsWith("gemini-") || s.startsWith("models/gemini")) return true;
+   50 |   if (s.startsWith("gpt-") || s.startsWith("o1-") || s.startsWith("o3-") || s.startsWith("o4-") || s.startsWith("chatgpt-")) return true;
+   51 |   if (s.startsWith("claude-")) return true;
+   52 |   return false;
+   53 | }
+   54 | function isLargeGroqModel(id) {
+   55 |   const s = id.toLowerCase();
+   56 |   if (s.includes("llama-3.3-70b") || s.includes("llama-3.1-70b") || s.includes("llama3-70b")) return true;
+   57 |   if (s.includes("mixtral-8x7b") || s.includes("mixtral-8x22b")) return true;
+   58 |   if (s.includes("qwen") && /\b(32b|72b|110b)\b/.test(s)) return true;
+   59 |   return false;
+   60 | }
+   61 | function parseOllamaSize(id) {
+   62 |   const s = id.toLowerCase();
+   63 |   const m = s.match(/[:\-]([0-9]+(?:\.[0-9]+)?)\s*b\b/);
+   64 |   if (m) {
+   65 |     const n = parseFloat(m[1]);
+   66 |     if (!isNaN(n)) return n;
+   67 |   }
+   68 |   return null;
+   69 | }
+   70 | function ollamaSupportsImages(id) {
+   71 |   const s = id.toLowerCase();
+   72 |   return /llava|bakllava|moondream|llama3\.2-vision|llama-3\.2-vision|gemma3|minicpm-v|qwen2\.5-vl|qwen2-vl|pixtral/.test(s);
+   73 | }
+   74 | function getModelCapabilities(modelId, isOllama) {
+   75 |   const id = modelId || "";
+   76 |   const lower = id.toLowerCase();
+   77 |   if (isOllama) {
+   78 |     const size = parseOllamaSize(id);
+   79 |     const tier = size != null && size >= 13 ? "local-large" : "local-small";
+   80 |     const b2 = TIER_BUDGETS[tier];
+   81 |     let maxCtx = b2.max;
+   82 |     for (const [pat, ctx] of KNOWN_OLLAMA_NATIVE_CTX) {
+   83 |       if (pat.test(id)) {
+   84 |         maxCtx = ctx;
+   85 |         break;
+   86 |       }
+   87 |     }
+   88 |     return {
+   89 |       tier,
+   90 |       maxContextTokens: maxCtx,
+   91 |       promptBudgetTokens: b2.system,
+   92 |       outputBudgetTokens: b2.output,
+   93 |       supportsXmlTags: tier === "local-large",
+   94 |       supportsImages: ollamaSupportsImages(id),
+   95 |       name: id || "ollama"
+   96 |     };
+   97 |   }
+   98 |   if (isCloudIdentifier(id)) {
+   99 |     const b2 = TIER_BUDGETS["cloud"];
+  100 |     const supportsImages = lower.startsWith("gemini-") || lower.startsWith("claude-") || lower.startsWith("gpt-4o") || lower.startsWith("gpt-4.1") || lower.startsWith("gpt-5") || lower === "natively" || lower.startsWith("natively-");
+  101 |     return {
+  102 |       tier: "cloud",
+  103 |       maxContextTokens: b2.max,
+  104 |       promptBudgetTokens: b2.system,
+  105 |       outputBudgetTokens: b2.output,
+  106 |       supportsXmlTags: true,
+  107 |       supportsImages,
+  108 |       name: id || "cloud"
+  109 |     };
+  110 |   }
+  111 |   if (isLargeGroqModel(id)) {
+  112 |     const b2 = TIER_BUDGETS["cloud"];
+  113 |     return {
+  114 |       tier: "cloud",
+  115 |       maxContextTokens: b2.max,
+  116 |       promptBudgetTokens: b2.system,
+  117 |       outputBudgetTokens: b2.output,
+  118 |       supportsXmlTags: true,
+  119 |       supportsImages: false,
+  120 |       name: id
+  121 |     };
+  122 |   }
+  123 |   if (/\b(0\.5|1|2|3|4|7|8)b\b|\binstant\b/i.test(lower)) {
+  124 |     const b2 = TIER_BUDGETS["local-small"];
+  125 |     return {
+  126 |       tier: "local-small",
+  127 |       maxContextTokens: b2.max,
+  128 |       promptBudgetTokens: b2.system,
+  129 |       outputBudgetTokens: b2.output,
+  130 |       supportsXmlTags: false,
+  131 |       supportsImages: false,
+  132 |       name: id
+  133 |     };
+  134 |   }
+  135 |   const b = TIER_BUDGETS["cloud"];
+  136 |   return {
+  137 |     tier: "cloud",
+  138 |     maxContextTokens: b.max,
+  139 |     promptBudgetTokens: b.system,
+  140 |     outputBudgetTokens: b.output,
+  141 |     supportsXmlTags: true,
+  142 |     supportsImages: false,
+  143 |     name: id || "unknown"
+  144 |   };
+  145 | }
+  146 | function selectPromptTier(modelId, isOllama) {
+  147 |   return getModelCapabilities(modelId, isOllama).tier === "local-small" ? "tiny" : "full";
+  148 | }
+  149 | function estimateTokens(text) {
+  150 |   if (!text) return 0;
+  151 |   return Math.ceil(text.length / 4);
+  152 | }
+  153 | function truncateTranscriptToFit(transcript, budgetTokens) {
+  154 |   if (!transcript?.length || budgetTokens <= 0) return transcript ?? [];
+  155 |   const total = (turns) => turns.reduce((s, t) => s + estimateTokens(t.text) + 6, 0);
+  156 |   if (total(transcript) <= budgetTokens) return transcript;
+  157 |   const kept = [...transcript];
+  158 |   while (kept.length > 1 && total(kept) > budgetTokens) {
+  159 |     kept.shift();
+  160 |   }
+  161 |   return kept;
+  162 | }
+  163 | // Annotate the CommonJS export names for ESM import in node:
+  164 | 0 && (module.exports = {
+  165 |   estimateTokens,
+  166 |   getModelCapabilities,
+  167 |   parseOllamaSize,
+  168 |   selectPromptTier,
+  169 |   truncateTranscriptToFit
+  170 | });
+  171 | //# sourceMappingURL=modelCapabilities.js.map
+
+===== FILE: dist-electron/electron/llm/postProcessor.js | total lines: 188 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/postProcessor.ts
+   20 | var postProcessor_exports = {};
+   21 | __export(postProcessor_exports, {
+   22 |   clampResponse: () => clampResponse,
+   23 |   reduceDashes: () => reduceDashes,
+   24 |   reduceDashesInChunk: () => reduceDashesInChunk,
+   25 |   validateResponse: () => validateResponse
+   26 | });
+   27 | module.exports = __toCommonJS(postProcessor_exports);
+   28 | var FILLER_PHRASES = [
+   29 |   "I hope this helps",
+   30 |   "Let me know if you",
+   31 |   "Feel free to",
+   32 |   "Does that make sense",
+   33 |   "Is there anything else",
+   34 |   "Hope that answers",
+   35 |   "Let me know if you have",
+   36 |   "I'd be happy to"
+   37 | ];
+   38 | var PREFIXES = [
+   39 |   "Refined (rephrase):",
+   40 |   "Refined (expand):",
+   41 |   "Refined answer:",
+   42 |   "Refined:",
+   43 |   "Answer:",
+   44 |   "Response:",
+   45 |   "Suggestion:",
+   46 |   "Here is the answer:",
+   47 |   "Here is the refined answer:"
+   48 | ];
+   49 | function reduceDashes(text) {
+   50 |   if (!text || typeof text !== "string") return "";
+   51 |   const codeBlocks = [];
+   52 |   let result = text.replace(/```[\s\S]*?```/g, (m) => {
+   53 |     codeBlocks.push(m);
+   54 |     return `CODE${codeBlocks.length - 1}`;
+   55 |   });
+   56 |   const inlineCodes = [];
+   57 |   result = result.replace(/`[^`\n]+`/g, (m) => {
+   58 |     inlineCodes.push(m);
+   59 |     return `INL${inlineCodes.length - 1}`;
+   60 |   });
+   61 |   result = result.replace(/\s*[—–]\s*/g, ", ");
+   62 |   result = result.replace(/(?<=\S) - (?=\S)/g, ", ");
+   63 |   result = result.replace(/,\s*,+/g, ",");
+   64 |   result = result.replace(/,\s*([.!?])/g, "$1");
+   65 |   result = result.replace(/^,\s*/gm, "");
+   66 |   inlineCodes.forEach((c, i) => {
+   67 |     result = result.replace(`INL${i}`, c);
+   68 |   });
+   69 |   codeBlocks.forEach((c, i) => {
+   70 |     result = result.replace(`CODE${i}`, c);
+   71 |   });
+   72 |   return result;
+   73 | }
+   74 | function reduceDashesInChunk(chunk) {
+   75 |   if (!chunk) return chunk;
+   76 |   return chunk.replace(/\s*[—–]\s*/g, ", ").replace(/(?<=\S) - (?=\S)/g, ", ");
+   77 | }
+   78 | function clampResponse(text, maxSentences = 3, maxWords = 45) {
+   79 |   if (!text || typeof text !== "string") {
+   80 |     return "";
+   81 |   }
+   82 |   let result = text.trim();
+   83 |   result = reduceDashes(result);
+   84 |   result = stripMarkdown(result);
+   85 |   result = stripPrefixes(result);
+   86 |   result = stripFillerPhrases(result);
+   87 |   const hasCodeBlocks = /```/.test(result);
+   88 |   if (!hasCodeBlocks) {
+   89 |     result = limitSentences(result, maxSentences);
+   90 |     result = limitWords(result, maxWords);
+   91 |   }
+   92 |   result = result.trim();
+   93 |   return result;
+   94 | }
+   95 | function stripMarkdown(text) {
+   96 |   const codeBlocks = [];
+   97 |   let result = text;
+   98 |   result = result.replace(/```[\s\S]*?```/g, (match) => {
+   99 |     codeBlocks.push(match);
+  100 |     return `__CODE_BLOCK_${codeBlocks.length - 1}__`;
+  101 |   });
+  102 |   result = result.replace(/^#{1,6}\s+/gm, "");
+  103 |   result = result.replace(/\*\*([^*]+)\*\*/g, "$1");
+  104 |   result = result.replace(/__([^_]+)__/g, "$1");
+  105 |   result = result.replace(/\*([^*]+)\*/g, "$1");
+  106 |   result = result.replace(/_([^_]+)_/g, "$1");
+  107 |   result = result.replace(/`([^`]+)`/g, "$1");
+  108 |   result = result.replace(/^[\s]*[-*•]\s+/gm, "");
+  109 |   result = result.replace(/^[\s]*\d+\.\s+/gm, "");
+  110 |   result = result.replace(/^>\s+/gm, "");
+  111 |   result = result.replace(/^[-*_]{3,}$/gm, "");
+  112 |   result = result.replace(/\[([^\]]+)\]\([^)]+\)/g, "$1");
+  113 |   result = result.replace(/\n+/g, " ");
+  114 |   result = result.replace(/\s+/g, " ");
+  115 |   codeBlocks.forEach((block, index) => {
+  116 |     result = result.replace(`__CODE_BLOCK_${index}__`, `
+  117 | ${block}
+  118 | `);
+  119 |   });
+  120 |   return result.trim();
+  121 | }
+  122 | function stripFillerPhrases(text) {
+  123 |   let result = text;
+  124 |   for (const phrase of FILLER_PHRASES) {
+  125 |     const regex = new RegExp(`[.!?]?\\s*${phrase}[^.!?]*[.!?]?\\s*$`, "i");
+  126 |     result = result.replace(regex, ".");
+  127 |   }
+  128 |   result = result.replace(/\.+$/, ".");
+  129 |   result = result.replace(/\s+\.$/, ".");
+  130 |   return result.trim();
+  131 | }
+  132 | function limitSentences(text, maxSentences) {
+  133 |   const sentences = text.match(/[^.!?]+[.!?]+/g) || [text];
+  134 |   if (sentences.length <= maxSentences) {
+  135 |     return text;
+  136 |   }
+  137 |   return sentences.slice(0, maxSentences).join(" ").trim();
+  138 | }
+  139 | function limitWords(text, maxWords) {
+  140 |   const words = text.split(/\s+/);
+  141 |   if (words.length <= maxWords) {
+  142 |     return text;
+  143 |   }
+  144 |   let result = words.slice(0, maxWords).join(" ");
+  145 |   const lastPunctuation = result.search(/[.!?][^.!?]*$/);
+  146 |   if (lastPunctuation > result.length * 0.6) {
+  147 |     result = result.substring(0, lastPunctuation + 1);
+  148 |   } else {
+  149 |     result = result.replace(/[,;:]?\s*$/, "...");
+  150 |   }
+  151 |   return result.trim();
+  152 | }
+  153 | function validateResponse(text, maxSentences = 3, maxWords = 60) {
+  154 |   const issues = [];
+  155 |   if (/[#*_`]/.test(text)) {
+  156 |     issues.push("Contains markdown");
+  157 |   }
+  158 |   const sentences = text.match(/[^.!?]+[.!?]+/g) || [text];
+  159 |   if (sentences.length > maxSentences) {
+  160 |     issues.push(`Too many sentences (${sentences.length}/${maxSentences})`);
+  161 |   }
+  162 |   const words = text.split(/\s+/);
+  163 |   if (words.length > maxWords) {
+  164 |     issues.push(`Too many words (${words.length}/${maxWords})`);
+  165 |   }
+  166 |   return {
+  167 |     valid: issues.length === 0,
+  168 |     issues
+  169 |   };
+  170 | }
+  171 | function stripPrefixes(text) {
+  172 |   let result = text;
+  173 |   for (const prefix of PREFIXES) {
+  174 |     if (result.toLowerCase().startsWith(prefix.toLowerCase())) {
+  175 |       result = result.substring(prefix.length).trim();
+  176 |     }
+  177 |   }
+  178 |   result = result.replace(/^Refined \([^)]+\):\s*/i, "");
+  179 |   return result.trim();
+  180 | }
+  181 | // Annotate the CommonJS export names for ESM import in node:
+  182 | 0 && (module.exports = {
+  183 |   clampResponse,
+  184 |   reduceDashes,
+  185 |   reduceDashesInChunk,
+  186 |   validateResponse
+  187 | });
+  188 | //# sourceMappingURL=postProcessor.js.map
+

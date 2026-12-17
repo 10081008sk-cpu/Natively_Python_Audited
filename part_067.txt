@@ -1,0 +1,1864 @@
+===== FILE: dist-electron/electron/update/ReleaseNotesManager.js | total lines: 152 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/update/ReleaseNotesManager.ts
+   20 | var ReleaseNotesManager_exports = {};
+   21 | __export(ReleaseNotesManager_exports, {
+   22 |   ReleaseNotesManager: () => ReleaseNotesManager
+   23 | });
+   24 | module.exports = __toCommonJS(ReleaseNotesManager_exports);
+   25 | var import_electron = require("electron");
+   26 | var ReleaseNotesManager = class _ReleaseNotesManager {
+   27 |   static instance;
+   28 |   cachedNotes = null;
+   29 |   repoOwner = "evinjohnn";
+   30 |   repoName = "natively-cluely-ai-assistant";
+   31 |   constructor() {
+   32 |   }
+   33 |   static getInstance() {
+   34 |     if (!_ReleaseNotesManager.instance) {
+   35 |       _ReleaseNotesManager.instance = new _ReleaseNotesManager();
+   36 |     }
+   37 |     return _ReleaseNotesManager.instance;
+   38 |   }
+   39 |   async fetchReleaseNotes(version, forceRefresh = false) {
+   40 |     if (!forceRefresh && this.cachedNotes && this.cachedNotes.version === version) {
+   41 |       console.log("[ReleaseNotesManager] Returning cached release notes for", version);
+   42 |       return this.cachedNotes;
+   43 |     }
+   44 |     console.log(`[ReleaseNotesManager] Fetching release notes for ${version}...`);
+   45 |     try {
+   46 |       let url = "";
+   47 |       if (version === "latest") {
+   48 |         url = `https://api.github.com/repos/${this.repoOwner}/${this.repoName}/releases/latest`;
+   49 |       } else {
+   50 |         const tag = version.startsWith("v") ? version : `v${version}`;
+   51 |         url = `https://api.github.com/repos/${this.repoOwner}/${this.repoName}/releases/tags/${tag}`;
+   52 |       }
+   53 |       const response = await this.makeRequest(url);
+   54 |       if (!response) {
+   55 |         console.warn("[ReleaseNotesManager] Failed to fetch release notes from API.");
+   56 |         return null;
+   57 |       }
+   58 |       const data = JSON.parse(response);
+   59 |       const body = data.body || "";
+   60 |       const htmlUrl = data.html_url || "";
+   61 |       const tagName = data.tag_name || version;
+   62 |       const parsed = this.parseReleaseNotes(body, tagName, htmlUrl);
+   63 |       this.cachedNotes = parsed;
+   64 |       return parsed;
+   65 |     } catch (error) {
+   66 |       console.error("[ReleaseNotesManager] Error fetching release notes:", error);
+   67 |       return null;
+   68 |     }
+   69 |   }
+   70 |   parseReleaseNotes(body, version, url) {
+   71 |     console.log(`[ReleaseNotesManager] Parsing body for ${version}. Length: ${body.length}`);
+   72 |     const allowedHeaders = ["Summary", "What's New", "Improvements", "Fixes", "Technical"];
+   73 |     const bulletSections = ["What's New", "Improvements", "Fixes", "Technical"];
+   74 |     const sections = [];
+   75 |     let summary = "";
+   76 |     const normalizedBody = body.replace(/\r\n/g, "\n");
+   77 |     const rawSections = normalizedBody.split(/^## /m);
+   78 |     for (const raw of rawSections) {
+   79 |       const sectionText = raw.trim();
+   80 |       if (!sectionText) continue;
+   81 |       const lines = sectionText.split("\n");
+   82 |       const title = lines[0].trim();
+   83 |       if (!allowedHeaders.includes(title)) {
+   84 |         continue;
+   85 |       }
+   86 |       const contentLines = lines.slice(1);
+   87 |       const content = contentLines.join("\n").trim();
+   88 |       if (title === "Summary") {
+   89 |         summary = content.replace(/\n/g, " ").trim();
+   90 |         console.log(`[ReleaseNotesManager] Found Summary: "${summary.substring(0, 50)}..."`);
+   91 |       } else if (bulletSections.includes(title)) {
+   92 |         const items = [];
+   93 |         for (const line of contentLines) {
+   94 |           const trimmedLine = line.trim();
+   95 |           if (trimmedLine.startsWith("- ") || trimmedLine.startsWith("* ")) {
+   96 |             items.push(trimmedLine.substring(2).trim());
+   97 |           }
+   98 |         }
+   99 |         if (items.length > 0) {
+  100 |           sections.push({ title, items });
+  101 |           console.log(`[ReleaseNotesManager] Found Section: "${title}" (${items.length} items)`);
+  102 |         } else {
+  103 |           console.warn(`[ReleaseNotesManager] Section "${title}" found but no valid bullet points extracted.`);
+  104 |         }
+  105 |       }
+  106 |     }
+  107 |     return {
+  108 |       version,
+  109 |       summary,
+  110 |       sections,
+  111 |       fullBody: body,
+  112 |       // Keep raw body for reference/logging
+  113 |       url
+  114 |     };
+  115 |   }
+  116 |   makeRequest(url) {
+  117 |     return new Promise((resolve) => {
+  118 |       const request = import_electron.net.request(url);
+  119 |       request.on("response", (response) => {
+  120 |         if (response.statusCode !== 200) {
+  121 |           console.warn(`[ReleaseNotesManager] HTTP ${response.statusCode} for ${url}`);
+  122 |           resolve(null);
+  123 |           return;
+  124 |         }
+  125 |         let data = "";
+  126 |         response.on("data", (chunk) => {
+  127 |           data += chunk.toString();
+  128 |         });
+  129 |         response.on("end", () => {
+  130 |           resolve(data);
+  131 |         });
+  132 |         response.on("error", (err) => {
+  133 |           console.error("[ReleaseNotesManager] Stream error:", err);
+  134 |           resolve(null);
+  135 |         });
+  136 |       });
+  137 |       request.on("error", (err) => {
+  138 |         console.error("[ReleaseNotesManager] Request error:", err);
+  139 |         resolve(null);
+  140 |       });
+  141 |       request.end();
+  142 |     });
+  143 |   }
+  144 |   getCachedNotes() {
+  145 |     return this.cachedNotes;
+  146 |   }
+  147 | };
+  148 | // Annotate the CommonJS export names for ESM import in node:
+  149 | 0 && (module.exports = {
+  150 |   ReleaseNotesManager
+  151 | });
+  152 | //# sourceMappingURL=ReleaseNotesManager.js.map
+
+===== FILE: dist-electron/electron/utils/curlUtils.js | total lines: 770 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __commonJS = (cb, mod) => function __require() {
+    8 |   return mod || (0, cb[__getOwnPropNames(cb)[0]])((mod = { exports: {} }).exports, mod), mod.exports;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // node_modules/minimist/index.js
+   33 | var require_minimist = __commonJS({
+   34 |   "node_modules/minimist/index.js"(exports2, module2) {
+   35 |     "use strict";
+   36 |     function hasKey(obj, keys) {
+   37 |       var o = obj;
+   38 |       keys.slice(0, -1).forEach(function(key2) {
+   39 |         o = o[key2] || {};
+   40 |       });
+   41 |       var key = keys[keys.length - 1];
+   42 |       return key in o;
+   43 |     }
+   44 |     function isNumber(x) {
+   45 |       if (typeof x === "number") {
+   46 |         return true;
+   47 |       }
+   48 |       if (/^0x[0-9a-f]+$/i.test(x)) {
+   49 |         return true;
+   50 |       }
+   51 |       return /^[-+]?(?:\d+(?:\.\d*)?|\.\d+)(e[-+]?\d+)?$/.test(x);
+   52 |     }
+   53 |     function isConstructorOrProto(obj, key) {
+   54 |       return key === "constructor" && typeof obj[key] === "function" || key === "__proto__";
+   55 |     }
+   56 |     module2.exports = function(args, opts) {
+   57 |       if (!opts) {
+   58 |         opts = {};
+   59 |       }
+   60 |       var flags = {
+   61 |         bools: {},
+   62 |         strings: {},
+   63 |         unknownFn: null
+   64 |       };
+   65 |       if (typeof opts.unknown === "function") {
+   66 |         flags.unknownFn = opts.unknown;
+   67 |       }
+   68 |       if (typeof opts.boolean === "boolean" && opts.boolean) {
+   69 |         flags.allBools = true;
+   70 |       } else {
+   71 |         [].concat(opts.boolean).filter(Boolean).forEach(function(key2) {
+   72 |           flags.bools[key2] = true;
+   73 |         });
+   74 |       }
+   75 |       var aliases = {};
+   76 |       function aliasIsBoolean(key2) {
+   77 |         return aliases[key2].some(function(x) {
+   78 |           return flags.bools[x];
+   79 |         });
+   80 |       }
+   81 |       Object.keys(opts.alias || {}).forEach(function(key2) {
+   82 |         aliases[key2] = [].concat(opts.alias[key2]);
+   83 |         aliases[key2].forEach(function(x) {
+   84 |           aliases[x] = [key2].concat(aliases[key2].filter(function(y) {
+   85 |             return x !== y;
+   86 |           }));
+   87 |         });
+   88 |       });
+   89 |       [].concat(opts.string).filter(Boolean).forEach(function(key2) {
+   90 |         flags.strings[key2] = true;
+   91 |         if (aliases[key2]) {
+   92 |           [].concat(aliases[key2]).forEach(function(k) {
+   93 |             flags.strings[k] = true;
+   94 |           });
+   95 |         }
+   96 |       });
+   97 |       var defaults = opts.default || {};
+   98 |       var argv = { _: [] };
+   99 |       function argDefined(key2, arg2) {
+  100 |         return flags.allBools && /^--[^=]+$/.test(arg2) || flags.strings[key2] || flags.bools[key2] || aliases[key2];
+  101 |       }
+  102 |       function setKey(obj, keys, value2) {
+  103 |         var o = obj;
+  104 |         for (var i2 = 0; i2 < keys.length - 1; i2++) {
+  105 |           var key2 = keys[i2];
+  106 |           if (isConstructorOrProto(o, key2)) {
+  107 |             return;
+  108 |           }
+  109 |           if (o[key2] === void 0) {
+  110 |             o[key2] = {};
+  111 |           }
+  112 |           if (o[key2] === Object.prototype || o[key2] === Number.prototype || o[key2] === String.prototype) {
+  113 |             o[key2] = {};
+  114 |           }
+  115 |           if (o[key2] === Array.prototype) {
+  116 |             o[key2] = [];
+  117 |           }
+  118 |           o = o[key2];
+  119 |         }
+  120 |         var lastKey = keys[keys.length - 1];
+  121 |         if (isConstructorOrProto(o, lastKey)) {
+  122 |           return;
+  123 |         }
+  124 |         if (o === Object.prototype || o === Number.prototype || o === String.prototype) {
+  125 |           o = {};
+  126 |         }
+  127 |         if (o === Array.prototype) {
+  128 |           o = [];
+  129 |         }
+  130 |         if (o[lastKey] === void 0 || flags.bools[lastKey] || typeof o[lastKey] === "boolean") {
+  131 |           o[lastKey] = value2;
+  132 |         } else if (Array.isArray(o[lastKey])) {
+  133 |           o[lastKey].push(value2);
+  134 |         } else {
+  135 |           o[lastKey] = [o[lastKey], value2];
+  136 |         }
+  137 |       }
+  138 |       function setArg(key2, val, arg2) {
+  139 |         if (arg2 && flags.unknownFn && !argDefined(key2, arg2)) {
+  140 |           if (flags.unknownFn(arg2) === false) {
+  141 |             return;
+  142 |           }
+  143 |         }
+  144 |         var value2 = !flags.strings[key2] && isNumber(val) ? Number(val) : val;
+  145 |         setKey(argv, key2.split("."), value2);
+  146 |         (aliases[key2] || []).forEach(function(x) {
+  147 |           setKey(argv, x.split("."), value2);
+  148 |         });
+  149 |       }
+  150 |       Object.keys(flags.bools).forEach(function(key2) {
+  151 |         setArg(key2, defaults[key2] === void 0 ? false : defaults[key2]);
+  152 |       });
+  153 |       var notFlags = [];
+  154 |       if (args.indexOf("--") !== -1) {
+  155 |         notFlags = args.slice(args.indexOf("--") + 1);
+  156 |         args = args.slice(0, args.indexOf("--"));
+  157 |       }
+  158 |       for (var i = 0; i < args.length; i++) {
+  159 |         var arg = args[i];
+  160 |         var key;
+  161 |         var next;
+  162 |         if (/^--.+=/.test(arg)) {
+  163 |           var m = arg.match(/^--([^=]+)=([\s\S]*)$/);
+  164 |           key = m[1];
+  165 |           var value = m[2];
+  166 |           if (flags.bools[key]) {
+  167 |             value = value !== "false";
+  168 |           }
+  169 |           setArg(key, value, arg);
+  170 |         } else if (/^--no-.+/.test(arg)) {
+  171 |           key = arg.match(/^--no-(.+)/)[1];
+  172 |           setArg(key, false, arg);
+  173 |         } else if (/^--.+/.test(arg)) {
+  174 |           key = arg.match(/^--(.+)/)[1];
+  175 |           next = args[i + 1];
+  176 |           if (next !== void 0 && !/^(-|--)[^-]/.test(next) && !flags.bools[key] && !flags.allBools && (aliases[key] ? !aliasIsBoolean(key) : true)) {
+  177 |             setArg(key, next, arg);
+  178 |             i += 1;
+  179 |           } else if (/^(true|false)$/.test(next)) {
+  180 |             setArg(key, next === "true", arg);
+  181 |             i += 1;
+  182 |           } else {
+  183 |             setArg(key, flags.strings[key] ? "" : true, arg);
+  184 |           }
+  185 |         } else if (/^-[^-]+/.test(arg)) {
+  186 |           var letters = arg.slice(1, -1).split("");
+  187 |           var broken = false;
+  188 |           for (var j = 0; j < letters.length; j++) {
+  189 |             next = arg.slice(j + 2);
+  190 |             if (next === "-") {
+  191 |               setArg(letters[j], next, arg);
+  192 |               continue;
+  193 |             }
+  194 |             if (/[A-Za-z]/.test(letters[j]) && next[0] === "=") {
+  195 |               setArg(letters[j], next.slice(1), arg);
+  196 |               broken = true;
+  197 |               break;
+  198 |             }
+  199 |             if (/[A-Za-z]/.test(letters[j]) && /-?\d+(\.\d*)?(e-?\d+)?$/.test(next)) {
+  200 |               setArg(letters[j], next, arg);
+  201 |               broken = true;
+  202 |               break;
+  203 |             }
+  204 |             if (letters[j + 1] && letters[j + 1].match(/\W/)) {
+  205 |               setArg(letters[j], arg.slice(j + 2), arg);
+  206 |               broken = true;
+  207 |               break;
+  208 |             } else {
+  209 |               setArg(letters[j], flags.strings[letters[j]] ? "" : true, arg);
+  210 |             }
+  211 |           }
+  212 |           key = arg.slice(-1)[0];
+  213 |           if (!broken && key !== "-") {
+  214 |             if (args[i + 1] && !/^(-|--)[^-]/.test(args[i + 1]) && !flags.bools[key] && (aliases[key] ? !aliasIsBoolean(key) : true)) {
+  215 |               setArg(key, args[i + 1], arg);
+  216 |               i += 1;
+  217 |             } else if (args[i + 1] && /^(true|false)$/.test(args[i + 1])) {
+  218 |               setArg(key, args[i + 1] === "true", arg);
+  219 |               i += 1;
+  220 |             } else {
+  221 |               setArg(key, flags.strings[key] ? "" : true, arg);
+  222 |             }
+  223 |           }
+  224 |         } else {
+  225 |           if (!flags.unknownFn || flags.unknownFn(arg) !== false) {
+  226 |             argv._.push(flags.strings._ || !isNumber(arg) ? arg : Number(arg));
+  227 |           }
+  228 |           if (opts.stopEarly) {
+  229 |             argv._.push.apply(argv._, args.slice(i + 1));
+  230 |             break;
+  231 |           }
+  232 |         }
+  233 |       }
+  234 |       Object.keys(defaults).forEach(function(k) {
+  235 |         if (!hasKey(argv, k.split("."))) {
+  236 |           setKey(argv, k.split("."), defaults[k]);
+  237 |           (aliases[k] || []).forEach(function(x) {
+  238 |             setKey(argv, x.split("."), defaults[k]);
+  239 |           });
+  240 |         }
+  241 |       });
+  242 |       if (opts["--"]) {
+  243 |         argv["--"] = notFlags.slice();
+  244 |       } else {
+  245 |         notFlags.forEach(function(k) {
+  246 |           argv._.push(k);
+  247 |         });
+  248 |       }
+  249 |       return argv;
+  250 |     };
+  251 |   }
+  252 | });
+  253 | 
+  254 | // node_modules/@bany/curl-to-json/src/convertor.js
+  255 | var require_convertor = __commonJS({
+  256 |   "node_modules/@bany/curl-to-json/src/convertor.js"(exports2, module2) {
+  257 |     function parseField(s) {
+  258 |       return s.split(/:(.+)/).map((element) => element.trim());
+  259 |     }
+  260 |     function parseFieldWithEqual(s) {
+  261 |       return s.split(/=(.+)/);
+  262 |     }
+  263 |     function pareString(s, pareCallBack = parseField) {
+  264 |       let result = {};
+  265 |       var field = pareCallBack(s);
+  266 |       result[field[0]] = field[1];
+  267 |       return result;
+  268 |     }
+  269 |     function parseParamsField(s) {
+  270 |       if (s === "") return null;
+  271 |       let object = {};
+  272 |       const allParamsArr = s.split(/&/);
+  273 |       allParamsArr.forEach((element) => {
+  274 |         const field = element.split(/=/);
+  275 |         object[field[0]] = field[1];
+  276 |       });
+  277 |       return object;
+  278 |     }
+  279 |     module2.exports = {
+  280 |       header: (data) => {
+  281 |         let ouput = {};
+  282 |         if (typeof data === "string") {
+  283 |           ouput = pareString(data);
+  284 |         } else {
+  285 |           data.forEach((element) => {
+  286 |             ouput = {
+  287 |               ...ouput,
+  288 |               ...pareString(element, parseField)
+  289 |             };
+  290 |           });
+  291 |           return ouput;
+  292 |         }
+  293 |         return ouput;
+  294 |       },
+  295 |       /**
+  296 |        * Normalize -F/--form output.
+  297 |        * minimist returns string for a single occurrence and array for multiple.
+  298 |        */
+  299 |       form: (data) => {
+  300 |         if (data == null) return data;
+  301 |         if (typeof data === "string") return [data];
+  302 |         return data;
+  303 |       },
+  304 |       body: (data) => {
+  305 |         if (typeof data === "string") {
+  306 |           try {
+  307 |             return JSON.parse(data);
+  308 |           } catch {
+  309 |             try {
+  310 |               return parseParamsField(data);
+  311 |             } catch {
+  312 |               return data;
+  313 |             }
+  314 |           }
+  315 |         } else {
+  316 |           let ouput = {};
+  317 |           data.forEach((element) => {
+  318 |             ouput = {
+  319 |               ...ouput,
+  320 |               ...pareString(element, parseFieldWithEqual)
+  321 |             };
+  322 |           });
+  323 |           return ouput;
+  324 |         }
+  325 |       },
+  326 |       parseParamsField
+  327 |     };
+  328 |   }
+  329 | });
+  330 | 
+  331 | // node_modules/@bany/curl-to-json/src/option.js
+  332 | var require_option = __commonJS({
+  333 |   "node_modules/@bany/curl-to-json/src/option.js"(exports2, module2) {
+  334 |     var convertor = require_convertor();
+  335 |     module2.exports = [
+  336 |       {
+  337 |         name: "url",
+  338 |         alias: ["url", "curl"],
+  339 |         description: "Url request",
+  340 |         convertor: null
+  341 |       },
+  342 |       {
+  343 |         name: "cookie",
+  344 |         alias: ["b", "cookie"],
+  345 |         description: "<name=data> Supply cookie with request. If no =, then specifies the cookie file to use (see -c).",
+  346 |         convertor: null
+  347 |       },
+  348 |       {
+  349 |         name: "cookie-jar",
+  350 |         alias: ["c", "cookie-jar"],
+  351 |         description: "<file name> File to save response cookies to.",
+  352 |         convertor: null
+  353 |       },
+  354 |       {
+  355 |         name: "data",
+  356 |         alias: ["d", "data", "data-raw", "data-urlencode", "data-binary"],
+  357 |         description: "<data> Send specified data in POST request. Details provided below.",
+  358 |         convertor: convertor.body
+  359 |       },
+  360 |       /*-f, --fail Fail silently (don't output HTML error form if returned).*/
+  361 |       {
+  362 |         name: "fail",
+  363 |         alias: ["f", "fail"],
+  364 |         description: "Fail silently (don't output HTML error form if returned).",
+  365 |         convertor: null
+  366 |       },
+  367 |       // -F, --form <name=content> Submit form data.
+  368 |       {
+  369 |         name: "form",
+  370 |         alias: ["F", "form"],
+  371 |         description: "<name=content> Submit form data.",
+  372 |         convertor: convertor.form
+  373 |       },
+  374 |       // -H, --header <header> Headers to supply with request.
+  375 |       {
+  376 |         name: "header",
+  377 |         alias: ["H", "header"],
+  378 |         description: "<header> Headers to supply with request.",
+  379 |         convertor: convertor.header
+  380 |       },
+  381 |       // -i, --include Include HTTP headers in the output.
+  382 |       {
+  383 |         name: "include",
+  384 |         alias: ["i", "include"],
+  385 |         description: "Include HTTP headers in the output.",
+  386 |         convertor: null
+  387 |       },
+  388 |       // -I, --head Fetch headers only.
+  389 |       {
+  390 |         name: "head",
+  391 |         alias: ["I", "head"],
+  392 |         description: "Fetch headers only.",
+  393 |         convertor: null
+  394 |       },
+  395 |       // -k, --insecure Allow insecure connections to succeed.
+  396 |       {
+  397 |         name: "insecure",
+  398 |         alias: ["k", "insecure"],
+  399 |         description: "Allow insecure connections to succeed.",
+  400 |         convertor: null
+  401 |       },
+  402 |       // -L, --location Follow redirects.
+  403 |       {
+  404 |         name: "location",
+  405 |         alias: ["L", "location"],
+  406 |         description: "v",
+  407 |         convertor: null
+  408 |       },
+  409 |       // -o, --output <file> Write output to . Can use --create-dirs in conjunction with this to create any directories specified in the -o path.
+  410 |       {
+  411 |         name: "output",
+  412 |         alias: ["o", "output"],
+  413 |         description: "<file> Write output to . Can use --create-dirs in conjunction with this to create any directories specified in the -o path.",
+  414 |         convertor: null
+  415 |       },
+  416 |       // -O, --remote-name Write output to file named like the remote file (only writes to current directory).
+  417 |       {
+  418 |         name: "remote-name",
+  419 |         alias: ["remote-name", "O"],
+  420 |         description: "Write output to file named like the remote file (only writes to current directory).",
+  421 |         convertor: null
+  422 |       },
+  423 |       // -s, --silent Silent (quiet) mode. Use with -S to force it to show errors.
+  424 |       {
+  425 |         name: "silent",
+  426 |         alias: ["s", "silent"],
+  427 |         description: "Silent (quiet) mode. Use with -S to force it to show errors.",
+  428 |         convertor: null
+  429 |       },
+  430 |       // -v, --verbose Provide more information (useful for debugging).
+  431 |       {
+  432 |         name: "verbose",
+  433 |         alias: ["v", "verbose"],
+  434 |         description: "Provide more information (useful for debugging).",
+  435 |         convertor: null
+  436 |       },
+  437 |       // -w, --write-out <format> Make curl display information on stdout after a completed transfer. See man page for more details on available variables. Convenient way to force curl to append a newline to output: -w "\n" (can add to ~/.curlrc).
+  438 |       {
+  439 |         name: "write-out",
+  440 |         alias: ["write-out", "w"],
+  441 |         description: '<format> Make curl display information on stdout after a completed transfer. See man page for more details on available variables. Convenient way to force curl to append a newline to output: -w "\n" (can add to ~/.curlrc).',
+  442 |         convertor: null
+  443 |       },
+  444 |       // -X, --request The request method to use.
+  445 |       {
+  446 |         name: "method",
+  447 |         alias: ["X", "request"],
+  448 |         description: "The request method to use.",
+  449 |         convertor: null
+  450 |       },
+  451 |       // -A, --user-agent <name>
+  452 |       {
+  453 |         name: "user-agent",
+  454 |         alias: ["A", "user-agent"],
+  455 |         description: "Specify the User-Agent send to the HTTP server.",
+  456 |         convertor: null
+  457 |       },
+  458 |       // -e, --referer <URL>
+  459 |       {
+  460 |         name: "referer",
+  461 |         alias: ["e", "referer"],
+  462 |         description: 'Sends the "Referrer Page" information to the HTTP server.',
+  463 |         convertor: null
+  464 |       },
+  465 |       // -u, --user username[:password]
+  466 |       {
+  467 |         name: "user",
+  468 |         alias: ["u", "user"],
+  469 |         description: 'Sends the "Authorization Basic" header to the HTTP server.',
+  470 |         convertor: null
+  471 |       }
+  472 |     ];
+  473 |   }
+  474 | });
+  475 | 
+  476 | // node_modules/@bany/curl-to-json/src/matcher.js
+  477 | var require_matcher = __commonJS({
+  478 |   "node_modules/@bany/curl-to-json/src/matcher.js"(exports2, module2) {
+  479 |     module2.exports = {
+  480 |       matchArgv: function(s) {
+  481 |         return s.replace(/\\\n/g, " ").match(/"([^"\\]*(?:\\.[^"\\]*)*)"|'([^'\\]*(?:\\.[^'\\]*)*)'|[^\s]+/g).map((s2) => {
+  482 |           if (s2.startsWith(`'`) && s2.endsWith(`'`) || s2.startsWith(`"`) && s2.endsWith(`"`)) {
+  483 |             return s2.substring(1, s2.length - 1);
+  484 |           } else {
+  485 |             return s2;
+  486 |           }
+  487 |         });
+  488 |       }
+  489 |     };
+  490 |   }
+  491 | });
+  492 | 
+  493 | // node_modules/@bany/curl-to-json/src/pare-json.js
+  494 | var require_pare_json = __commonJS({
+  495 |   "node_modules/@bany/curl-to-json/src/pare-json.js"(exports2, module2) {
+  496 |     var minimistParser = require_minimist();
+  497 |     var convertor = require_convertor();
+  498 |     var options = require_option();
+  499 |     var matcher = require_matcher();
+  500 |     module2.exports = exports2.default = function(data) {
+  501 |       if (typeof data === "string" || data instanceof String) {
+  502 |         data = matcher.matchArgv(data);
+  503 |       }
+  504 |       const argv = minimistParser(data, {
+  505 |         boolean: [
+  506 |           "f",
+  507 |           "fail",
+  508 |           "i",
+  509 |           "include",
+  510 |           "I",
+  511 |           "head",
+  512 |           "k",
+  513 |           "insecure",
+  514 |           "L",
+  515 |           "location",
+  516 |           "O",
+  517 |           "remote-name",
+  518 |           "s",
+  519 |           "silent",
+  520 |           "v",
+  521 |           "verbose"
+  522 |         ]
+  523 |       });
+  524 |       let result = {};
+  525 |       if (argv._[1]) {
+  526 |         result.url = argv._[1].replace(/'/g, "");
+  527 |       }
+  528 |       options.forEach((element) => {
+  529 |         let alias = element.alias;
+  530 |         let value = alias.map((element2) => argv[element2]).filter((element2) => element2)[0];
+  531 |         if (value) {
+  532 |           if (element.convertor) {
+  533 |             result[element.name] = element.convertor(value);
+  534 |           } else {
+  535 |             result[element.name] = value;
+  536 |           }
+  537 |         }
+  538 |       });
+  539 |       if (result.url) {
+  540 |         let url = new URL(result.url);
+  541 |         result.url = url.origin + url.pathname;
+  542 |         let params = new URLSearchParams(url.search);
+  543 |         if (Array.from(params).length) {
+  544 |           result.params = convertor.parseParamsField(params.toString());
+  545 |         }
+  546 |       }
+  547 |       if (!result.method) {
+  548 |         result.method = result.data || result.form ? "POST" : "GET";
+  549 |       }
+  550 |       return result;
+  551 |     };
+  552 |   }
+  553 | });
+  554 | 
+  555 | // electron/utils/curlUtils.ts
+  556 | var curlUtils_exports = {};
+  557 | __export(curlUtils_exports, {
+  558 |   deepVariableReplacer: () => deepVariableReplacer,
+  559 |   getByPath: () => getByPath,
+  560 |   imageMimeTypeFromPath: () => imageMimeTypeFromPath,
+  561 |   injectImageIntoMessages: () => injectImageIntoMessages,
+  562 |   validateCurl: () => validateCurl,
+  563 |   validateImagePath: () => validateImagePath,
+  564 |   validateUrlForSsrf: () => validateUrlForSsrf
+  565 | });
+  566 | module.exports = __toCommonJS(curlUtils_exports);
+  567 | var import_curl_to_json = __toESM(require_pare_json());
+  568 | var import_node_fs = __toESM(require("node:fs"));
+  569 | var import_node_path = __toESM(require("node:path"));
+  570 | var validateCurl = (curl) => {
+  571 |   if (!curl || !curl.trim()) {
+  572 |     return { isValid: false, message: "Command cannot be empty." };
+  573 |   }
+  574 |   if (!curl.trim().toLowerCase().startsWith("curl")) {
+  575 |     return { isValid: false, message: "Command must start with 'curl'." };
+  576 |   }
+  577 |   try {
+  578 |     const json = (0, import_curl_to_json.default)(curl);
+  579 |     if (!curl.includes("{{TEXT}}")) {
+  580 |       return {
+  581 |         isValid: false,
+  582 |         message: "Your cURL must contain {{TEXT}} placeholder for the prompt."
+  583 |       };
+  584 |     }
+  585 |     return { isValid: true, json };
+  586 |   } catch (error) {
+  587 |     return { isValid: false, message: "Invalid cURL syntax." };
+  588 |   }
+  589 | };
+  590 | function deepVariableReplacer(node, variables) {
+  591 |   if (typeof node === "string") {
+  592 |     let result = node;
+  593 |     for (const [key, value] of Object.entries(variables)) {
+  594 |       result = result.replace(new RegExp(`\\{\\{${key}\\}\\}`, "g"), value);
+  595 |     }
+  596 |     return result;
+  597 |   }
+  598 |   if (Array.isArray(node)) {
+  599 |     return node.map((item) => deepVariableReplacer(item, variables));
+  600 |   }
+  601 |   if (node && typeof node === "object") {
+  602 |     const newNode = {};
+  603 |     for (const key in node) {
+  604 |       newNode[key] = deepVariableReplacer(node[key], variables);
+  605 |     }
+  606 |     return newNode;
+  607 |   }
+  608 |   return node;
+  609 | }
+  610 | function imageMimeTypeFromPath(filePath) {
+  611 |   const basename = filePath.split(/[/\\]/).pop() ?? "";
+  612 |   const dotIdx = basename.lastIndexOf(".");
+  613 |   const ext = dotIdx !== -1 ? basename.slice(dotIdx + 1).toLowerCase() : "";
+  614 |   const map = {
+  615 |     jpg: "image/jpeg",
+  616 |     jpeg: "image/jpeg",
+  617 |     png: "image/png",
+  618 |     gif: "image/gif",
+  619 |     webp: "image/webp"
+  620 |   };
+  621 |   return map[ext] ?? "image/png";
+  622 | }
+  623 | function injectImageIntoMessages(body, base64Image, imagePath) {
+  624 |   if (!base64Image || !Array.isArray(body?.messages)) return body;
+  625 |   const messages = body.messages.slice();
+  626 |   let lastUserIdx = -1;
+  627 |   for (let i = messages.length - 1; i >= 0; i--) {
+  628 |     if (messages[i]?.role === "user") {
+  629 |       lastUserIdx = i;
+  630 |       break;
+  631 |     }
+  632 |   }
+  633 |   if (lastUserIdx === -1) return body;
+  634 |   const lastUser = messages[lastUserIdx];
+  635 |   const mimeType = imageMimeTypeFromPath(imagePath);
+  636 |   const imageUrl = `data:${mimeType};base64,${base64Image}`;
+  637 |   if (Array.isArray(lastUser.content)) {
+  638 |     const alreadyHasImage = lastUser.content.some(
+  639 |       (part) => part?.type === "image_url"
+  640 |     );
+  641 |     if (alreadyHasImage) return body;
+  642 |     messages[lastUserIdx] = {
+  643 |       ...lastUser,
+  644 |       content: [
+  645 |         ...lastUser.content,
+  646 |         { type: "image_url", image_url: { url: imageUrl } }
+  647 |       ]
+  648 |     };
+  649 |   } else if (typeof lastUser.content === "string") {
+  650 |     messages[lastUserIdx] = {
+  651 |       ...lastUser,
+  652 |       content: [
+  653 |         { type: "text", text: lastUser.content },
+  654 |         { type: "image_url", image_url: { url: imageUrl } }
+  655 |       ]
+  656 |     };
+  657 |   }
+  658 |   return { ...body, messages };
+  659 | }
+  660 | function validateUrlForSsrf(urlString) {
+  661 |   if (!urlString || typeof urlString !== "string") {
+  662 |     return { isValid: false, reason: "URL must be a non-empty string" };
+  663 |   }
+  664 |   if (urlString.startsWith("//")) {
+  665 |     return { isValid: false, reason: "Protocol-relative URLs are not allowed" };
+  666 |   }
+  667 |   if (urlString.toLowerCase().startsWith("data:")) {
+  668 |     return { isValid: false, reason: "Data URLs are not allowed" };
+  669 |   }
+  670 |   if (urlString.toLowerCase().startsWith("file:")) {
+  671 |     return { isValid: false, reason: "File URLs are not allowed" };
+  672 |   }
+  673 |   if (urlString.toLowerCase().startsWith("javascript:")) {
+  674 |     return { isValid: false, reason: "JavaScript URLs are not allowed" };
+  675 |   }
+  676 |   let url;
+  677 |   try {
+  678 |     url = new URL(urlString);
+  679 |   } catch (e) {
+  680 |     return { isValid: false, reason: "Invalid URL format" };
+  681 |   }
+  682 |   const hostname = url.hostname.toLowerCase();
+  683 |   if (hostname === "localhost" || hostname === "127.0.0.1" || hostname === "::1" || hostname === "0.0.0.0") {
+  684 |     return { isValid: false, reason: "Loopback addresses are not allowed" };
+  685 |   }
+  686 |   if (hostname.startsWith("169.254.")) {
+  687 |     return { isValid: false, reason: "Link-local addresses are not allowed" };
+  688 |   }
+  689 |   if (hostname.startsWith("10.")) {
+  690 |     return { isValid: false, reason: "Private network (10.x.x.x) is not allowed" };
+  691 |   }
+  692 |   if (hostname.startsWith("172.")) {
+  693 |     const secondOctet = parseInt(hostname.split(".")[1], 10);
+  694 |     if (secondOctet >= 16 && secondOctet <= 31) {
+  695 |       return { isValid: false, reason: "Private network (172.16-31.x.x) is not allowed" };
+  696 |     }
+  697 |   }
+  698 |   if (hostname.startsWith("192.168.")) {
+  699 |     return { isValid: false, reason: "Private network (192.168.x.x) is not allowed" };
+  700 |   }
+  701 |   if (urlString.includes("/../") || urlString.includes("/..\\")) {
+  702 |     return { isValid: false, reason: "Path traversal sequences are not allowed" };
+  703 |   }
+  704 |   if (url.protocol !== "https:" && !hostname.startsWith("127.")) {
+  705 |     return { isValid: false, reason: "Only HTTPS URLs are allowed (except localhost)" };
+  706 |   }
+  707 |   return { isValid: true };
+  708 | }
+  709 | function validateImagePath(imagePath, userDataPath) {
+  710 |   if (!imagePath || typeof imagePath !== "string") {
+  711 |     return { isValid: false, reason: "Image path must be a non-empty string" };
+  712 |   }
+  713 |   const normalizedPath = imagePath.replace(/\\/g, "/");
+  714 |   if (normalizedPath.includes("/../") || normalizedPath.includes("/..\\")) {
+  715 |     return { isValid: false, reason: "Path traversal sequences are not allowed" };
+  716 |   }
+  717 |   if (/^[A-Za-z]:\\/.test(imagePath)) {
+  718 |     return { isValid: false, reason: "Windows absolute paths are not allowed" };
+  719 |   }
+  720 |   const normalizedUserData = userDataPath.replace(/\\/g, "/");
+  721 |   const allowedRoots = [
+  722 |     normalizedUserData,
+  723 |     import_node_path.default.join(normalizedUserData, "screenshots").replace(/\\/g, "/"),
+  724 |     import_node_path.default.join(normalizedUserData, "extra_screenshots").replace(/\\/g, "/")
+  725 |   ].filter(Boolean);
+  726 |   let resolvedPath;
+  727 |   try {
+  728 |     resolvedPath = import_node_fs.default.realpathSync(imagePath);
+  729 |     resolvedPath = resolvedPath.replace(/\\/g, "/");
+  730 |   } catch {
+  731 |     resolvedPath = normalizedPath;
+  732 |   }
+  733 |   const normalizedUserDataWithSlash = normalizedUserData ? normalizedUserData.replace(/\/?$/, "/") : "";
+  734 |   const isAllowed = allowedRoots.some((allowedRoot) => {
+  735 |     const allowedWithSlash = allowedRoot.replace(/\/?$/, "/");
+  736 |     return resolvedPath.startsWith(allowedWithSlash) || resolvedPath === allowedRoot;
+  737 |   });
+  738 |   if (isAllowed) {
+  739 |     return { isValid: true };
+  740 |   }
+  741 |   const originalIsAllowed = allowedRoots.some((allowedRoot) => {
+  742 |     const allowedWithSlash = allowedRoot.replace(/\/?$/, "/");
+  743 |     return normalizedPath.startsWith(allowedWithSlash) || normalizedPath === allowedRoot;
+  744 |   });
+  745 |   if (originalIsAllowed) {
+  746 |     return { isValid: true };
+  747 |   }
+  748 |   if (normalizedPath.startsWith("/etc/") || normalizedPath.startsWith("/home/") || normalizedPath.startsWith("/var/") || normalizedPath.startsWith("/tmp/")) {
+  749 |     return { isValid: false, reason: "Paths outside app directory are not allowed" };
+  750 |   }
+  751 |   if (resolvedPath !== normalizedPath && !isAllowed) {
+  752 |     return { isValid: false, reason: "Symlink escape detected: path resolves outside allowed directory" };
+  753 |   }
+  754 |   return { isValid: false, reason: "Image path must be inside app directory or screenshots folder" };
+  755 | }
+  756 | function getByPath(obj, path2) {
+  757 |   if (!path2) return obj;
+  758 |   return path2.replace(/\[/g, ".").replace(/\]/g, "").split(".").reduce((o, k) => (o || {})[k], obj);
+  759 | }
+  760 | // Annotate the CommonJS export names for ESM import in node:
+  761 | 0 && (module.exports = {
+  762 |   deepVariableReplacer,
+  763 |   getByPath,
+  764 |   imageMimeTypeFromPath,
+  765 |   injectImageIntoMessages,
+  766 |   validateCurl,
+  767 |   validateImagePath,
+  768 |   validateUrlForSsrf
+  769 | });
+  770 | //# sourceMappingURL=curlUtils.js.map
+
+===== FILE: dist-electron/electron/utils/emailUtils.js | total lines: 113 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/utils/emailUtils.ts
+   20 | var emailUtils_exports = {};
+   21 | __export(emailUtils_exports, {
+   22 |   buildFollowUpEmailPromptInput: () => buildFollowUpEmailPromptInput,
+   23 |   buildGmailComposeUrl: () => buildGmailComposeUrl,
+   24 |   buildMailtoLink: () => buildMailtoLink,
+   25 |   copyToClipboard: () => copyToClipboard,
+   26 |   extractEmailsFromTranscript: () => extractEmailsFromTranscript,
+   27 |   extractRecipientName: () => extractRecipientName,
+   28 |   generateEmailSubject: () => generateEmailSubject
+   29 | });
+   30 | module.exports = __toCommonJS(emailUtils_exports);
+   31 | function extractEmailsFromTranscript(transcript) {
+   32 |   const emailRegex = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+   33 |   const emails = /* @__PURE__ */ new Set();
+   34 |   for (const entry of transcript) {
+   35 |     const matches = entry.text.match(emailRegex);
+   36 |     if (matches) {
+   37 |       matches.forEach((email) => emails.add(email.toLowerCase()));
+   38 |     }
+   39 |   }
+   40 |   return Array.from(emails);
+   41 | }
+   42 | function buildMailtoLink(to, subject, body) {
+   43 |   const params = new URLSearchParams();
+   44 |   params.set("subject", subject);
+   45 |   params.set("body", body);
+   46 |   const queryString = params.toString().replace(/\+/g, "%20");
+   47 |   return `mailto:${encodeURIComponent(to)}?${queryString}`;
+   48 | }
+   49 | function buildGmailComposeUrl(to, subject, body) {
+   50 |   const params = new URLSearchParams();
+   51 |   params.set("view", "cm");
+   52 |   params.set("fs", "1");
+   53 |   params.set("to", to);
+   54 |   params.set("su", subject);
+   55 |   params.set("body", body);
+   56 |   return `https://mail.google.com/mail/?${params.toString()}`;
+   57 | }
+   58 | function generateEmailSubject(meetingTitle, meetingType = "meeting") {
+   59 |   const cleanTitle = meetingTitle.replace(/["\*]/g, "").trim();
+   60 |   if (meetingType === "interview") {
+   61 |     return `Following up on our conversation - ${cleanTitle}`;
+   62 |   }
+   63 |   return `Following up - ${cleanTitle}`;
+   64 | }
+   65 | function buildFollowUpEmailPromptInput(input) {
+   66 |   const parts = [];
+   67 |   parts.push(`Meeting Type: ${input.meeting_type}`);
+   68 |   parts.push(`Title: ${input.title}`);
+   69 |   if (input.recipient_name) {
+   70 |     parts.push(`Recipient Name: ${input.recipient_name}`);
+   71 |   }
+   72 |   if (input.sender_name) {
+   73 |     parts.push(`Sender Name: ${input.sender_name}`);
+   74 |   }
+   75 |   if (input.summary) {
+   76 |     parts.push(`Summary: ${input.summary}`);
+   77 |   }
+   78 |   if (input.action_items && input.action_items.length > 0) {
+   79 |     parts.push(`Action Items:
+   80 | ${input.action_items.map((item) => `- ${item}`).join("\n")}`);
+   81 |   }
+   82 |   if (input.key_points && input.key_points.length > 0) {
+   83 |     parts.push(`Key Points:
+   84 | ${input.key_points.map((point) => `- ${point}`).join("\n")}`);
+   85 |   }
+   86 |   if (input.tone) {
+   87 |     parts.push(`Tone: ${input.tone}`);
+   88 |   }
+   89 |   return parts.join("\n\n");
+   90 | }
+   91 | function extractRecipientName(attendeeInfo) {
+   92 |   if (attendeeInfo.includes("@")) {
+   93 |     const localPart = attendeeInfo.split("@")[0];
+   94 |     const firstName2 = localPart.split(/[._-]/)[0];
+   95 |     return firstName2.charAt(0).toUpperCase() + firstName2.slice(1).toLowerCase();
+   96 |   }
+   97 |   const firstName = attendeeInfo.split(" ")[0];
+   98 |   return firstName.charAt(0).toUpperCase() + firstName.slice(1).toLowerCase();
+   99 | }
+  100 | function copyToClipboard(text) {
+  101 |   return navigator.clipboard.writeText(text);
+  102 | }
+  103 | // Annotate the CommonJS export names for ESM import in node:
+  104 | 0 && (module.exports = {
+  105 |   buildFollowUpEmailPromptInput,
+  106 |   buildGmailComposeUrl,
+  107 |   buildMailtoLink,
+  108 |   copyToClipboard,
+  109 |   extractEmailsFromTranscript,
+  110 |   extractRecipientName,
+  111 |   generateEmailSubject
+  112 | });
+  113 | //# sourceMappingURL=emailUtils.js.map
+
+===== FILE: dist-electron/electron/utils/redactForLog.js | total lines: 116 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/utils/redactForLog.ts
+   20 | var redactForLog_exports = {};
+   21 | __export(redactForLog_exports, {
+   22 |   redactForLog: () => redactForLog,
+   23 |   redactValue: () => redactValue
+   24 | });
+   25 | module.exports = __toCommonJS(redactForLog_exports);
+   26 | var REDACTED = "[REDACTED]";
+   27 | var REMOVED = "[REMOVED]";
+   28 | var MAX_PREVIEW_LEN = 120;
+   29 | var SENSITIVE_KEY_RE = /(api[_-]?key|authorization|bearer|token|secret|password|credential|raw[_-]?(transcript|prompt|reference|content|query)|transcript(text)?|prompt|reference(content)?|evidence(text)?|screenshot(path)?|image(path)?|error(body|response|message)?|responsebody|body|query(text|string)?|user(input|message)|chunk(text|content)?|snippet(text)?|cookie|set[_-]?cookie|signature|x[_-]?api[_-]?key|x[_-]?trial[_-]?token|x[_-]?natively[_-]?key)$/i;
+   30 | var REMOVE_VALUE_KEY_RE = /(raw[_-]?(transcript|prompt|reference|content|query)|transcript(text)?|prompt|reference(content)?|evidence(text)?|screenshot(path)?|image(path)?|error(body|response)?|responsebody|body|query(text|string)?|user(input|message)|chunk(text|content)?|snippet(text)?|base64|audio[_-]?data)$/i;
+   31 | var VALUE_PATTERNS = [
+   32 |   { regex: /Bearer\s+[A-Za-z0-9._~+\/=:-]{12,}/gi, replacement: "Bearer [REDACTED]" },
+   33 |   { regex: /x-(natively|trial|api)-(key|token)\s*[:=]\s*[A-Za-z0-9._~+\/=:-]{8,}/gi, replacement: "$&[REDACTED]".replace(/(=|:)\s*[A-Za-z0-9._~+\/=:-]{8,}/, "$1 [REDACTED]") },
+   34 |   { regex: /natively_sk_[A-Za-z0-9._-]+/gi, replacement: REDACTED },
+   35 |   { regex: /sk-[A-Za-z0-9]{20,}/gi, replacement: REDACTED },
+   36 |   { regex: /gsk_[A-Za-z0-9]{20,}/gi, replacement: REDACTED },
+   37 |   { regex: /dg_[A-Za-z0-9]{20,}/gi, replacement: REDACTED },
+   38 |   { regex: /AIza[A-Za-z0-9_-]{20,}/g, replacement: REDACTED },
+   39 |   { regex: /sk-ant-api03-[A-Za-z0-9_-]{20,}/g, replacement: REDACTED },
+   40 |   // JWT-shaped triple-base64 sequences (header.payload.signature).
+   41 |   { regex: /eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, replacement: REDACTED }
+   42 | ];
+   43 | function redactForLog(args) {
+   44 |   return args.map((arg) => formatOne(arg)).join(" ");
+   45 | }
+   46 | function redactValue(value) {
+   47 |   return sanitize(value, /* @__PURE__ */ new WeakSet());
+   48 | }
+   49 | function formatOne(arg) {
+   50 |   if (arg instanceof Error) {
+   51 |     const base = arg.stack || arg.message || "Error";
+   52 |     return scrubString(base);
+   53 |   }
+   54 |   if (typeof arg === "object" && arg !== null) {
+   55 |     try {
+   56 |       return JSON.stringify(sanitize(arg, /* @__PURE__ */ new WeakSet()));
+   57 |     } catch {
+   58 |       return "[Unserializable]";
+   59 |     }
+   60 |   }
+   61 |   if (typeof arg === "string") return scrubString(arg);
+   62 |   if (typeof arg === "bigint") return arg.toString();
+   63 |   if (typeof arg === "undefined") return "undefined";
+   64 |   return String(arg);
+   65 | }
+   66 | function sanitize(value, seen) {
+   67 |   if (value === null || value === void 0) return value;
+   68 |   if (typeof value === "string") return scrubString(value).slice(0, MAX_PREVIEW_LEN);
+   69 |   if (typeof value === "number" || typeof value === "boolean") {
+   70 |     return Number.isNaN(value) ? null : value;
+   71 |   }
+   72 |   if (typeof value === "bigint") return value.toString();
+   73 |   if (typeof value === "function" || typeof value === "symbol") return void 0;
+   74 |   if (value instanceof Error) {
+   75 |     return {
+   76 |       name: value.name,
+   77 |       message: scrubString(value.message ?? ""),
+   78 |       stack: scrubString(value.stack ?? "")
+   79 |     };
+   80 |   }
+   81 |   if (Array.isArray(value)) {
+   82 |     if (seen.has(value)) return "[Circular]";
+   83 |     seen.add(value);
+   84 |     return value.map((item) => sanitize(item, seen)).filter((item) => item !== void 0);
+   85 |   }
+   86 |   if (typeof value === "object") {
+   87 |     if (seen.has(value)) return "[Circular]";
+   88 |     seen.add(value);
+   89 |     const output = {};
+   90 |     for (const [key, child] of Object.entries(value)) {
+   91 |       if (REMOVE_VALUE_KEY_RE.test(key)) {
+   92 |         output[key] = REMOVED;
+   93 |       } else if (SENSITIVE_KEY_RE.test(key)) {
+   94 |         output[key] = REDACTED;
+   95 |       } else {
+   96 |         const sanitized = sanitize(child, seen);
+   97 |         if (sanitized !== void 0) output[key] = sanitized;
+   98 |       }
+   99 |     }
+  100 |     return output;
+  101 |   }
+  102 |   return void 0;
+  103 | }
+  104 | function scrubString(value) {
+  105 |   let scrubbed = value;
+  106 |   for (const { regex, replacement } of VALUE_PATTERNS) {
+  107 |     scrubbed = scrubbed.replace(regex, replacement);
+  108 |   }
+  109 |   return scrubbed;
+  110 | }
+  111 | // Annotate the CommonJS export names for ESM import in node:
+  112 | 0 && (module.exports = {
+  113 |   redactForLog,
+  114 |   redactValue
+  115 | });
+  116 | //# sourceMappingURL=redactForLog.js.map
+
+===== FILE: docs/natively-analysis.md | total lines: 703 =====
+    1 | # Natively — Architecture, UI, Audio & Vision Analysis
+    2 | 
+    3 | > Read-only analysis of the Natively Electron + React desktop application.
+    4 | > No application source code was modified.
+    5 | >
+    6 | > Canonical sources analyzed (backups, `dist-electron/`, and generated files excluded):
+    7 | > `electron/main.ts`, `electron/preload.ts`, `electron/ipcHandlers.ts`, `electron/LLMHelper.ts`,
+    8 | > `electron/IntelligenceManager.ts`, `electron/IntelligenceEngine.ts`, `electron/ScreenshotHelper.ts`,
+    9 | > `electron/audio/*`, `electron/llm/*`, `electron/services/screen/*`, `electron/db/DatabaseManager.ts`,
+   10 | > `electron/rag/*`, `src/components/NativelyInterface.tsx`, `src/lib/overlayAppearance.ts`,
+   11 | > `src/lib/meetingInterfaceTheme.ts`.
+   12 | 
+   13 | ---
+   14 | 
+   15 | # Report 1 — Full System Architecture Overview
+   16 | 
+   17 | ## 1.1 Process topology
+   18 | 
+   19 | Natively is a two-process Electron app with a strict separation:
+   20 | 
+   21 | | Layer | Runs in | Responsibility |
+   22 | |---|---|---|
+   23 | | **Main process** (`electron/main.ts` → `AppState`) | Node/Electron main | Owns OS resources: windows, native audio devices, screen capture, STT sockets, LLM HTTP calls, SQLite, auto-update, global shortcuts |
+   24 | | **Preload** (`electron/preload.ts`) | Isolated preload context | Single `contextBridge` surface: `window.electronAPI`. Every renderer capability is an explicit `ipcRenderer.invoke` or `ipcRenderer.on` wrapper |
+   25 | | **Renderer** (`src/`, React 19) | Chromium sandbox | UI only: `NativelyInterface.tsx`, `Launcher.tsx`, Settings, Cropper. No Node, no fs, no API keys |
+   26 | | **Native addon** (`electron/audio/*` via napi-rs) | Native Rust library | Real-time system-audio tap + microphone capture, silence suppression, resampling |
+   27 | | **Worker thread** (`vectorSearchWorker.ts`) | Node worker | Off-main-thread cosine similarity when sqlite-vec is unavailable |
+   28 | 
+   29 | ### Main-process module map
+   30 | 
+   31 | ```
+   32 | electron/main.ts (AppState — 4068 lines)
+   33 | ├── WindowHelper              launcher window + frameless always-on-top overlay
+   34 | │   ├── SettingsWindowHelper
+   35 | │   ├── ModelSelectorWindowHelper
+   36 | │   └── CropperWindowHelper
+   37 | ├── audio/
+   38 | │   ├── SystemAudioCapture    native loopback tap (interviewer channel)
+   39 | │   ├── MicrophoneCapture     native mic (user channel)
+   40 | │   ├── GoogleSTT / NativelyProSTT / DeepgramStreamingSTT /
+   41 | │   │   OpenAIStreamingSTT / LocalWhisperSTT / RestSTT /
+   42 | │   │   WebSpeechSTT / Soniox / ElevenLabs
+   43 | │   └── noiseSuppressor       pre-STT DSP
+   44 | ├── ProcessingHelper → LLMHelper (4079 lines)
+   45 | │   ├── llm/ProviderRouter, ScreenCaptureRouter, VisionPipeline
+   46 | │   └── IntelligenceManager → IntelligenceEngine (1031 lines)
+   47 | │                              → SessionTracker
+   48 | │                              → WhatToAnswerLLM / FollowUp / Recap / Clarify
+   49 | ├── ScreenshotHelper          desktopCapturer + sharp stitching
+   50 | ├── services/screen/
+   51 | │   ├── ScreenUnderstandingService   vision-first orchestrator
+   52 | │   ├── VisionProviderRegistry       ordered provider list
+   53 | │   ├── VisionProviderFallbackChain  first-success-wins chain
+   54 | │   ├── ImageOptimizer               sharp resize/JPEG/byte-cap
+   55 | │   ├── OcrProviderManager           legacy OCR (runtime disabled)
+   56 | │   └── ImageHashService             perceptual dedupe
+   57 | ├── db/DatabaseManager        better-sqlite3 + sqlite-vec (14 migrations)
+   58 | ├── rag/RAGManager + VectorStore + EmbeddingPipeline
+   59 | └── ipcHandlers.ts            ~4k lines of IPC surface
+   60 | ```
+   61 | 
+   62 | ## 1.2 Boot sequence (`initializeApp`, main.ts:4197)
+   63 | 
+   64 | 1. `requestSingleInstanceLock()`; duplicate launches focus the existing window.
+   65 | 2. `app.whenReady()`; macOS `app.dock.hide()` before any window creation (stealth).
+   66 | 3. Load settings (`SettingsManager`), disguise payload (`process.title = "RuntimeBroker"`), credentials (`CredentialsManager.init()`).
+   67 | 4. Instantiate `AppState` singleton → constructs `WindowHelper`, `ScreenshotHelper`, `ProcessingHelper`, `RAGManager`, `KnowledgeOrchestrator`.
+   68 | 5. `initializeIpcHandlers(appState)` registers every channel **before** the renderer can call it.
+   69 | 6. `appState.prewarmSttProviders()` — constructs STT objects, sockets stay lazy.
+   70 | 7. `appState.createWindow()`, `registerAIHandlers()`, `KeybindManager.registerGlobalShortcuts()`.
+   71 | 8. `appState.initializeRAGManager()` opens `userData/natively.db`, loads sqlite-vec, starts embedding queue.
+   72 | 
+   73 | ## 1.3 End-to-end data flow
+   74 | 
+   75 | ### A. Audio → transcript → streamed answer
+   76 | 
+   77 | ```
+   78 | ┌─────────────── MAIN PROCESS ─────────────────────────────────────────────┐
+   79 | │                                                                          │
+   80 | │  SystemAudioCapture ─┐   (Rust loopback tap, ~20 ms i16 chunks @48 kHz)   │
+   81 | │  (interviewer)       ├─► wireSystemCapture / wireMicCapture              │
+   82 | │  MicrophoneCapture ──┘        │                                          │
+   83 | │  (user)                       ├─ noiseSuppressor (optional)              │
+   84 | │                               ├─ zero-fill / 8 s no-data watchdogs       │
+   85 | │                               └─ per-channel STT.write(chunk)            │
+   86 | │                                        │                                 │
+   87 | │                                        ▼                                 │
+   88 | │                        GoogleSTT / NativelyProSTT / Deepgram / ...       │
+   89 | │                                        │ 'transcript' {text,isFinal,conf}│
+   90 | │                                        ▼                                 │
+   91 | │  ┌─────────────────────────────────────────────────────────────────────┐ │
+   92 | │  │ intelligenceManager.handleTranscript({speaker,text,timestamp,final})│ │
+   93 | │  │        ▼                                                            │ │
+   94 | │  │ IntelligenceEngine → SessionTracker (rolling transcript, epochs)    │ │
+   95 | │  │        ├─ detectRefinementIntent()                                  │ │
+   96 | │  │        ├─ PlannerDecision ("answer" | "silent" | other intent)      │ │
+   97 | │  │        └─ WhatToAnswerLLM.generateStream(context, screenContext)    │ │
+   98 | │  │                 │ token stream                                      │ │
+   99 | │  └─────────────────┼───────────────────────────────────────────────────┘ │
+  100 | │                    ▼                                                     │
+  101 | │  broadcast/webContents.send:                                             │
+  102 | │   • 'native-audio-transcript'        → launcher + overlay (live caption)  │
+  103 | │   • 'intelligence-suggested-answer-token' → overlay (streaming bubble)    │
+  104 | │   • 'intelligence-suggested-answer'  → final answer + history             │
+  105 | │                                                                          │
+  106 | └──────────────────────────────────┬───────────────────────────────────────┘
+  107 |                                    │ contextBridge / ipcRenderer.on
+  108 |                                    ▼
+  109 | ┌─────────────────────── RENDERER (NativelyInterface.tsx) ─────────────────┐
+  110 | │ queueToken(intent, token) → rAF coalescer → setMessages(prev => ...)     │
+  111 | │ MessageRow (React.memo) → ReactMarkdown + Prism → animated shell         │
+  112 | └──────────────────────────────────────────────────────────────────────────┘
+  113 | ```
+  114 | 
+  115 | Key point: **audio never crosses IPC**. Only compressed transcript events do. STT sockets, sample-rate handling, and recovery all stay in main.
+  116 | 
+  117 | ### B. Screenshot / vision → answer
+  118 | 
+  119 | ```
+  120 | Renderer (camera button / Ctrl+Shift+Enter)
+  121 |    └─ electronAPI.captureAndProcessScreenshot()  ── invoke ──┐
+  122 |                                                              ▼
+  123 | Main: ipcHandlers "capture-and-process-screenshot"
+  124 |    └─ AppState.takeScreenshot() → ScreenshotHelper
+  125 |         ├─ desktopCapturer.getSources(types:['screen'])
+  126 |         ├─ source selected by display_id, logical thumbnailSize
+  127 |         ├─ crop rect × scaleFactor (retina-safe)
+  128 |         ├─ multi-display selection → sharp stitch → PNG
+  129 |         ├─ write userData/screenshots/<uuid>.png
+  130 |         └─ queue capped at MAX_SCREENSHOTS = 5 (oldest unlinked)
+  131 |    └─ getImagePreview() → data:image/png;base64 (renderer thumb only)
+  132 | 
+  133 | Renderer receives {path, preview} → attaches to turn
+  134 |    └─ electronAPI.generateWhatToSay(question, [path])
+  135 |         └─ ipcHandlers "generate-what-to-say"
+  136 |              ├─ validate paths against userData (path traversal guard)
+  137 |              ├─ sendVisionStatus('analyzing'/'vision'/'classified')
+  138 |              ├─ ScreenUnderstandingService.understand({imagePaths, mode})
+  139 |              │     ├─ perceptual hash → 5-min cache
+  140 |              │     ├─ buildVisionProviders() ordered by mode
+  141 |              │     └─ runVisionFallback()
+  142 |              │           ├─ ImageOptimizer.optimize(profile, provider)
+  143 |              │           │    resize long edge 1024–1920, JPEG/WebP q78–90,
+  144 |              │           │    strip EXIF, hard cap 3.5 MB, cache by hash
+  145 |              │           ├─ try provider 1 → timeout → provider 2 → ...
+  146 |              │           └─ first non-empty output wins
+  147 |              ├─ structured screenContext (type, summary, OCR text)
+  148 |              └─ IntelligenceManager.runWhatShouldISay(..., screenContext)
+  149 |                   └─ LLMHelper.streamChat → tokens → renderer
+  150 | ```
+  151 | 
+  152 | ### C. Manual chat path (streaming)
+  153 | 
+  154 | ```
+  155 | Renderer input → electronAPI.streamGeminiChat(message, imagePaths, context)
+  156 |    → IPC invoke "gemini-chat-stream"
+  157 |       → LLMHelper.streamChat(...)          (async generator)
+  158 |           → _streamChatInner → provider selection
+  159 |       → for await (token) sender.send('gemini-stream-token', token)
+  160 |       → sender.send('gemini-stream-done' | 'gemini-stream-error')
+  161 |    → renderer onGeminiStreamToken → queueToken → rAF flush → UI
+  162 | ```
+  163 | 
+  164 | A monotonic `_chatStreamId` guards the stream: a newer request increments it and any older loop bails before emitting, preventing interleaved tokens (`ipcHandlers.ts:417-535`).
+  165 | 
+  166 | ## 1.4 IPC surface (representative)
+  167 | 
+  168 | | Direction | Channel | Purpose |
+  169 | |---|---|---|
+  170 | | invoke | `capture-and-process-screenshot` | Capture + return path/preview |
+  171 | | invoke | `take-selective-screenshot` | Cropper region |
+  172 | | invoke | `generate-what-to-say` | Vision + answer pipeline |
+  173 | | invoke | `generate-code-hint`, `generate-brainstorm` | Vision-first coding modes |
+  174 | | invoke | `gemini-chat-stream` | Streaming manual chat |
+  175 | | invoke | `submit-manual-question` | Non-streaming intelligence answer |
+  176 | | invoke | `start-meeting` / `end-meeting` | Session lifecycle |
+  177 | | invoke | `get-screenshots`, `delete-screenshot` | Queue management |
+  178 | | invoke | `modes:*`, `settings:*`, `license:*` | Configuration |
+  179 | | push | `native-audio-transcript` | Live transcript caption |
+  180 | | push | `intelligence-suggested-answer-token` | Auto-answer stream |
+  181 | | push | `stt-status` | connected / reconnecting / failed |
+  182 | | push | `audio-capture-failed` | Watchdog banners |
+  183 | | push | `vision-analysis-status` | Vision progress chip |
+  184 | | push | `gemini-stream-token` / `-done` / `-error` | Chat stream |
+  185 | | push | `screenshot-taken`, `capture-and-process` | Screenshot shortcuts |
+  186 | | push | `global-shortcut` | Stealth hotkeys |
+  187 | 
+  188 | ## 1.5 Persistence and RAG
+  189 | 
+  190 | - **DB file**: `app.getPath('userData')/natively.db`.
+  191 | - **Engine**: `better-sqlite3`, WAL mode, `sqlite-vec` extension loaded with an asar path fix.
+  192 | - **Schema**: `meetings`, `transcripts`, `ai_interactions`, `chunks`, `chunk_summaries`, `embedding_queue`, `user_profile`, `resume_nodes`, `modes`, `mode_reference_files`, `mode_note_sections`, `profile_custom_notes`, `app_state`.
+  193 | - **Migrations**: `PRAGMA user_version` 1→14. v3–v9 create per-dimension `vec_chunks_<dim>` / `vec_summaries_<dim>` `vec0` virtual tables; v4 dropped strict 768-dim tables to allow flexible embedding sizes.
+  194 | - **Dual write**: embedding stored in the legacy `BLOB` column **and** the dimension-specific `vec0` table.
+  195 | - **Search**: native sqlite-vec ANN first, with a worker-thread JS cosine fallback (`VectorStore.searchSimilar`).
+  196 | - **Live RAG**: final transcript segments are fed to `RAGManager.feedLiveTranscript()` and JIT-indexed during a meeting.
+  197 | - **Embeddings**: cascaded pipeline OpenAI → Gemini → Ollama → bundled local model.
+  198 | 
+  199 | ## 1.6 Architectural observations
+  200 | 
+  201 | **Strengths**
+  202 | - Hard process boundary is respected; renderer has no direct filesystem/network access.
+  203 | - Audio and vision are fully isolated subsystems with typed event contracts.
+  204 | - Every long-running path has a watchdog or failure reason surfaced to the UI.
+  205 | - Streaming is generator-based end-to-end, with explicit cancellation.
+  206 | 
+  207 | **Risks / rough edges**
+  208 | - `main.ts`, `ipcHandlers.ts`, `LLMHelper.ts`, and `NativelyInterface.tsx` are each ~4k lines — high coupling and merge-conflict risk.
+  209 | - Two answer pipelines coexist (automatic `IntelligenceManager` vs manual `gemini-chat-stream`), so history can diverge if sync logic regresses.
+  210 | - Provider capability logic is spread across `ProviderRouter`, `VisionProviderRegistry`, and `modelCapabilities`, which makes precedence hard to reason about.
+  211 | - Legacy OCR service remains present but runtime-disabled; dead code raises future re-introduction risk (explicitly warned in-file).
+  212 | 
+  213 | ---
+  214 | 
+  215 | # Report 2 — UI & Component Hierarchy (`NativelyInterface.tsx`)
+  216 | 
+  217 | ## 2.1 File anatomy (4089 lines)
+  218 | 
+  219 | | Lines | Section |
+  220 | |---|---|
+  221 | | 1–70 | Imports, Framer Motion, Prism, Markdown plugins, theme/glass imports |
+  222 | | 72–90 | `sanitizeInput`, `stripSystemInstructions` |
+  223 | | 92–134 | `Message` and `NativelyInterfaceProps` types |
+  224 | | 136–155 | `SCREENSHOT_ANALYSIS_MODES`, `DSA_LANGUAGES`, Prism custom style |
+  225 | | 167–202 | `HighlightedCode` (memoized) |
+  226 | | 220–326 | `MessageRow` (memoized) |
+  227 | | 328–4439 | Main `NativelyInterface` component |
+  228 | 
+  229 | ## 2.2 Component hierarchy
+  230 | 
+  231 | ```
+  232 | NativelyInterface
+  233 | ├── <div ref=contentRef data-interface-theme="liquid-glass?">
+  234 | │   └── <AnimatePresence>
+  235 | │       └── {isExpanded && <motion.div  opacity/y/scale>}
+  236 | │           ├── Header row (drag region)
+  237 | │           │   ├── <WindowControls />            minimize / close controls
+  238 | │           │   └── <TopPill />                   logo, Hide, Stop, Quit
+  239 | │           ├── Mode/audio/vision status strip
+  240 | │           │   ├── Mode pill
+  241 | │           │   ├── STT pill (Mic)
+  242 | │           │   ├── Vision pill (Monitor) — provider/model/failure reason
+  243 | │           │   └── Privacy pill (ShieldCheck)
+  244 | │           ├── <DynamicActionBar />              Cluely-style live action cards
+  245 | │           ├── <RollingTranscript />             live caption + per-channel STT health
+  246 | │           ├── <motion.div ref=shellRef>         the glass shell
+  247 | │           │   ├── <GlassEffectLayer />          only when liquid-glass
+  248 | │           │   └── <motion.div ref=scrollContainerRef>
+  249 | │           │       ├── Thread tabs: Meeting Chat | Screenshot Analysis
+  250 | │           │       ├── Screenshot thread
+  251 | │           │       │   └── MessageRow[] (screenshotMessages)
+  252 | │           │       └── Chat thread
+  253 | │           │           └── MessageRow[] (messages)
+  254 | │           │               └── renderMessageText
+  255 | │           │                   ├── ReactMarkdown + remarkGfm/math + rehypeKatex
+  256 | │           │                   ├── <HighlightedCode />  (Prism)
+  257 | │           │                   └── <NegotiationCoachingCard />
+  258 | │           └── Input area
+  259 | │               ├── Attachment tray (previews, remove-all)
+  260 | │               ├── Analysis-mode selector (Auto/Code Review/DSA/General/Error)
+  261 | │               ├── DSA language select
+  262 | │               ├── Stealth hotkey / permission banners
+  263 | │               ├── <input> + Enter/Ctrl+Enter handling
+  264 | │               ├── Model selector button (opens detached window)
+  265 | │               ├── Settings button
+  266 | │               └── Send (ArrowRight)
+  267 | └── ErrorBoundary wrappers around chat and input
+  268 | ```
+  269 | 
+  270 | ## 2.3 Sub-components and responsibilities
+  271 | 
+  272 | | Component | Location | Responsibility |
+  273 | |---|---|---|
+  274 | | `NativelyInterface` | :328 | Root orchestrator: state, IPC subscriptions, shortcuts, layout, composition |
+  275 | | `HighlightedCode` | :167 | Memoized single fenced block. Prism highlighting, language header, `wrapLongLines:false`, horizontal scroll |
+  276 | | `MessageRow` | :261 | Memoized message bubble. Role alignment, intent-themed card chrome, copy button, streaming/final rendering |
+  277 | | `TopPill` | `./ui/TopPill` | Drag handle pill: logo → launcher, Hide, Stop, Quit |
+  278 | | `WindowControls` | `./WindowControls` | OS window buttons, drag-region aware |
+  279 | | `RollingTranscript` | `./ui/RollingTranscript` | Live interviewer caption + mic/system STT status + diagnostics copy |
+  280 | | `GlassEffectLayer` | `./ui/GlassEffectLayer` | Renders the `liquid-glass-react` displacement/refraction layer over the shell |
+  281 | | `DynamicActionBar` | `./dynamic-actions/DynamicActionBar` | Renders auto-detected action cards, dispatches prompt to `handleWhatToSay` |
+  282 | | `NegotiationCoachingCard` | `../premium` | Premium negotiation-coaching payload card |
+  283 | | `ErrorBoundary` | `./ErrorBoundary` | Isolates chat and input crashes |
+  284 | | Status pills | inline | Mode, STT, Vision, Privacy; tone classes (`ok`/`warn`) |
+  285 | | Attachment tray | inline | Screenshot thumbnails, per-item and clear-all removal |
+  286 | | Analysis mode selector | inline | Maps `auto|code-review|dsa|general|error` to prompt instructions |
+  287 | | Model selector button | inline | Opens detached `ModelSelectorWindow` above button |
+  288 | | Settings button | inline | Opens detached settings window above button |
+  289 | 
+  290 | Helper functions: `sanitizeInput` (strips control/zero-width chars), `stripSystemInstructions` (prevents prompt leakage in rendered text).
+  291 | 
+  292 | ## 2.4 State model
+  293 | 
+  294 | | State | Purpose |
+  295 | |---|---|
+  296 | | `messages` | Meeting Chat thread |
+  297 | | `screenshotMessages` | Screenshot Analysis thread |
+  298 | | `activeThread: 'chat' \| 'screenshot'` | Which thread renders; also routes streaming tokens |
+  299 | | `isExpanded` | Overlay shell visible vs. pill-only |
+  300 | | `isProcessing` + `isProcessingRef` | Prevents double-submit; ref gives synchronous guard |
+  301 | | `inputValue`, `attachedContext`, `screenshotAnalysisMode`, `dsaLanguage` | Composer |
+  302 | | `sttUser*`, `sttInterviewer*` | Per-channel STT status/provider/error |
+  303 | | `visionStatus`, `latestVision*` | Vision progress, provider, model, failure reason |
+  304 | | `overlayOpacity`, `interfaceTheme`, `isLightTheme` | Appearance |
+  305 | | Refs: `scrollContainerRef`, `shellRef`, `contentRef`, `codeExpandedRef`, `pendingCaptureRef`, `isScreenshotAnalysisRef` | Layout/stream stability |
+  306 | 
+  307 | ## 2.5 Framer Motion and the overlay shell
+  308 | 
+  309 | **Entrance/exit** (`:3591-3597`):
+  310 | 
+  311 | ```tsx
+  312 | <AnimatePresence>
+  313 |   {isExpanded && (
+  314 |     <motion.div
+  315 |       initial={{ opacity: 0, y: 20, scale: 0.95 }}
+  316 |       animate={{ opacity: 1, y: 0, scale: 1 }}
+  317 |       exit={{ opacity: 0, y: 20, scale: 0.95 }}
+  318 |       transition={{ duration: 0.3, ease: "easeInOut" }}
+  319 |     />
+  320 |   )}
+  321 | </AnimatePresence>
+  322 | ```
+  323 | 
+  324 | **Width animation** is deliberately *not* a CSS width transition and *not* an OS window resize:
+  325 | 
+  326 | - Constants: `SHELL_WIDTH_COLLAPSED = 600`, `SHELL_WIDTH_EXPANDED = 780`, `STABLE_OVERLAY_WIDTH = 780`.
+  327 | - `shellWidth = useMotionValue(600)` is bound to the shell's inline `width`.
+  328 | - Changing width uses imperative `animate(shellWidth, target, { type:'tween', ease:[0.65,0,0.35,1], duration:0.7 })`.
+  329 | - `scrollMaxH = useTransform(shellWidth, [600,780], [320,560])` makes the scroll viewport grow with the shell.
+  330 | - The OS window is pinned to 780 while expanded, centered with `mx-auto`. The extra 90 px per side is transparent gutter, so the TopPill's screen position never moves and no IPC resize occurs during the animation.
+  331 | - `ResizeObserver` reports height-only changes, rAF-debounced, so the window tracks vertical growth without fighting the CSS spring.
+  332 | - Stick-to-bottom: on each animation tick, if the user was at the bottom (`distanceFromBottom <= 8`), `scrollTop` is re-pinned in the same frame.
+  333 | 
+  334 | **Why this design**: avoids the classic "IPC resize race" where renderer animation and `setBounds` fight, causing clipping or horizontal jumps. It is renderer-only animation against a stable canvas.
+  335 | 
+  336 | ## 2.6 Adaptive width expansion for code blocks
+  337 | 
+  338 | 1. Each message containing code renders a wrapper with `data-code-msg`.
+  339 | 2. `checkCodeVisibility()` scans those nodes each scroll frame and after every `messages` update.
+  340 | 3. A visibility change must persist for `STABILITY_MS = 120 ms` before committing (debounces scroll-edge flicker that would interrupt the 0.7 s tween).
+  341 | 4. If any code block is visible → expand to 780; otherwise collapse to 600.
+  342 | 5. `codeExpandedRef` tracks the committed state; `startTransition` wraps the width change so React can keep the UI responsive.
+  343 | 6. Code has `wrapLongLines: false` and a horizontally scrollable body, so line layout stays stable as width animates.
+  344 | 7. While streaming, code fences can appear mid-stream, so the same check runs on every message update via `requestAnimationFrame`.
+  345 | 
+  346 | Result: the canvas "breathes" open when a code answer enters the viewport and contracts when it leaves.
+  347 | 
+  348 | ## 2.7 Thread switching: Meeting Chat vs. Screenshot Analysis
+  349 | 
+  350 | - Two independent arrays: `messages` (transcripts/Q&A) and `screenshotMessages` (vision).
+  351 | - Tabs call `setActiveThread('chat' | 'screenshot')`.
+  352 | - **Screenshot attach** (`handleScreenshotAttach`, `capture-and-process` listener) immediately:
+  353 |   - sets `activeThread = 'screenshot'`
+  354 |   - sets `isScreenshotAnalysisRef.current = true` *before* state commits — this works around React batching so the same tick's stream lands in the right array
+  355 |   - stores the path in `pendingCaptureRef` for the next send
+  356 | - **Token routing**: streaming callbacks check `isScreenshotAnalysisRef` / `activeThread` and dispatch to `setScreenshotMessages` or `setMessages`.
+  357 | - **Context selection**: screenshot thread sends `screenshotMessages` as context and, if no new image is attached, reuses the most recent `hasScreenshot` message's path.
+  358 | - Each thread has its own placeholder message and `isStreaming` flag, so stopping one does not corrupt the other.
+  359 | - Switching tabs never clears either thread; both persist for the meeting.
+  360 | 
+  361 | ## 2.8 Theme tokens and the visual system
+  362 | 
+  363 | Three appearance modes, resolved in one `useMemo` (`:629`):
+  364 | 
+  365 | | Mode | Source | Implementation |
+  366 | |---|---|---|
+  367 | | **Standard dark** | `useResolvedTheme() === 'dark'` and `interfaceTheme === 'default'` | `getOverlayAppearance(opacity, 'dark')` returns inline styles |
+  368 | | **Standard light** | resolved theme `light` | `getOverlayAppearance(opacity, 'light')` returns inline styles |
+  369 | | **Liquid glass** | `interfaceTheme === 'liquid-glass'` | `getGlassOverlayAppearance()` returns empty styles; CSS `[data-interface-theme="liquid-glass"]` rules + `<GlassEffectLayer>` do the work |
+  370 | 
+  371 | `overlayAppearance.ts` exposes a full token set, each derived from opacity:
+  372 | 
+  373 | ```
+  374 | shellStyle, pillStyle, transcriptStyle, subtleStyle, chipStyle,
+  375 | inputStyle, controlStyle, iconStyle, codeBlockStyle,
+  376 | codeHeaderStyle, dividerStyle
+  377 | ```
+  378 | 
+  379 | - Opacity is normalized over `0.35 … 1.0`.
+  380 | - `surfaceStrength = strength^1.02`, `blurStrength = strength^0.94`.
+  381 | - Light mode: blue-tinted white surfaces (`rgba(248,251,255,…)`), `saturate(145%)`, 4–18 px blur.
+  382 | - Dark mode: neutral slate (`rgba(24,26,32,…)`), `saturate(140%)`, 6–20 px blur.
+  383 | - Liquid glass: `getGlassOverlayAppearance()` is intentionally all-empty; CSS variables and `GlassEffectLayer` (displacement map, corner radius 24) handle refraction, borders, and highlights.
+  384 | - `meetingInterfaceTheme.ts` persists the choice in `localStorage` and dispatches a synthetic `storage` event so the overlay repaints immediately.
+  385 | - Theme is applied via `data-interface-theme` on the root, so CSS selectors can override tokens without touching TSX.
+  386 | 
+  387 | Additional design tokens used throughout: semantic Tailwind classes (`overlay-text-primary`, `overlay-text-muted`, `overlay-icon-surface`, `overlay-input-surface`, `overlay-code-block-surface`) plus a Prism theme switch (`oneLight` vs `vscDarkPlus`).
+  388 | 
+  389 | ## 2.9 Performance patterns worth noting
+  390 | 
+  391 | - `MessageRow` and `HighlightedCode` are `React.memo` with hand-written comparators, so streaming one row does not re-render history.
+  392 | - `remarkPlugins`/`rehypePlugins` are module-scope constants; `mdComponents` is memoized per intent — avoids defeating ReactMarkdown's internal bailout.
+  393 | - Tokens are rAF-coalesced (`queueToken`/`flushToken`), capping state updates at frame rate.
+  394 | - Layout reads are batched once per frame; scroll writes are single assignments.
+  395 | - Screenshot/STT listeners that must survive expansion are mounted in mount-only effects, not in the `[isExpanded]` effect.
+  396 | - `will-change: width` was deliberately removed because it created a stale compositor layer across meeting remounts.
+  397 | 
+  398 | ---
+  399 | 
+  400 | # Report 3 — Deep Dive: Audio & Vision Pipelines
+  401 | 
+  402 | ## 3.1 Audio capture: two completely separate channels
+  403 | 
+  404 | Natively runs **two independent capture objects feeding two independent STT instances**. They never mix.
+  405 | 
+  406 | | Aspect | System / interviewer | Microphone / user |
+  407 | |---|---|---|
+  408 | | Wrapper | `electron/audio/SystemAudioCapture.ts` | `electron/audio/MicrophoneCapture.ts` |
+  409 | | Native module | `RustAudioCapture` (napi-rs) | `RustMicCapture` (napi-rs) |
+  410 | | Init strategy | **Lazy** — native monitor created in `start()` to avoid a 1 s audio mute at app launch | **Eager** — monitor created in constructor and kept alive across stop/restart to avoid re-init latency |
+  411 | | Platform mechanism | CoreAudio Process Tap / ScreenCaptureKit on macOS; WASAPI loopback on Windows | CPAL input stream from selected microphone |
+  412 | | Event contract | `data`, `start`, `stop`, `error`, `sample_rate_changed`, `speech_ended` | `data`, `start`, `stop`, `error`, `speech_ended` |
+  413 | | Chunk format | linear16 PCM, ~20 ms per chunk (~960 samples @48 kHz) | same |
+  414 | | STT instance | `this.googleSTT` | `this.googleSTT_User` |
+  415 | | Renderer speaker tag | `interviewer` | `user` |
+  416 | | Noise suppression | `_sysNoiseSuppressor` | `_micNoiseSuppressor` |
+  417 | | Permission gate | macOS Screen Recording TCC | macOS Microphone TCC |
+  418 | | Typical failure mode | Screen Recording denied, route mismatch, same input/output device, zero-filled TCC buffers | device contention, muted input, hot-unplug |
+  419 | 
+  420 | ### Wiring (`setupSystemAudioPipeline`, main.ts:1670)
+  421 | 
+  422 | 1. macOS fast-fail: if `getMacScreenCaptureStatus() === 'denied'`, skip `SystemAudioCapture` entirely and broadcast `system-audio-permission-denied`; the meeting continues mic-only.
+  423 | 2. Create `SystemAudioCapture` (lazy) and `MicrophoneCapture` (eager), wire each to its own `wire*Capture`.
+  424 | 3. Create both STT providers via `createSTTProvider('interviewer' | 'user')`; each failure is caught independently and broadcast as terminal `audio-capture-failed`.
+  425 | 4. Sample rate is **not** pre-set. It is applied on the first arriving chunk, because the native monitor hasn't published the real rate until after `start()` (macOS can take 5–7 s). `sample_rate_changed` updates the STT mid-session, and `NativelyProSTT` deliberately reconnects the socket when the rate changes mid-stream.
+  426 | 5. `prewarmSttProviders()` constructs JS objects at launch; sockets still open lazily to avoid burning quota.
+  427 | 
+  428 | ### Chunk path (`wireSystemCapture` / `wireMicCapture`)
+  429 | 
+  430 | ```
+  431 | capture.on('data', chunk)
+  432 |   ├─ inter-chunk gap logging (>2 s, <8 s → transient route change)
+  433 |   ├─ first-chunk STT rate lock
+  434 |   ├─ TCC zero-fill detector (stride-sampled peak; latched off on real audio)
+  435 |   ├─ noise suppressor (optional)
+  436 |   └─ stt.write(chunk)
+  437 | ```
+  438 | 
+  439 | Both `wire*Capture` install:
+  440 | - **8 s no-chunk watchdog** → `audio-capture-failed` with `stuck: true`.
+  441 | - **12 s zero-fill detector** (system channel) → TCC-specific banner.
+  442 | - Mic also has a zero-fill detector with a message pointing at macOS mic permission / mute / exclusive mode.
+  443 | - `same input/output device` detection: macOS cannot tap a device that is also the active mic, so this is reported explicitly.
+  444 | 
+  445 | ### Transcript fan-out (`createSTTProvider`, main.ts:1197)
+  446 | 
+  447 | ```
+  448 | stt.on('transcript', segment):
+  449 |   ├─ ignore unless isMeetingActive || _isDraining
+  450 |   ├─ intelligenceManager.handleTranscript({speaker,text,timestamp,final,confidence})
+  451 |   ├─ if final && ragManager → ragManager.feedLiveTranscript([...])
+  452 |   ├─ send 'native-audio-transcript' to launcher + overlay
+  453 |   └─ if final && speaker === 'interviewer' → knowledgeOrchestrator.feedInterviewerUtterance
+  454 | ```
+  455 | 
+  456 | `_isDraining` is the 250 ms grace window after Stop so the final sentence is not dropped while the UI already shows "meeting ended".
+  457 | 
+  458 | ## 3.2 STT reconnect logic
+  459 | 
+  460 | There are two distinct policies.
+  461 | 
+  462 | ### A. `NativelyProSTT` — indefinite, resilient (default premium path)
+  463 | 
+  464 | - Exponential backoff with a **cap on the exponent**, not on attempts:
+  465 |   `delay = BASE * 2^min(attempt, 6)`, plus ±20 % jitter to avoid thunder-herd.
+  466 | - **Never gives up.** After `RECONNECT_WARN_AFTER` attempts it emits `persistent-reconnect`, which `main.ts` maps to a sustained `stt-status` "reconnecting" banner with an attempt count.
+  467 | - `intentionalClose = true` suppresses auto-reconnect for deliberate closures:
+  468 |   - sample-rate change
+  469 |   - language change
+  470 |   - settings reconfiguration
+  471 | - `closeUpstream()` strips all JS listeners before `close()` so queued libuv events cannot mutate state of a dying socket.
+  472 | - **Fatal server errors** (auth/quota) stop reconnection entirely instead of hammering the auth backend.
+  473 | - Backoff is only reset after **5 s of stable connection**, avoiding a tight reconnect storm when the server accepts then immediately drops.
+  474 | - On `language_detected`, the socket reconnects to apply the new language and the counter is reset.
+  475 | - Buffer overflow emits `buffer-overflow` rather than growing without bound.
+  476 | 
+  477 | ### B. `DeepgramStreamingSTT` — bounded exponential
+  478 | 
+  479 | - `RECONNECT_BASE_DELAY_MS * 2^attempts`, capped at `RECONNECT_MAX_DELAY_MS`.
+  480 | - Stops after `RECONNECT_MAX_ATTEMPTS` and emits a terminal error.
+  481 | - `code === 1000` normal close does **not** trigger reconnect.
+  482 | - `keepAlive()` every 8 s prevents Deepgram's idle timeout.
+  483 | - On reconnect it **discards buffered audio** — replaying seconds-old audio causes EPIPE storms.
+  484 | - Buffered audio during initial connect is flushed on `Open`; buffer capped at 500 chunks.
+  485 | - Backoff reset after 5 s of stable connection.
+  486 | 
+  487 | ### C. Supervision in `main.ts`
+  488 | 
+  489 | - Consecutive errors increment a counter; any successful final transcript resets it.
+  490 | - Broadcasts `stt-status {state: connected|reconnecting|failed, error, provider, reconnectAttempts}` per speaker.
+  491 | - gRPC code 11 / "Audio Timeout Error" is downgraded to a lazy-reconnect log line.
+  492 | - `persistent-reconnect` from NativelyProSTT is surfaced as a sustained warning.
+  493 | - Recovery handlers (`setupAudioRecoveryHandler`, `setupMicRecoveryHandler`) restart the native capture on device errors, with capped attempts.
+  494 | - After macOS sleep/wake, `restartCapturesAfterResume()` rebuilds captures because CoreAudio aggregate-device handles are invalidated.
+  495 | 
+  496 | ### D. Other providers
+  497 | 
+  498 | `OpenAIStreamingSTT`, `LocalWhisperSTT`, `RestSTT`, `GoogleSTT`, `Soniox`, `WebSpeechSTT` each implement the same `STTProvider` contract (`start`, `stop`, `write`, `finalize`, `setSampleRate`, `setRecognitionLanguage`) with provider-specific reconnect or retry behavior. `LocalWhisperSTT` is local and does not need network reconnect; REST providers retry per request.
+  499 | 
+  500 | ## 3.3 Vision pipeline
+  501 | 
+  502 | ### Stage 1 — `ScreenshotHelper`: capture and buffer preparation
+  503 | 
+  504 | File: `electron/ScreenshotHelper.ts` (756 lines).
+  505 | 
+  506 | **Single-display capture** (`captureWithDesktopCapturer`):
+  507 | 1. `assertScreenRecordingPermission()` — fails fast on `denied`/`restricted`/`not-determined`.
+  508 | 2. Select target display: explicit preferred display → display containing the selection → primary.
+  509 | 3. `desktopCapturer.getSources({ types:['screen'], thumbnailSize: displayBounds })`.
+  510 |    - Uses **logical** resolution, not `w × scaleFactor`. Electron already returns native-density thumbnails; requesting a larger size only adds 50–200 ms of blocking decode with no quality gain.
+  511 | 4. Match source by `display_id`; fall back to the first source.
+  512 | 5. Crop with `area × scaleFactor` for retina correctness, clamp to image bounds.
+  513 | 6. `fs.promises.writeFile(outputPath, image.toPNG())`.
+  514 | 
+  515 | **Multi-display selection** (`captureStitchedDesktopArea`):
+  516 | - `getDisplaysIntersectingSelection(area)` captures each intersecting display.
+  517 | - `stitchImages()` uses **sharp**: resize each capture to the target scale, composite onto a virtual canvas at the selection's global coordinates, output PNG.
+  518 | - This is the only place `ScreenshotHelper` itself touches buffers with sharp.
+  519 | 
+  520 | **Queueing**:
+  521 | - `screenshotQueue` (queue view) and `extraScreenshotQueue` (solutions view).
+  522 | - `MAX_SCREENSHOTS = 5`; oldest file is unlinked when exceeded.
+  523 | - `takeSelectiveScreenshot()` routes to stitched capture if the selection spans displays, otherwise single-display crop; Linux uses `gnome-screenshot`/`scrot`/`import`.
+  524 | - `getImagePreview()` retries up to 20 × 250 ms until the file exists and has non-zero size, then returns `data:image/png;base64,…` for **renderer display only**.
+  525 | - `deleteScreenshot()` is path-guarded to `userData`.
+  526 | 
+  527 | **Important boundary**: `ScreenshotHelper` produces a full-resolution PNG. It does **not** compress for the LLM. Provider-sized payloads are produced later by `ImageOptimizer`.
+  528 | 
+  529 | ### Stage 2 — validation and orchestration: `ScreenUnderstandingService`
+  530 | 
+  531 | File: `electron/services/screen/ScreenUnderstandingService.ts`.
+  532 | 
+  533 | ```
+  534 | understand(request)
+  535 |  ├─ if providerPolicy.allowScreenshots === false → 'scope_blocked'
+  536 |  ├─ resolve imagePaths (optionally capture if missing)
+  537 |  ├─ validateImagePath() against userData (traversal guard)
+  538 |  ├─ perceptual hash (ImageHashService) → 5-min cache lookup
+  539 |  ├─ buildVisionProviders({mode, localOnly, scopeAllowsScreenshots, ...})
+  540 |  │    └─ empty → 'no_vision_provider'
+  541 |  ├─ pick optimization profile (fast/balanced/technical/best)
+  542 |  ├─ build system+user prompts (technical vs general)
+  543 |  └─ runVisionFallback({ imagePath: latest, cacheKey: hash, mode, providers, … })
+  544 | ```
+  545 | 
+  546 | `VisionProviderRegistry` builds the ordered list. Typical order for `vision_first`:
+  547 | 
+  548 | 1. Natively API
+  549 | 2. Codex CLI
+  550 | 3. OpenAI
+  551 | 4. Gemini Flash
+  552 | 5. Claude
+  553 | 6. Gemini Pro
+  554 | 7. Groq Scout
+  555 | 8. Ollama (local)
+  556 | 9. Custom cURL (only if multimodal **and** screenshots scope enabled)
+  557 | 
+  558 | `private_vision` keeps only local providers; `vision_only` requires a vision-capable model.
+  559 | 
+  560 | ### Stage 3 — `ImageOptimizer`: provider-ready buffers
+  561 | 
+  562 | File: `electron/services/screen/ImageOptimizer.ts`.
+  563 | 
+  564 | | Profile | Long edge | Quality | Format |
+  565 | |---|---|---|---|
+  566 | | `fast` | 1024 px | 78 | JPEG |
+  567 | | `balanced` | 1280 px | 85 | JPEG |
+  568 | | `technical` | 1536 px | 88 | JPEG |
+  569 | | `best` | 1920 px | 90 | JPEG |
+  570 | 
+  571 | - `sharp(sourcePath).rotate().resize({ fit:'inside', withoutEnlargement:true })`.
+  572 | - Encodes JPEG (`mozjpeg`, 4:2:0), WebP, or PNG.
+  573 | - Enforces a **3.5 MB hard cap** by dropping quality 10 points per retry (max 3 attempts, floor 60).
+  574 | - Strips metadata by default.
+  575 | - Writes to `os.tmpdir()/natively-vision-optimized/<uuid>.<ext>`.
+  576 | - In-memory cache keyed by `hash|profile|provider|longEdge|format|quality`.
+  577 | - `getBuffer`, `getBase64`, `getDataUrl` for providers that need in-band base64.
+  578 | - `cleanup()` / `cleanupAll()` at meeting end.
+  579 | 
+  580 | ### Stage 4 — `VisionProviderFallbackChain`: first success wins
+  581 | 
+  582 | File: `electron/services/screen/VisionProviderFallbackChain.ts`.
+  583 | 
+  584 | Per provider, in order:
+  585 | 
+  586 | 1. `isConfigured` → else skip `not_configured`
+  587 | 2. `supportsVision` → else skip `no_vision`
+  588 | 3. `scopeAllowsScreenshots` → else skip `scope_blocked`
+  589 | 4. `private_vision && !isLocal` → skip `privacy_blocked`
+  590 | 5. Optimize the image for that provider's hint (`optimize` is done once up front, re-encoded only if the hint changes size/quality)
+  591 | 6. `AbortController` with per-provider timeout
+  592 | 7. Invoke provider; empty output is treated as `provider_error` and the chain advances
+  593 | 8. First non-empty output returns `{ ok:true, output, providerUsed, modelUsed }`
+  594 | 
+  595 | Failure classification: `auth_error`, `quota_exceeded`, `network`, `timeout`, `provider_error`, `invalid_payload`.
+  596 | 
+  597 | Telemetry events: `vision_attempt`, `vision_success`, `vision_fallback`, `vision_skipped`, `vision_failed` — provider/model/duration only, never image or transcript content.
+  598 | 
+  599 | Final failure reasons surfaced to UI: `no_vision_provider`, `all_vision_failed`, `privacy_blocked`, `scope_blocked`, `provider_timeout`.
+  600 | 
+  601 | ### Stage 5 — dispatch to multimodal endpoints
+  602 | 
+  603 | Two dispatch paths share the same optimized files:
+  604 | 
+  605 | **A. Auto-answer / vision-first (`generate-what-to-say`)**
+  606 | - `ipcHandlers.ts:2786` validates up to 5 paths.
+  607 | - Calls `ScreenUnderstandingService.understand(...)`.
+  608 | - Emits `vision-analysis-status`: `processing → analyzing → vision → classified → generating → complete` (or `fallback`/`error`).
+  609 | - Returns `screenContextStatus`, `visionProviderUsed`, `visionModelUsed`, `visionAttempts`, `visionFailureReason`, `usedImageInput`, `detectedScreenType`.
+  610 | - `IntelligenceManager.runWhatShouldISay(..., { screenContext })` feeds the structured context into `WhatToAnswerLLM`.
+  611 | 
+  612 | **B. Chat / code hint / brainstorm**
+  613 | - `optimizeImagesForVision()` runs the optimizer with the `technical` profile (1536 px, q88) before the LLM call so code text stays legible.
+  614 | - `LLMHelper` provider-specific multimodal generators read the file, base64-encode, and build provider-shaped payloads:
+  615 |   - `streamWithOpenaiMultimodal` → `image_url` data URL
+  616 |   - `streamWithClaudeMultimodal` → Anthropic image block
+  617 |   - `streamWithGeminiModel` → inline data part
+  618 |   - `streamWithGroqMultimodal` → OpenAI-compatible image URL
+  619 |   - `streamWithNatively` → compressed base64 to the Natively API
+  620 |   - `streamWithOllama` → base64 `images` array
+  621 |   - `streamWithCustom` → user-defined template
+  622 | - `streamWithCodexCli` passes image paths to the Codex CLI.
+  623 | 
+  624 | ### Full vision data flow
+  625 | 
+  626 | ```
+  627 | desktopCapturer
+  628 |    │ nativeImage (PNG in memory)
+  629 |    ▼
+  630 | ScreenshotHelper ── crop × scaleFactor ──► userData/screenshots/<uuid>.png
+  631 |    │                                          │
+  632 |    │ getImagePreview() → base64 PNG           │ path
+  633 |    ▼                                          ▼
+  634 | Renderer thumbnail                    IPC generate-what-to-say / chat
+  635 |                                               │
+  636 |                                               ▼
+  637 |                               validateImagePath() + perceptual hash cache
+  638 |                                               │
+  639 |                                               ▼
+  640 |                               ImageOptimizer (resize + JPEG + 3.5 MB cap)
+  641 |                                               │ optimized path
+  642 |                                               ▼
+  643 |                               VisionProviderFallbackChain
+  644 |                                  ├─ Natively → OpenAI → Gemini Flash
+  645 |                                  ├─ Claude → Gemini Pro → Groq
+  646 |                                  ├─ Ollama → Custom
+  647 |                                  └─ per-provider AbortController timeout
+  648 |                                               │
+  649 |                                               ▼
+  650 |                               first non-empty text + provider/model
+  651 |                                               │
+  652 |                                               ▼
+  653 |                               IntelligenceManager / LLMHelper
+  654 |                                               │ streamed tokens
+  655 |                                               ▼
+  656 |                               renderer → MessageRow → Markdown/Prism
+  657 | ```
+  658 | 
+  659 | ### Status and failure reporting
+  660 | 
+  661 | - `vision-analysis-status` drives the Screenshot Analysis progress chip.
+  662 | - `generate-what-to-say` returns structured status so the composer pill can show:
+  663 |   - `N screen attached`
+  664 |   - `Vision: <provider>`
+  665 |   - `No vision provider`
+  666 |   - `Vision failed`
+  667 |   - `Private mode blocked vision`
+  668 |   - `Screenshots disabled`
+  669 |   - `Vision timed out`
+  670 | - `latestVisionFailureReason` and `latestVisionProviderUsed/ModelUsed` persist after the turn for the tooltip.
+  671 | 
+  672 | ## 3.4 Notable safeguards
+  673 | 
+  674 | | Area | Safeguard |
+  675 | |---|---|
+  676 | | Path traversal | `validateImagePath` restricts to `userData`; `getScreenshotCommand` refuses shell paths outside `userData` |
+  677 | | Retina cropping | logical → device pixels via `scaleFactor` |
+  678 | | Multi-monitor | display_id matching + sharp stitching |
+  679 | | Provider limits | soft long-edge bounds + hard 3.5 MB cap with quality retry |
+  680 | | Privacy | `private_vision` blocks all non-local providers; `scopeAllowsScreenshots` gates before path resolution |
+  681 | | Cost/latency | perceptual-hash 5-min cache, optimizer cache, per-provider timeouts |
+  682 | | Audio silence | 8 s no-chunk watchdog, 12 s zero-fill detector, same-device detection |
+  683 | | STT storms | capped exponential backoff, jitter, 5 s stability reset, fatal-error stop |
+  684 | | Stream races | monotonic `_chatStreamId`, generation IDs in `IntelligenceEngine` |
+  685 | | Teardown races | JS-side post-stop guards, deferred native stop, listener strip before close |
+  686 | 
+  687 | ## 3.5 Risks / technical debt observed
+  688 | 
+  689 | 1. **`ScreenshotHelper.getImagePreview` is a 5 s retry loop** on the IPC path; if the OS is slow to flush, the caller blocks. Low frequency, but it is synchronous-ish latency.
+  690 | 2. **Two image-optimization entry points** (`ScreenUnderstandingService` chain and `optimizeImagesForVision`) use slightly different profiles; a shared policy object would reduce drift.
+  691 | 3. **`ImageOptimizer` caches by source path in the IPC helper** (`cacheKey: p`) rather than the perceptual hash, so the same screen re-captured to a new file is re-encoded. The vision chain does use the hash.
+  692 | 4. **Legacy OCR code remains** (`ScreenContextService`, `OcrProviderManager`, Tesseract) and is runtime-disabled; it is an attractive nuisance for future contributors.
+  693 | 5. **Reconnect policy divergence** (indefinite for Natively Pro vs bounded for Deepgram) is intentional but undocumented in a single place; operators reading logs must know which provider they are looking at.
+  694 | 6. **`main.ts:683` contains a commented-out `setupSystemAudioPipeline()` call**, so audio pipeline construction depends on the meeting-start path (`:2815`). That is correct today but fragile to reordering.
+  695 | 7. **Native module absence is only logged**, not surfaced: `SystemAudioCapture`/`MicrophoneCapture` constructors log an error and `start()` becomes a no-op if the `.node` binary is missing. The UI would show an empty transcript rather than "native audio module unavailable".
+  696 | 
+  697 | ---
+  698 | 
+  699 | ## Summary
+  700 | 
+  701 | - **Architecture**: Electron main owns all privileged work; preload exposes a typed `electronAPI`; React renderer only renders. Audio and screenshots enter main, become transcripts/optimized images, and leave as streamed tokens over dedicated IPC channels.
+  702 | - **UI**: `NativelyInterface.tsx` is a single memoized-heavy orchestrator around `MessageRow`/`HighlightedCode`, with a stable-width shell animation (600↔780 tween), code-visibility-driven expansion, two independent threads, and three appearance modes (dark, light, liquid glass).
+  703 | - **Pipelines**: system audio and mic are fully separated native captures with independent STT instances; reconnect is indefinite+jittered for Natively Pro and bounded for Deepgram; screenshots are captured/cropped/stitched as PNG, then optimized by sharp and dispatched through a first-success vision provider chain.
+

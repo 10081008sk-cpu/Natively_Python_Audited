@@ -1,0 +1,1979 @@
+===== FILE: dist-electron/electron/audio/LocalWhisperSTT.js | total lines: 1193 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __esm = (fn, res) => function __init() {
+    8 |   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // electron/audio/whisper/inferenceConfig.ts
+   33 | var inferenceConfig_exports = {};
+   34 | __export(inferenceConfig_exports, {
+   35 |   buildWorkerInitMessage: () => buildWorkerInitMessage,
+   36 |   resolveInferenceConfig: () => resolveInferenceConfig
+   37 | });
+   38 | function buildWorkerInitMessage(modelId) {
+   39 |   const { getModelsDir: getModelsDir2 } = (init_modelManager(), __toCommonJS(modelManager_exports));
+   40 |   const { executionProviders, dtype } = resolveInferenceConfig();
+   41 |   return {
+   42 |     type: "init",
+   43 |     modelId,
+   44 |     cacheDir: getModelsDir2(),
+   45 |     executionProviders,
+   46 |     dtype
+   47 |   };
+   48 | }
+   49 | function resolveInferenceConfig() {
+   50 |   const { platform, arch } = process;
+   51 |   if (platform === "darwin" && arch === "arm64") {
+   52 |     return { executionProviders: ["coreml", "cpu"], dtype: "fp32" };
+   53 |   }
+   54 |   if (platform === "win32") {
+   55 |     return { executionProviders: ["dml", "cpu"], dtype: WHISPER_SAFE_DTYPE };
+   56 |   }
+   57 |   return { executionProviders: ["cpu"], dtype: WHISPER_SAFE_DTYPE };
+   58 | }
+   59 | var WHISPER_SAFE_DTYPE;
+   60 | var init_inferenceConfig = __esm({
+   61 |   "electron/audio/whisper/inferenceConfig.ts"() {
+   62 |     WHISPER_SAFE_DTYPE = {
+   63 |       encoder_model: "fp32",
+   64 |       decoder_model: "q8",
+   65 |       decoder_model_merged: "q8",
+   66 |       decoder_with_past_model: "q8"
+   67 |     };
+   68 |   }
+   69 | });
+   70 | 
+   71 | // electron/audio/whisper/modelManager.ts
+   72 | var modelManager_exports = {};
+   73 | __export(modelManager_exports, {
+   74 |   configureTransformersCache: () => configureTransformersCache,
+   75 |   deleteModel: () => deleteModel,
+   76 |   getAvailableModels: () => getAvailableModels,
+   77 |   getModelsDir: () => getModelsDir,
+   78 |   isModelCached: () => isModelCached
+   79 | });
+   80 | function getModelsDir() {
+   81 |   const { app: app2 } = require("electron");
+   82 |   return import_path.default.join(app2.getPath("userData"), "whisper-models");
+   83 | }
+   84 | function configureTransformersCache() {
+   85 |   new Function('return import("@huggingface/transformers")')().then(({ env }) => {
+   86 |     env.cacheDir = getModelsDir();
+   87 |     env.allowRemoteModels = true;
+   88 |   }).catch(() => {
+   89 |   });
+   90 | }
+   91 | function modelIdToCacheDir(modelId) {
+   92 |   return modelId;
+   93 | }
+   94 | function dtypeForFile(file, dtype) {
+   95 |   if (typeof dtype === "string") return dtype;
+   96 |   return dtype[file] ?? "fp32";
+   97 | }
+   98 | function onnxFilename(basename, dt) {
+   99 |   return `${basename}${DTYPE_SUFFIX[dt] ?? ""}.onnx`;
+  100 | }
+  101 | function expectedOnnxFiles(dtype) {
+  102 |   const enc = onnxFilename("encoder_model", dtypeForFile("encoder_model", dtype));
+  103 |   const merged = onnxFilename("decoder_model_merged", dtypeForFile("decoder_model_merged", dtype));
+  104 |   const split = [
+  105 |     onnxFilename("decoder_model", dtypeForFile("decoder_model", dtype)),
+  106 |     onnxFilename("decoder_with_past_model", dtypeForFile("decoder_with_past_model", dtype))
+  107 |   ];
+  108 |   return { encoder: enc, decoderOptions: [[merged], split] };
+  109 | }
+  110 | function isModelCached(modelId, dtype) {
+  111 |   const cacheDir = getModelsDir();
+  112 |   const modelDir = import_path.default.join(cacheDir, modelIdToCacheDir(modelId));
+  113 |   if (!import_fs.default.existsSync(modelDir)) return false;
+  114 |   if (!dtype) {
+  115 |     try {
+  116 |       return import_fs.default.readdirSync(modelDir).length > 0;
+  117 |     } catch {
+  118 |       return false;
+  119 |     }
+  120 |   }
+  121 |   const onnxDir = import_path.default.join(modelDir, "onnx");
+  122 |   if (!import_fs.default.existsSync(onnxDir)) return false;
+  123 |   const { encoder, decoderOptions } = expectedOnnxFiles(dtype);
+  124 |   if (!import_fs.default.existsSync(import_path.default.join(onnxDir, encoder))) return false;
+  125 |   return decoderOptions.some((opt) => opt.every((f) => import_fs.default.existsSync(import_path.default.join(onnxDir, f))));
+  126 | }
+  127 | function getAvailableModels() {
+  128 |   let dtype;
+  129 |   try {
+  130 |     const { resolveInferenceConfig: resolveInferenceConfig2 } = (init_inferenceConfig(), __toCommonJS(inferenceConfig_exports));
+  131 |     dtype = resolveInferenceConfig2().dtype;
+  132 |   } catch {
+  133 |     dtype = void 0;
+  134 |   }
+  135 |   return MODEL_CATALOG.map((m) => ({
+  136 |     ...m,
+  137 |     status: isModelCached(m.id, dtype) ? "available" : "missing"
+  138 |   }));
+  139 | }
+  140 | function deleteModel(modelId) {
+  141 |   const cacheDir = getModelsDir();
+  142 |   const modelDir = import_path.default.join(cacheDir, modelIdToCacheDir(modelId));
+  143 |   if (import_fs.default.existsSync(modelDir)) {
+  144 |     import_fs.default.rmSync(modelDir, { recursive: true, force: true });
+  145 |     console.log(`[modelManager] Deleted model: ${modelId}`);
+  146 |   }
+  147 | }
+  148 | var import_path, import_fs, MODEL_CATALOG, DTYPE_SUFFIX;
+  149 | var init_modelManager = __esm({
+  150 |   "electron/audio/whisper/modelManager.ts"() {
+  151 |     import_path = __toESM(require("path"));
+  152 |     import_fs = __toESM(require("fs"));
+  153 |     MODEL_CATALOG = [
+  154 |       // ── Moonshine — streaming-native ASR. ~100× lower latency than Whisper Large v3.
+  155 |       //     Encoder caching + decoder state reuse. English-only. Best choice for live use.
+  156 |       { id: "onnx-community/moonshine-tiny-ONNX", name: "Moonshine Tiny", sizeMb: 26, speed: "very-fast", accuracy: "good", multilingual: false, status: "missing", streaming: true },
+  157 |       { id: "onnx-community/moonshine-base-ONNX", name: "Moonshine Base", sizeMb: 60, speed: "very-fast", accuracy: "very-high", multilingual: false, status: "missing", streaming: true },
+  158 |       // ── Distil-Whisper — same architecture as Whisper, distilled to 1/2 layers,
+  159 |       //     ~6× faster CPU/GPU at near-equivalent WER. English-only.
+  160 |       { id: "distil-whisper/distil-small.en", name: "Distil Small EN", sizeMb: 164, speed: "very-fast", accuracy: "high", multilingual: false, status: "missing", distilled: true },
+  161 |       { id: "distil-whisper/distil-medium.en", name: "Distil Medium EN", sizeMb: 383, speed: "fast", accuracy: "very-high", multilingual: false, status: "missing", distilled: true },
+  162 |       { id: "distil-whisper/distil-large-v3", name: "Distil Large v3", sizeMb: 731, speed: "medium", accuracy: "very-high", multilingual: false, status: "missing", distilled: true },
+  163 |       { id: "distil-whisper/distil-large-v2", name: "Distil Large v2", sizeMb: 731, speed: "medium", accuracy: "very-high", multilingual: false, status: "missing", distilled: true },
+  164 |       // ── Whisper Large v3 Turbo — 6× faster than Large v3, multilingual.
+  165 |       { id: "onnx-community/whisper-large-v3-turbo-ONNX", name: "Whisper Large v3 Turbo", sizeMb: 1031, speed: "medium", accuracy: "very-high", multilingual: true, status: "missing" },
+  166 |       // ── Standard Whisper
+  167 |       { id: "Xenova/whisper-tiny.en", name: "Tiny English", sizeMb: 39, speed: "very-fast", accuracy: "decent", multilingual: false, status: "missing" },
+  168 |       { id: "Xenova/whisper-tiny", name: "Tiny Multilingual", sizeMb: 74, speed: "very-fast", accuracy: "decent", multilingual: true, status: "missing" },
+  169 |       { id: "Xenova/whisper-base.en", name: "Base English", sizeMb: 142, speed: "fast", accuracy: "good", multilingual: false, status: "missing" },
+  170 |       { id: "Xenova/whisper-base", name: "Base Multilingual", sizeMb: 145, speed: "fast", accuracy: "good", multilingual: true, status: "missing" },
+  171 |       { id: "Xenova/whisper-small.en", name: "Small English", sizeMb: 244, speed: "medium", accuracy: "high", multilingual: false, status: "missing" },
+  172 |       { id: "Xenova/whisper-small", name: "Small Multilingual", sizeMb: 466, speed: "medium", accuracy: "high", multilingual: true, status: "missing" },
+  173 |       { id: "Xenova/whisper-medium.en", name: "Medium English", sizeMb: 1500, speed: "slow", accuracy: "very-high", multilingual: false, status: "missing", requiresAppleSilicon: true },
+  174 |       { id: "Xenova/whisper-medium", name: "Medium Multilingual", sizeMb: 1530, speed: "slow", accuracy: "very-high", multilingual: true, status: "missing", requiresAppleSilicon: true }
+  175 |     ];
+  176 |     DTYPE_SUFFIX = {
+  177 |       fp32: "",
+  178 |       fp16: "_fp16",
+  179 |       int8: "_int8",
+  180 |       uint8: "_uint8",
+  181 |       q8: "_quantized",
+  182 |       q4: "_q4",
+  183 |       q4f16: "_q4f16",
+  184 |       bnb4: "_bnb4"
+  185 |     };
+  186 |   }
+  187 | });
+  188 | 
+  189 | // electron/services/SettingsManager.ts
+  190 | var SettingsManager_exports = {};
+  191 | __export(SettingsManager_exports, {
+  192 |   SettingsManager: () => SettingsManager,
+  193 |   VALID_SCREEN_UNDERSTANDING_MODES: () => VALID_SCREEN_UNDERSTANDING_MODES
+  194 | });
+  195 | var import_electron, import_fs2, import_path3, VALID_SCREEN_UNDERSTANDING_MODES, LEGACY_SCREEN_MODE_MIGRATION, SettingsManager;
+  196 | var init_SettingsManager = __esm({
+  197 |   "electron/services/SettingsManager.ts"() {
+  198 |     import_electron = require("electron");
+  199 |     import_fs2 = __toESM(require("fs"));
+  200 |     import_path3 = __toESM(require("path"));
+  201 |     VALID_SCREEN_UNDERSTANDING_MODES = ["vision_first", "vision_only", "private_vision"];
+  202 |     LEGACY_SCREEN_MODE_MIGRATION = {
+  203 |       auto: "vision_first",
+  204 |       balanced: "vision_first",
+  205 |       best: "vision_first",
+  206 |       fast: "vision_first",
+  207 |       ocr_only: "vision_first",
+  208 |       private: "private_vision"
+  209 |     };
+  210 |     SettingsManager = class _SettingsManager {
+  211 |       static instance;
+  212 |       settings = {};
+  213 |       settingsPath;
+  214 |       constructor() {
+  215 |         if (!import_electron.app.isReady()) {
+  216 |           throw new Error("[SettingsManager] Cannot initialize before app.whenReady()");
+  217 |         }
+  218 |         this.settingsPath = import_path3.default.join(import_electron.app.getPath("userData"), "settings.json");
+  219 |         this.loadSettings();
+  220 |       }
+  221 |       static getInstance() {
+  222 |         if (!_SettingsManager.instance) {
+  223 |           _SettingsManager.instance = new _SettingsManager();
+  224 |         }
+  225 |         return _SettingsManager.instance;
+  226 |       }
+  227 |       get(key) {
+  228 |         return this.settings[key];
+  229 |       }
+  230 |       set(key, value) {
+  231 |         this.settings[key] = value;
+  232 |         this.saveSettings();
+  233 |       }
+  234 |       // Resolved screen-understanding mode with default and runtime validation.
+  235 |       // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+  236 |       getScreenUnderstandingMode() {
+  237 |         const stored = this.settings.screenUnderstandingMode;
+  238 |         if (stored && VALID_SCREEN_UNDERSTANDING_MODES.includes(stored)) {
+  239 |           return stored;
+  240 |         }
+  241 |         return "vision_first";
+  242 |       }
+  243 |       setScreenUnderstandingMode(mode) {
+  244 |         if (!VALID_SCREEN_UNDERSTANDING_MODES.includes(mode)) {
+  245 |           throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+  246 |         }
+  247 |         this.settings.screenUnderstandingMode = mode;
+  248 |         this.saveSettings();
+  249 |       }
+  250 |       getTechnicalInterviewVisionFirst() {
+  251 |         return this.settings.technicalInterviewVisionFirst !== false;
+  252 |       }
+  253 |       loadSettings() {
+  254 |         try {
+  255 |           if (import_fs2.default.existsSync(this.settingsPath)) {
+  256 |             const data = import_fs2.default.readFileSync(this.settingsPath, "utf8");
+  257 |             try {
+  258 |               const parsed = JSON.parse(data);
+  259 |               if (typeof parsed === "object" && parsed !== null) {
+  260 |                 this.settings = parsed;
+  261 |                 this.migrateLegacySettings();
+  262 |                 console.log("[SettingsManager] Settings loaded successfully", { keys: Object.keys(this.settings).length });
+  263 |               } else {
+  264 |                 throw new Error("Settings JSON is not a valid object");
+  265 |               }
+  266 |             } catch (parseError) {
+  267 |               console.error("[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:", parseError);
+  268 |               this.settings = {};
+  269 |             }
+  270 |             console.log("[SettingsManager] Settings loaded");
+  271 |           }
+  272 |         } catch (e) {
+  273 |           console.error("[SettingsManager] Failed to read settings file:", e);
+  274 |           this.settings = {};
+  275 |         }
+  276 |       }
+  277 |       // Normalize legacy screen-understanding mode values written by older builds.
+  278 |       // Runs once on load; rewrites settings.json if any migration was applied.
+  279 |       migrateLegacySettings() {
+  280 |         const raw = this.settings.screenUnderstandingMode;
+  281 |         if (!raw) return;
+  282 |         if (VALID_SCREEN_UNDERSTANDING_MODES.includes(raw)) return;
+  283 |         const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  284 |         if (migrated) {
+  285 |           console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" \u2192 "${migrated}" (OCR runtime path removed)`);
+  286 |           this.settings.screenUnderstandingMode = migrated;
+  287 |           this.saveSettings();
+  288 |         } else {
+  289 |           console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" \u2014 defaulting to vision_first`);
+  290 |           this.settings.screenUnderstandingMode = "vision_first";
+  291 |           this.saveSettings();
+  292 |         }
+  293 |       }
+  294 |       saveSettings() {
+  295 |         try {
+  296 |           const tmpPath = this.settingsPath + ".tmp";
+  297 |           import_fs2.default.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  298 |           import_fs2.default.renameSync(tmpPath, this.settingsPath);
+  299 |         } catch (e) {
+  300 |           console.error("[SettingsManager] Failed to save settings:", e);
+  301 |         }
+  302 |       }
+  303 |     };
+  304 |   }
+  305 | });
+  306 | 
+  307 | // electron/audio/LocalWhisperSTT.ts
+  308 | var LocalWhisperSTT_exports = {};
+  309 | __export(LocalWhisperSTT_exports, {
+  310 |   LocalWhisperSTT: () => LocalWhisperSTT
+  311 | });
+  312 | module.exports = __toCommonJS(LocalWhisperSTT_exports);
+  313 | var import_events = require("events");
+  314 | var import_worker_threads2 = require("worker_threads");
+  315 | var import_path4 = __toESM(require("path"));
+  316 | 
+  317 | // electron/audio/whisper/audioResampler.ts
+  318 | function resampleToF32(chunk, inputSampleRate) {
+  319 |   const TARGET_RATE = 16e3;
+  320 |   const inputSamples = chunk.byteLength / 2;
+  321 |   const input = new Float32Array(inputSamples);
+  322 |   for (let i = 0; i < inputSamples; i++) {
+  323 |     input[i] = chunk.readInt16LE(i * 2) / 32768;
+  324 |   }
+  325 |   if (inputSampleRate === TARGET_RATE) {
+  326 |     return input;
+  327 |   }
+  328 |   const ratio = inputSampleRate / TARGET_RATE;
+  329 |   const outputLength = Math.round(inputSamples / ratio);
+  330 |   const output = new Float32Array(outputLength);
+  331 |   for (let i = 0; i < outputLength; i++) {
+  332 |     const srcPos = i * ratio;
+  333 |     const srcIdx = Math.floor(srcPos);
+  334 |     const frac = srcPos - srcIdx;
+  335 |     const s0 = input[srcIdx] ?? 0;
+  336 |     const s1 = input[srcIdx + 1] ?? s0;
+  337 |     output[i] = s0 + frac * (s1 - s0);
+  338 |   }
+  339 |   return output;
+  340 | }
+  341 | 
+  342 | // electron/audio/whisper/vadProcessor.ts
+  343 | var WINDOW_SIZE = 480;
+  344 | var RMS_THRESHOLD = 8e-3;
+  345 | var HANGOVER_FRAMES = 10;
+  346 | var MIN_SPEECH_FRAMES = 4;
+  347 | var MAX_SPEECH_MS = 15e3;
+  348 | function rms(samples, start, end) {
+  349 |   let sum = 0;
+  350 |   for (let i = start; i < end; i++) {
+  351 |     sum += samples[i] * samples[i];
+  352 |   }
+  353 |   return Math.sqrt(sum / (end - start));
+  354 | }
+  355 | var VadProcessor = class {
+  356 |   buffer = [];
+  357 |   speechBuffer = [];
+  358 |   hangoverCount = 0;
+  359 |   inSpeech = false;
+  360 |   speechFrameCount = 0;
+  361 |   speechDurationMs = 0;
+  362 |   // Monotonic counter incremented every time a new speech segment opens.
+  363 |   // Allows callers to detect segment transitions even when push() opens-and-
+  364 |   // closes (or closes-and-reopens) within a single buffer — boolean
+  365 |   // edge-detection on isInSpeech() can miss those cases.
+  366 |   segmentIdCounter = 0;
+  367 |   push(samples) {
+  368 |     const segments = [];
+  369 |     let input = samples;
+  370 |     if (this.buffer.length > 0) {
+  371 |       const totalLen = this.buffer.reduce((acc, f) => acc + f.length, 0) + samples.length;
+  372 |       const merged = new Float32Array(totalLen);
+  373 |       let pos = 0;
+  374 |       for (const f of this.buffer) {
+  375 |         merged.set(f, pos);
+  376 |         pos += f.length;
+  377 |       }
+  378 |       merged.set(samples, pos);
+  379 |       input = merged;
+  380 |       this.buffer = [];
+  381 |     }
+  382 |     let offset = 0;
+  383 |     while (offset + WINDOW_SIZE <= input.length) {
+  384 |       const window = input.subarray(offset, offset + WINDOW_SIZE);
+  385 |       offset += WINDOW_SIZE;
+  386 |       const energy = rms(window, 0, window.length);
+  387 |       const isSpeech = energy >= RMS_THRESHOLD;
+  388 |       if (isSpeech) {
+  389 |         this.hangoverCount = HANGOVER_FRAMES;
+  390 |         if (!this.inSpeech) {
+  391 |           this.inSpeech = true;
+  392 |           this.speechFrameCount = 0;
+  393 |           this.speechDurationMs = 0;
+  394 |           this.speechBuffer = [];
+  395 |           this.segmentIdCounter++;
+  396 |         }
+  397 |       }
+  398 |       if (this.inSpeech) {
+  399 |         this.speechBuffer.push(window.slice());
+  400 |         this.speechFrameCount++;
+  401 |         this.speechDurationMs += 30;
+  402 |         if (!isSpeech) {
+  403 |           this.hangoverCount--;
+  404 |         }
+  405 |         if (this.speechDurationMs >= MAX_SPEECH_MS) {
+  406 |           const seg = this.buildSegment();
+  407 |           if (seg) segments.push(seg);
+  408 |           this.resetSpeech();
+  409 |         } else if (this.hangoverCount <= 0) {
+  410 |           if (this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+  411 |             const seg = this.buildSegment();
+  412 |             if (seg) segments.push(seg);
+  413 |           }
+  414 |           this.resetSpeech();
+  415 |         }
+  416 |       }
+  417 |     }
+  418 |     if (offset < input.length) {
+  419 |       this.buffer.push(input.subarray(offset).slice());
+  420 |     }
+  421 |     return segments;
+  422 |   }
+  423 |   /**
+  424 |    * Returns the audio accumulated in the currently-open speech segment
+  425 |    * WITHOUT closing it. Used by the streaming inference loop to run
+  426 |    * partial Whisper passes while the user is still speaking.
+  427 |    * Returns null when no segment is open or the buffer is empty.
+  428 |    *
+  429 |    * IMPORTANT: the returned `samples` Float32Array is freshly allocated
+  430 |    * and OWNED by the caller — they may transfer / mutate it freely. (No
+  431 |    * caching today; if a cache is reintroduced, callers must `.slice()`
+  432 |    * before any postMessage transfer to avoid detaching the cached buffer.)
+  433 |    */
+  434 |   peekOpenSegment() {
+  435 |     if (!this.inSpeech || this.speechBuffer.length === 0) return null;
+  436 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  437 |     if (totalLen === 0) return null;
+  438 |     const combined = new Float32Array(totalLen);
+  439 |     let pos = 0;
+  440 |     for (const frame of this.speechBuffer) {
+  441 |       combined.set(frame, pos);
+  442 |       pos += frame.length;
+  443 |     }
+  444 |     return { samples: combined, durationMs: this.speechDurationMs };
+  445 |   }
+  446 |   /**
+  447 |    * Soft-commit: emits the currently-open segment as a closed segment AND
+  448 |    * carries the last ~SOFT_COMMIT_TAIL_FRAMES (300ms) of audio forward so
+  449 |    * the next segment has acoustic context across the cut. Without the tail
+  450 |    * keep, Whisper's first words on the post-commit segment frequently miss
+  451 |    * because there's no audio overlap and no decoder conditioning.
+  452 |    */
+  453 |   softCommit() {
+  454 |     if (!this.inSpeech) return null;
+  455 |     const seg = this.buildSegment();
+  456 |     const TAIL_FRAMES = Math.min(10, this.speechBuffer.length);
+  457 |     const tail = TAIL_FRAMES > 0 ? this.speechBuffer.slice(-TAIL_FRAMES) : [];
+  458 |     this.resetSpeech();
+  459 |     if (tail.length > 0) {
+  460 |       this.inSpeech = true;
+  461 |       this.speechBuffer = tail;
+  462 |       this.speechFrameCount = tail.length;
+  463 |       this.speechDurationMs = tail.length * 30;
+  464 |       this.hangoverCount = HANGOVER_FRAMES;
+  465 |       this.segmentIdCounter++;
+  466 |     }
+  467 |     return seg;
+  468 |   }
+  469 |   isInSpeech() {
+  470 |     return this.inSpeech;
+  471 |   }
+  472 |   /**
+  473 |    * Monotonic id of the currently-open speech segment. Increments each time
+  474 |    * a new segment opens. Stable while a segment is open; equals the most
+  475 |    * recent open's id immediately after that segment closes (until the next
+  476 |    * one opens). Use this to detect "the open segment is no longer the same
+  477 |    * one we were tracking" without relying on isInSpeech() boolean edges.
+  478 |    */
+  479 |   currentSegmentId() {
+  480 |     return this.segmentIdCounter;
+  481 |   }
+  482 |   flush() {
+  483 |     const segments = [];
+  484 |     if (this.inSpeech && this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+  485 |       const seg = this.buildSegment();
+  486 |       if (seg) segments.push(seg);
+  487 |     }
+  488 |     this.resetSpeech();
+  489 |     this.buffer = [];
+  490 |     return segments;
+  491 |   }
+  492 |   reset() {
+  493 |     this.resetSpeech();
+  494 |     this.buffer = [];
+  495 |   }
+  496 |   buildSegment() {
+  497 |     if (this.speechBuffer.length === 0) return null;
+  498 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  499 |     const combined = new Float32Array(totalLen);
+  500 |     let pos = 0;
+  501 |     for (const frame of this.speechBuffer) {
+  502 |       combined.set(frame, pos);
+  503 |       pos += frame.length;
+  504 |     }
+  505 |     return { samples: combined, durationMs: this.speechDurationMs };
+  506 |   }
+  507 |   resetSpeech() {
+  508 |     this.inSpeech = false;
+  509 |     this.hangoverCount = 0;
+  510 |     this.speechFrameCount = 0;
+  511 |     this.speechDurationMs = 0;
+  512 |     this.speechBuffer = [];
+  513 |   }
+  514 | };
+  515 | 
+  516 | // electron/audio/whisper/hallucinationFilter.ts
+  517 | var EXACT_BLOCKS = /* @__PURE__ */ new Set([
+  518 |   "[music]",
+  519 |   "[applause]",
+  520 |   "[inaudible]",
+  521 |   "[blank_audio]",
+  522 |   "[silence]",
+  523 |   "(music)",
+  524 |   "(upbeat music)",
+  525 |   "(sad music)",
+  526 |   "(dramatic music)",
+  527 |   "(laughing)",
+  528 |   "(laughter)",
+  529 |   "(laughs)",
+  530 |   "(chuckles)",
+  531 |   "(clicks)",
+  532 |   "(clicking)",
+  533 |   "(clapping)",
+  534 |   "(gunshot)",
+  535 |   "(explosion)",
+  536 |   "(funky music)",
+  537 |   "(speaking in foreign language)",
+  538 |   "(foreign language)",
+  539 |   "thank you for watching",
+  540 |   "thanks for watching",
+  541 |   "you",
+  542 |   "bye",
+  543 |   "...",
+  544 |   ".",
+  545 |   "[music]",
+  546 |   "happy new year",
+  547 |   "subscribe",
+  548 |   "like and subscribe"
+  549 | ]);
+  550 | var BRACKET_TOKEN_RE = /^\[.*\]$/;
+  551 | var PAREN_TOKEN_RE = /^\(.*\)$/;
+  552 | var FOREIGN_SCRIPT_RE = /[\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF]/;
+  553 | function filterHallucination(text) {
+  554 |   const trimmed = text.trim();
+  555 |   if (trimmed.length < 2) return "";
+  556 |   const lower = trimmed.toLowerCase();
+  557 |   if (EXACT_BLOCKS.has(lower)) return "";
+  558 |   if (BRACKET_TOKEN_RE.test(trimmed)) return "";
+  559 |   if (PAREN_TOKEN_RE.test(trimmed)) return "";
+  560 |   if (FOREIGN_SCRIPT_RE.test(trimmed)) return "";
+  561 |   return trimmed;
+  562 | }
+  563 | 
+  564 | // electron/audio/LocalWhisperSTT.ts
+  565 | init_modelManager();
+  566 | 
+  567 | // electron/audio/whisper/modelPreloader.ts
+  568 | var import_worker_threads = require("worker_threads");
+  569 | var import_path2 = __toESM(require("path"));
+  570 | init_inferenceConfig();
+  571 | var ModelPreloader = class {
+  572 |   warmWorker = null;
+  573 |   warmModelId = null;
+  574 |   loadingWorker = null;
+  575 |   pendingModelId = null;
+  576 |   loading = false;
+  577 |   /**
+  578 |    * Warm up a worker for the given model ID.
+  579 |    * Safe to call multiple times — no-ops if already warm or loading for the same model.
+  580 |    * Cancels an in-progress load if a different model is requested.
+  581 |    */
+  582 |   preload(modelId) {
+  583 |     if (this.warmModelId === modelId && this.warmWorker) return;
+  584 |     if (this.pendingModelId === modelId && this.loading) return;
+  585 |     if (this.loadingWorker) {
+  586 |       this.loadingWorker.terminate();
+  587 |       this.loadingWorker = null;
+  588 |     }
+  589 |     if (this.warmWorker) {
+  590 |       this.warmWorker.terminate();
+  591 |       this.warmWorker = null;
+  592 |       this.warmModelId = null;
+  593 |     }
+  594 |     this.loading = true;
+  595 |     this.pendingModelId = modelId;
+  596 |     console.log(`[ModelPreloader] Warming worker for ${modelId}...`);
+  597 |     const workerPath = import_path2.default.join(__dirname, "whisperWorker.js");
+  598 |     const w = new import_worker_threads.Worker(workerPath);
+  599 |     this.loadingWorker = w;
+  600 |     w.on("message", (msg) => {
+  601 |       if (msg.type === "ready") {
+  602 |         console.log(`[ModelPreloader] Worker warm for ${modelId}`);
+  603 |         this.warmWorker = w;
+  604 |         this.loadingWorker = null;
+  605 |         this.warmModelId = modelId;
+  606 |         this.pendingModelId = null;
+  607 |         this.loading = false;
+  608 |       } else if (msg.type === "error") {
+  609 |         console.warn(`[ModelPreloader] Worker init failed: ${msg.message}`);
+  610 |         w.terminate();
+  611 |         this.loadingWorker = null;
+  612 |         this.pendingModelId = null;
+  613 |         this.loading = false;
+  614 |       }
+  615 |     });
+  616 |     w.on("error", (err) => {
+  617 |       console.warn("[ModelPreloader] Worker error:", err.message);
+  618 |       this.loadingWorker = null;
+  619 |       this.pendingModelId = null;
+  620 |       this.loading = false;
+  621 |     });
+  622 |     w.postMessage(buildWorkerInitMessage(modelId));
+  623 |   }
+  624 |   /**
+  625 |    * Hand off the warm worker to a caller and clear the cache.
+  626 |    * Returns null if no warm worker is available for that model ID.
+  627 |    */
+  628 |   takeWarmWorker(modelId) {
+  629 |     if (this.warmModelId === modelId && this.warmWorker) {
+  630 |       const w = this.warmWorker;
+  631 |       this.warmWorker = null;
+  632 |       this.warmModelId = null;
+  633 |       console.log(`[ModelPreloader] Handing off warm worker for ${modelId}`);
+  634 |       return w;
+  635 |     }
+  636 |     return null;
+  637 |   }
+  638 |   isWarm(modelId) {
+  639 |     return this.warmModelId === modelId && this.warmWorker !== null;
+  640 |   }
+  641 |   terminate() {
+  642 |     this.loadingWorker?.terminate();
+  643 |     this.loadingWorker = null;
+  644 |     this.warmWorker?.terminate();
+  645 |     this.warmWorker = null;
+  646 |     this.warmModelId = null;
+  647 |     this.pendingModelId = null;
+  648 |     this.loading = false;
+  649 |   }
+  650 | };
+  651 | var modelPreloader = new ModelPreloader();
+  652 | 
+  653 | // electron/audio/LocalWhisperSTT.ts
+  654 | init_inferenceConfig();
+  655 | var LocalWhisperSTT = class _LocalWhisperSTT extends import_events.EventEmitter {
+  656 |   modelId;
+  657 |   inputSampleRate = 48e3;
+  658 |   language = "auto";
+  659 |   // Optional context-biasing prompt sent out-of-band to the worker via
+  660 |   // `setPrompt` messages. The worker tokenizes once and reuses the IDs
+  661 |   // for every transcribe (see whisperWorker.ts updatePromptCache). 224
+  662 |   // Whisper-decoder tokens cap is enforced worker-side. No-op for Moonshine.
+  663 |   contextPrompt = "";
+  664 |   contextPromptSentToWorker = "";
+  665 |   // Char-length cap to prevent enormous strings from being copied through
+  666 |   // worker IPC. ~8KB is well above 224 Whisper tokens (~3-4 chars/token).
+  667 |   static PROMPT_MAX_CHARS = 8e3;
+  668 |   // ── Latency telemetry ──────────────────────────────────────────────
+  669 |   // Perceived latency tracking. Two metrics:
+  670 |   //   firstPartial = ms from VAD opening a segment → first agreed/committed
+  671 |   //                  prefix emit (LocalAgreement-2 needs two streaming ticks
+  672 |   //                  to converge, so this is NOT "first inference time").
+  673 |   //   final        = ms from VAD opening a segment → final transcript emit.
+  674 |   // Boundary detection uses VadProcessor.currentSegmentId() (monotonic
+  675 |   // counter) instead of boolean edges on isInSpeech() — boolean edges miss
+  676 |   // open+close-in-one-push and close+open-in-one-push patterns.
+  677 |   trackedSegmentId = 0;
+  678 |   segmentOpenedAt = 0;
+  679 |   firstPartialEmittedForSegment = 0;
+  680 |   firstPartialLatencies = [];
+  681 |   finalLatencies = [];
+  682 |   static LATENCY_WINDOW = 100;
+  683 |   static LATENCY_LOG_EVERY = 20;
+  684 |   // Sanity clamp: any latency outside this range is treated as a tracking
+  685 |   // bug (e.g. clock issue, missed segment id) and discarded so it can't
+  686 |   // pollute p95/p99.
+  687 |   static LATENCY_MAX_MS = 6e4;
+  688 |   latencyLogCounter = 0;
+  689 |   // Optional channel label ('mic' / 'system') — disambiguates log lines
+  690 |   // when both LocalWhisperSTT instances run the same model.
+  691 |   channelLabel = "";
+  692 |   worker = null;
+  693 |   vad = null;
+  694 |   isActive = false;
+  695 |   taskCounter = 0;
+  696 |   workerReady = false;
+  697 |   isDrainingFinals = false;
+  698 |   drainingFinalsInFlight = 0;
+  699 |   // Pending audio waiting for the worker to become ready. Always finals —
+  700 |   // streaming partials are never queued (they're best-effort and only fire
+  701 |   // while a segment is open AND the worker is ready).
+  702 |   pendingAudio = [];
+  703 |   // Gap-flush: ensures a segment closes even if Rust SilenceSuppressor
+  704 |   // stops sending audio before VAD's hangover completes.
+  705 |   gapFlushTimer = null;
+  706 |   static GAP_FLUSH_MS = 400;
+  707 |   // 5s grace timer for the previous worker to finish in-flight transcribes
+  708 |   // before we terminate it. Tracked so rapid stop/start cycles or app quit
+  709 |   // don't pin the event loop with stale termination timers.
+  710 |   workerTerminateTimer = null;
+  711 |   // Streaming inference loop state.
+  712 |   // Self-chaining setTimeout (not setInterval) so the delay can adapt at
+  713 |   // each tick — the worker can be slower than STREAMING_INTERVAL_MS for
+  714 |   // larger models (whisper-medium ~3-5s, whisper-large ~5-10s); piling up
+  715 |   // ticks against an in-flight inference just churns the JS event loop.
+  716 |   streamingTimer = null;
+  717 |   // Tuned per model family at construction time (see resolveStreamingProfile).
+  718 |   streamingIntervalBaseMs;
+  719 |   streamingMinAudioMs;
+  720 |   skipAgreement;
+  721 |   static STREAMING_INTERVAL_MAX_MS = 12e3;
+  722 |   static MAX_SEGMENT_MS = 14e3;
+  723 |   // soft-commit before VAD's 15s hard-flush
+  724 |   // Backoff: count consecutive ticks where we couldn't dispatch (worker
+  725 |   // busy or no open segment with enough audio). After 3 in a row, double
+  726 |   // the next delay; reset to base on a successful dispatch.
+  727 |   streamingStallCount = 0;
+  728 |   streamingNextDelayMs = 0;
+  729 |   // set in constructor from streamingIntervalBaseMs
+  730 |   // LocalAgreement-2 state. We hold the last partial transcript, and when
+  731 |   // the next partial arrives we emit the longest common prefix as the
+  732 |   // "stable" interim. The lastEmittedText is what we've already shown.
+  733 |   lastPartialText = "";
+  734 |   lastEmittedText = "";
+  735 |   streamingTaskInFlight = false;
+  736 |   streamingTaskId = null;
+  737 |   constructor(modelId) {
+  738 |     super();
+  739 |     this.modelId = modelId;
+  740 |     configureTransformersCache();
+  741 |     new Function('return import("@huggingface/transformers")')().then(({ env }) => {
+  742 |       const { app: app2 } = require("electron");
+  743 |       const path5 = require("path");
+  744 |       env.allowRemoteModels = false;
+  745 |       env.allowLocalModels = true;
+  746 |       env.localModelPath = app2.isPackaged ? path5.join(process.resourcesPath, "assets", "models") : path5.join(__dirname, "..", "..", "resources", "models");
+  747 |       console.log(`[Whisper Environment] Offline Model Directory mapped to: ${env.localModelPath}`);
+  748 |     }).catch(() => {
+  749 |     });
+  750 |     const settings = (init_SettingsManager(), __toCommonJS(SettingsManager_exports)).SettingsManager.getInstance();
+  751 |     const sttLanguage = settings.get("sttLanguage") || settings.get("audio.sttLanguage") || "auto";
+  752 |     this.language = sttLanguage;
+  753 |     console.log(`[LocalWhisperSTT] Language set to: ${this.language}`);
+  754 |     const profile = _LocalWhisperSTT.resolveStreamingProfile(modelId);
+  755 |     this.streamingIntervalBaseMs = profile.intervalMs;
+  756 |     this.streamingMinAudioMs = profile.minAudioMs;
+  757 |     this.skipAgreement = profile.skipAgreement;
+  758 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  759 |     console.log(`[LocalWhisperSTT] streaming profile for ${modelId}: interval=${profile.intervalMs}ms minAudio=${profile.minAudioMs}ms skipAgreement=${profile.skipAgreement}`);
+  760 |   }
+  761 |   /**
+  762 |    * Per-model streaming-loop profile. Faster, more aggressive parameters
+  763 |    * for streaming-class models (Moonshine) — they finish each pass in
+  764 |    * <200ms and produce stable output, so we can poll often and emit
+  765 |    * partials directly without LocalAgreement-2's two-pass confirmation.
+  766 |    */
+  767 |   static resolveStreamingProfile(modelId) {
+  768 |     if (modelId.toLowerCase().includes("moonshine")) {
+  769 |       return { intervalMs: 750, minAudioMs: 400, skipAgreement: true };
+  770 |     }
+  771 |     return { intervalMs: 1500, minAudioMs: 800, skipAgreement: false };
+  772 |   }
+  773 |   setSampleRate(rate) {
+  774 |     this.inputSampleRate = rate;
+  775 |   }
+  776 |   setAudioChannelCount(_count) {
+  777 |   }
+  778 |   setRecognitionLanguage(key) {
+  779 |     this.language = key || "auto";
+  780 |   }
+  781 |   setCredentials(_credPath) {
+  782 |   }
+  783 |   /**
+  784 |    * Optional human-readable channel label (e.g. 'mic', 'system') for log
+  785 |    * disambiguation when both LocalWhisperSTT instances use the same model.
+  786 |    */
+  787 |   setChannel(label) {
+  788 |     this.channelLabel = (label ?? "").trim();
+  789 |   }
+  790 |   /**
+  791 |    * Set a context-biasing prompt (proper nouns, jargon, attendee names).
+  792 |    * Pushed to the worker out-of-band only when the value actually changes.
+  793 |    * Empty string disables biasing. Worker truncates to 224 Whisper tokens
+  794 |    * (front of string preserved) and skips entirely for Moonshine. Safe to
+  795 |    * call mid-stream — the worker applies the new prompt to subsequent
+  796 |    * transcribes only; the in-flight one continues with the previous cache.
+  797 |    */
+  798 |   setContext(prompt) {
+  799 |     let trimmed = (prompt ?? "").trim();
+  800 |     if (trimmed.length > _LocalWhisperSTT.PROMPT_MAX_CHARS) {
+  801 |       trimmed = trimmed.slice(0, _LocalWhisperSTT.PROMPT_MAX_CHARS);
+  802 |     }
+  803 |     this.contextPrompt = trimmed;
+  804 |     this.maybePushPromptToWorker();
+  805 |   }
+  806 |   maybePushPromptToWorker() {
+  807 |     if (!this.worker || !this.workerReady) return;
+  808 |     if (this.contextPrompt === this.contextPromptSentToWorker) return;
+  809 |     this.worker.postMessage({ type: "setPrompt", prompt: this.contextPrompt });
+  810 |     this.contextPromptSentToWorker = this.contextPrompt;
+  811 |   }
+  812 |   start() {
+  813 |     if (this.isActive) return;
+  814 |     this.isDrainingFinals = false;
+  815 |     this.drainingFinalsInFlight = 0;
+  816 |     this.isActive = true;
+  817 |     this.vad = new VadProcessor();
+  818 |     this.spawnWorker();
+  819 |     this.startStreamingLoop();
+  820 |   }
+  821 |   stop() {
+  822 |     if (!this.isActive) return;
+  823 |     this.isActive = false;
+  824 |     this.stopStreamingLoop();
+  825 |     if (this.gapFlushTimer) {
+  826 |       clearTimeout(this.gapFlushTimer);
+  827 |       this.gapFlushTimer = null;
+  828 |     }
+  829 |     if (this.vad) {
+  830 |       const segs = this.vad.flush();
+  831 |       this.vad = null;
+  832 |       this.isDrainingFinals = true;
+  833 |       segs.forEach((s) => this.dispatchFinal(s.samples));
+  834 |     }
+  835 |     this.resetAgreementState();
+  836 |     if (this.firstPartialLatencies.length > 0 || this.finalLatencies.length > 0) {
+  837 |       this.logLatencySummary();
+  838 |     }
+  839 |     this.firstPartialLatencies = [];
+  840 |     this.finalLatencies = [];
+  841 |     this.segmentOpenedAt = 0;
+  842 |     this.firstPartialEmittedForSegment = 0;
+  843 |     this.trackedSegmentId = 0;
+  844 |     this.latencyLogCounter = 0;
+  845 |     const w = this.worker;
+  846 |     if (w) {
+  847 |       const shouldKeepWorkerForFinals = this.isDrainingFinals && (this.pendingAudio.length > 0 || this.drainingFinalsInFlight > 0);
+  848 |       if (shouldKeepWorkerForFinals) return;
+  849 |       this.beginWorkerTermination(w);
+  850 |     }
+  851 |   }
+  852 |   write(chunk) {
+  853 |     if (!this.isActive || !this.vad) return;
+  854 |     const f32 = resampleToF32(chunk, this.inputSampleRate);
+  855 |     const segs = this.vad.push(f32);
+  856 |     segs.forEach((s) => this.dispatchFinal(s.samples));
+  857 |     const open = this.vad.peekOpenSegment();
+  858 |     if (open && open.durationMs >= _LocalWhisperSTT.MAX_SEGMENT_MS) {
+  859 |       const committed = this.vad.softCommit();
+  860 |       if (committed) this.dispatchFinal(committed.samples);
+  861 |     }
+  862 |     if (this.vad.isInSpeech()) {
+  863 |       const id = this.vad.currentSegmentId();
+  864 |       if (id !== this.trackedSegmentId) {
+  865 |         this.trackedSegmentId = id;
+  866 |         this.segmentOpenedAt = performance.now();
+  867 |         this.firstPartialEmittedForSegment = 0;
+  868 |       }
+  869 |     }
+  870 |     if (this.gapFlushTimer) clearTimeout(this.gapFlushTimer);
+  871 |     this.gapFlushTimer = setTimeout(() => {
+  872 |       this.gapFlushTimer = null;
+  873 |       if (this.isActive && this.vad) {
+  874 |         const pending = this.vad.flush();
+  875 |         pending.forEach((s) => this.dispatchFinal(s.samples));
+  876 |       }
+  877 |     }, _LocalWhisperSTT.GAP_FLUSH_MS);
+  878 |   }
+  879 |   finalize() {
+  880 |     if (!this.isActive || !this.vad) return;
+  881 |     const segs = this.vad.flush();
+  882 |     segs.forEach((s) => this.dispatchFinal(s.samples));
+  883 |   }
+  884 |   /* ──────────────── Streaming inference loop ──────────────── */
+  885 |   startStreamingLoop() {
+  886 |     if (this.streamingTimer) return;
+  887 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  888 |     this.streamingStallCount = 0;
+  889 |     this.scheduleNextStreamingTick();
+  890 |   }
+  891 |   scheduleNextStreamingTick() {
+  892 |     if (!this.isActive) return;
+  893 |     this.streamingTimer = setTimeout(() => {
+  894 |       this.streamingTimer = null;
+  895 |       try {
+  896 |         this.streamingTick();
+  897 |       } catch (e) {
+  898 |         console.warn("[LocalWhisperSTT] streamingTick threw, continuing loop:", e);
+  899 |         this.recordStreamingStall();
+  900 |       }
+  901 |       this.scheduleNextStreamingTick();
+  902 |     }, this.streamingNextDelayMs);
+  903 |   }
+  904 |   stopStreamingLoop() {
+  905 |     if (this.streamingTimer) {
+  906 |       clearTimeout(this.streamingTimer);
+  907 |       this.streamingTimer = null;
+  908 |     }
+  909 |     this.streamingTaskInFlight = false;
+  910 |     this.streamingTaskId = null;
+  911 |     this.streamingStallCount = 0;
+  912 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  913 |   }
+  914 |   streamingTick() {
+  915 |     if (!this.isActive || !this.vad || !this.workerReady || !this.worker) {
+  916 |       this.recordStreamingStall();
+  917 |       return;
+  918 |     }
+  919 |     if (!this.vad.isInSpeech()) {
+  920 |       this.recordStreamingStall();
+  921 |       return;
+  922 |     }
+  923 |     if (this.streamingTaskInFlight) {
+  924 |       this.recordStreamingStall();
+  925 |       return;
+  926 |     }
+  927 |     const open = this.vad.peekOpenSegment();
+  928 |     if (!open || open.durationMs < this.streamingMinAudioMs) {
+  929 |       this.recordStreamingStall();
+  930 |       return;
+  931 |     }
+  932 |     this.streamingStallCount = 0;
+  933 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  934 |     this.streamingTaskInFlight = true;
+  935 |     const taskId = `s${++this.taskCounter}`;
+  936 |     this.streamingTaskId = taskId;
+  937 |     const copy = open.samples.slice();
+  938 |     this.worker.postMessage(
+  939 |       { type: "transcribe", taskId, audio: copy, language: this.language === "auto" ? null : this.language, streaming: true },
+  940 |       [copy.buffer]
+  941 |     );
+  942 |   }
+  943 |   recordStreamingStall() {
+  944 |     this.streamingStallCount++;
+  945 |     if (this.streamingStallCount >= 3) {
+  946 |       this.streamingNextDelayMs = Math.min(
+  947 |         _LocalWhisperSTT.STREAMING_INTERVAL_MAX_MS,
+  948 |         this.streamingNextDelayMs * 2
+  949 |       );
+  950 |     }
+  951 |   }
+  952 |   /**
+  953 |    * LocalAgreement-2: commit the longest common prefix between the previous
+  954 |    * partial and this one. The first partial of a segment seeds the
+  955 |    * baseline (no emit — agreement requires two passes). Subsequent passes
+  956 |    * emit only the *new* committed text as an interim transcript.
+  957 |    */
+  958 |   handleStreamingPartial(text) {
+  959 |     this.streamingTaskInFlight = false;
+  960 |     this.streamingStallCount = 0;
+  961 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  962 |     const cleaned = filterHallucination(text);
+  963 |     if (!cleaned) return;
+  964 |     if (this.skipAgreement) {
+  965 |       if (cleaned !== this.lastEmittedText) {
+  966 |         this.lastEmittedText = cleaned;
+  967 |         this.recordFirstPartialLatencyOnce();
+  968 |         this.emit("transcript", {
+  969 |           text: cleaned.trim(),
+  970 |           speaker: this.channelLabel === "mic" ? "user" : "interviewer",
+  971 |           isFinal: false,
+  972 |           final: false,
+  973 |           confidence: 0.7
+  974 |         });
+  975 |       }
+  976 |       return;
+  977 |     }
+  978 |     if (this.lastPartialText === "") {
+  979 |       this.lastPartialText = cleaned;
+  980 |       return;
+  981 |     }
+  982 |     const agreed = this.longestCommonPrefix(this.lastPartialText, cleaned);
+  983 |     this.lastPartialText = cleaned;
+  984 |     if (agreed.length > this.lastEmittedText.length) {
+  985 |       this.lastEmittedText = agreed;
+  986 |       this.recordFirstPartialLatencyOnce();
+  987 |       this.emit("transcript", {
+  988 |         text: this.lastEmittedText.trim(),
+  989 |         speaker: this.channelLabel === "mic" ? "user" : "interviewer",
+  990 |         isFinal: false,
+  991 |         confidence: 0.7
+  992 |       });
+  993 |     }
+  994 |   }
+  995 |   recordFirstPartialLatencyOnce() {
+  996 |     if (this.segmentOpenedAt > 0 && this.firstPartialEmittedForSegment !== this.trackedSegmentId) {
+  997 |       const dt = performance.now() - this.segmentOpenedAt;
+  998 |       if (dt > 0 && dt < _LocalWhisperSTT.LATENCY_MAX_MS) {
+  999 |         this.recordLatency(this.firstPartialLatencies, dt);
+ 1000 |       }
+ 1001 |       this.firstPartialEmittedForSegment = this.trackedSegmentId;
+ 1002 |     }
+ 1003 |   }
+ 1004 |   /* ──────────────── Latency telemetry helpers ──────────────── */
+ 1005 |   recordLatency(arr, ms) {
+ 1006 |     arr.push(ms);
+ 1007 |     if (arr.length > _LocalWhisperSTT.LATENCY_WINDOW) arr.shift();
+ 1008 |     this.latencyLogCounter++;
+ 1009 |     if (this.latencyLogCounter >= _LocalWhisperSTT.LATENCY_LOG_EVERY) {
+ 1010 |       this.latencyLogCounter = 0;
+ 1011 |       this.logLatencySummary();
+ 1012 |     }
+ 1013 |   }
+ 1014 |   percentile(sorted, p) {
+ 1015 |     if (sorted.length === 0) return 0;
+ 1016 |     const idx = Math.min(sorted.length - 1, Math.floor(p / 100 * sorted.length));
+ 1017 |     return Math.round(sorted[idx]);
+ 1018 |   }
+ 1019 |   logLatencySummary() {
+ 1020 |     const fp = [...this.firstPartialLatencies].sort((a, b) => a - b);
+ 1021 |     const fn = [...this.finalLatencies].sort((a, b) => a - b);
+ 1022 |     const fmt = (s) => s.length === 0 ? "n=0" : `n=${s.length} p50=${this.percentile(s, 50)}ms p95=${this.percentile(s, 95)}ms p99=${this.percentile(s, 99)}ms`;
+ 1023 |     const channelTag = this.channelLabel ? `:${this.channelLabel}` : "";
+ 1024 |     console.log(`[LocalWhisperSTT/${this.modelId.split("/").pop()}${channelTag}] latency \xB7 first-partial: ${fmt(fp)} \xB7 final: ${fmt(fn)}`);
+ 1025 |   }
+ 1026 |   /** Snapshot for UI / IPC. */
+ 1027 |   getLatencyStats() {
+ 1028 |     const fp = [...this.firstPartialLatencies].sort((a, b) => a - b);
+ 1029 |     const fn = [...this.finalLatencies].sort((a, b) => a - b);
+ 1030 |     return {
+ 1031 |       firstPartial: { count: fp.length, p50: this.percentile(fp, 50), p95: this.percentile(fp, 95), p99: this.percentile(fp, 99) },
+ 1032 |       final: { count: fn.length, p50: this.percentile(fn, 50), p95: this.percentile(fn, 95), p99: this.percentile(fn, 99) }
+ 1033 |     };
+ 1034 |   }
+ 1035 |   longestCommonPrefix(a, b) {
+ 1036 |     if (!a || !b) return "";
+ 1037 |     const len = Math.min(a.length, b.length);
+ 1038 |     let i = 0;
+ 1039 |     while (i < len && a[i] === b[i]) i++;
+ 1040 |     if (i < a.length && /\S/.test(a[i]) && i > 0 && /\S/.test(a[i - 1])) {
+ 1041 |       while (i > 0 && /\S/.test(a[i - 1])) i--;
+ 1042 |     }
+ 1043 |     return a.slice(0, i);
+ 1044 |   }
+ 1045 |   resetAgreementState() {
+ 1046 |     this.lastPartialText = "";
+ 1047 |     this.lastEmittedText = "";
+ 1048 |     this.streamingTaskId = null;
+ 1049 |   }
+ 1050 |   /* ──────────────── Final segment dispatch ──────────────── */
+ 1051 |   dispatchFinal(audio) {
+ 1052 |     if (!this.worker) return;
+ 1053 |     this.resetAgreementState();
+ 1054 |     this.streamingTaskInFlight = false;
+ 1055 |     if (!this.workerReady) {
+ 1056 |       const MAX_PENDING = 500;
+ 1057 |       if (this.pendingAudio.length < MAX_PENDING) {
+ 1058 |         this.pendingAudio.push(audio.slice());
+ 1059 |       } else {
+ 1060 |         console.warn("[LocalWhisperSTT] Pending queue full \u2014 dropping oldest segment");
+ 1061 |         this.pendingAudio.shift();
+ 1062 |         this.pendingAudio.push(audio.slice());
+ 1063 |       }
+ 1064 |       return;
+ 1065 |     }
+ 1066 |     if (this.isDrainingFinals) {
+ 1067 |       this.drainingFinalsInFlight++;
+ 1068 |     }
+ 1069 |     this.sendTranscribe(audio, false);
+ 1070 |   }
+ 1071 |   sendTranscribe(audio, streaming) {
+ 1072 |     if (!this.worker) return;
+ 1073 |     const taskId = `${streaming ? "s" : "t"}${++this.taskCounter}`;
+ 1074 |     const copy = audio.slice();
+ 1075 |     const settings = (init_SettingsManager(), __toCommonJS(SettingsManager_exports)).SettingsManager.getInstance();
+ 1076 |     const sttLanguage = settings.get("sttLanguage") || settings.get("audio.sttLanguage") || "auto";
+ 1077 |     this.language = sttLanguage;
+ 1078 |     console.log(`[LocalWhisperSTT] Language set to: ${this.language}`);
+ 1079 |     const language = this.language === "auto" ? null : this.language;
+ 1080 |     this.worker.postMessage(
+ 1081 |       { type: "transcribe", taskId, audio: copy, language, streaming },
+ 1082 |       [copy.buffer]
+ 1083 |     );
+ 1084 |   }
+ 1085 |   /* ──────────────── Worker lifecycle ──────────────── */
+ 1086 |   spawnWorker() {
+ 1087 |     const warm = modelPreloader.takeWarmWorker(this.modelId);
+ 1088 |     if (warm) {
+ 1089 |       console.log(`[LocalWhisperSTT] Using preloaded warm worker for ${this.modelId}`);
+ 1090 |       this.worker = warm;
+ 1091 |       this.workerReady = true;
+ 1092 |       this.attachWorkerListeners();
+ 1093 |       this.flushPending();
+ 1094 |     } else {
+ 1095 |       console.log(`[LocalWhisperSTT] Cold-starting worker for ${this.modelId}`);
+ 1096 |       const workerPath = import_path4.default.join(__dirname, "whisper", "whisperWorker.js");
+ 1097 |       this.worker = new import_worker_threads2.Worker(workerPath);
+ 1098 |       this.attachWorkerListeners();
+ 1099 |       this.worker.postMessage(buildWorkerInitMessage(this.modelId));
+ 1100 |     }
+ 1101 |   }
+ 1102 |   attachWorkerListeners() {
+ 1103 |     if (!this.worker) return;
+ 1104 |     this.worker.on("message", (msg) => {
+ 1105 |       if (msg.type === "ready") {
+ 1106 |         this.workerReady = true;
+ 1107 |         this.flushPending();
+ 1108 |         return;
+ 1109 |       }
+ 1110 |       if (!this.isActive && !(this.isDrainingFinals && msg.type === "result")) return;
+ 1111 |       if (msg.type === "partial") {
+ 1112 |         if (msg.taskId !== this.streamingTaskId) {
+ 1113 |           this.streamingTaskInFlight = false;
+ 1114 |           return;
+ 1115 |         }
+ 1116 |         this.handleStreamingPartial(msg.text);
+ 1117 |       } else if (msg.type === "result") {
+ 1118 |         const text = filterHallucination(msg.text);
+ 1119 |         if (text) {
+ 1120 |           if (this.segmentOpenedAt > 0) {
+ 1121 |             const dt = performance.now() - this.segmentOpenedAt;
+ 1122 |             if (dt > 0 && dt < _LocalWhisperSTT.LATENCY_MAX_MS) {
+ 1123 |               this.recordLatency(this.finalLatencies, dt);
+ 1124 |             }
+ 1125 |           }
+ 1126 |           this.emit("transcript", {
+ 1127 |             text,
+ 1128 |             isFinal: true,
+ 1129 |             final: true,
+ 1130 |             confidence: 0.9,
+ 1131 |             speaker: this.channelLabel === "mic" ? "user" : "interviewer"
+ 1132 |           });
+ 1133 |         }
+ 1134 |         this.segmentOpenedAt = 0;
+ 1135 |         if (this.isDrainingFinals) {
+ 1136 |           this.drainingFinalsInFlight = Math.max(0, this.drainingFinalsInFlight - 1);
+ 1137 |           if (this.drainingFinalsInFlight === 0 && this.worker) {
+ 1138 |             this.beginWorkerTermination(this.worker);
+ 1139 |           }
+ 1140 |         }
+ 1141 |       } else if (msg.type === "error") {
+ 1142 |         console.error("[LocalWhisperSTT] Worker error:", msg.message);
+ 1143 |         if (this.isDrainingFinals && msg.taskId?.startsWith("t")) {
+ 1144 |           this.drainingFinalsInFlight = Math.max(0, this.drainingFinalsInFlight - 1);
+ 1145 |           if (this.drainingFinalsInFlight === 0 && this.worker) {
+ 1146 |             this.beginWorkerTermination(this.worker);
+ 1147 |           }
+ 1148 |         }
+ 1149 |         if (msg.taskId && msg.taskId === this.streamingTaskId) {
+ 1150 |           this.streamingTaskInFlight = false;
+ 1151 |           this.streamingTaskId = null;
+ 1152 |           this.streamingStallCount = 0;
+ 1153 |           this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+ 1154 |         }
+ 1155 |         if (msg.message.includes("Failed to load model")) {
+ 1156 |           this.emit("error", new Error(
+ 1157 |             "Local Whisper model not found. Please download a model in Settings \u2192 Audio."
+ 1158 |           ));
+ 1159 |         }
+ 1160 |       }
+ 1161 |     });
+ 1162 |     this.worker.on("error", (err) => this.emit("error", err));
+ 1163 |   }
+ 1164 |   flushPending() {
+ 1165 |     this.maybePushPromptToWorker();
+ 1166 |     const queued = this.pendingAudio.splice(0);
+ 1167 |     queued.forEach((audio) => this.sendTranscribe(audio, false));
+ 1168 |     if (this.isDrainingFinals && queued.length === 0 && this.drainingFinalsInFlight === 0 && this.worker) {
+ 1169 |       this.beginWorkerTermination(this.worker);
+ 1170 |     }
+ 1171 |   }
+ 1172 |   beginWorkerTermination(w) {
+ 1173 |     this.worker = null;
+ 1174 |     this.workerReady = false;
+ 1175 |     this.isDrainingFinals = false;
+ 1176 |     this.drainingFinalsInFlight = 0;
+ 1177 |     this.contextPromptSentToWorker = "";
+ 1178 |     w.removeAllListeners("message");
+ 1179 |     w.removeAllListeners("error");
+ 1180 |     if (this.workerTerminateTimer) clearTimeout(this.workerTerminateTimer);
+ 1181 |     const t = setTimeout(() => {
+ 1182 |       this.workerTerminateTimer = null;
+ 1183 |       w.terminate();
+ 1184 |     }, 5e3);
+ 1185 |     t.unref?.();
+ 1186 |     this.workerTerminateTimer = t;
+ 1187 |   }
+ 1188 | };
+ 1189 | // Annotate the CommonJS export names for ESM import in node:
+ 1190 | 0 && (module.exports = {
+ 1191 |   LocalWhisperSTT
+ 1192 | });
+ 1193 | //# sourceMappingURL=LocalWhisperSTT.js.map
+
+===== FILE: dist-electron/electron/audio/MicrophoneCapture -Backup.js | total lines: 410 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __esm = (fn, res) => function __init() {
+    8 |   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // electron/services/SettingsManager.ts
+   33 | var SettingsManager_exports = {};
+   34 | __export(SettingsManager_exports, {
+   35 |   SettingsManager: () => SettingsManager,
+   36 |   VALID_SCREEN_UNDERSTANDING_MODES: () => VALID_SCREEN_UNDERSTANDING_MODES
+   37 | });
+   38 | var import_electron, import_fs, import_path, VALID_SCREEN_UNDERSTANDING_MODES, LEGACY_SCREEN_MODE_MIGRATION, SettingsManager;
+   39 | var init_SettingsManager = __esm({
+   40 |   "electron/services/SettingsManager.ts"() {
+   41 |     import_electron = require("electron");
+   42 |     import_fs = __toESM(require("fs"));
+   43 |     import_path = __toESM(require("path"));
+   44 |     VALID_SCREEN_UNDERSTANDING_MODES = ["vision_first", "vision_only", "private_vision"];
+   45 |     LEGACY_SCREEN_MODE_MIGRATION = {
+   46 |       auto: "vision_first",
+   47 |       balanced: "vision_first",
+   48 |       best: "vision_first",
+   49 |       fast: "vision_first",
+   50 |       ocr_only: "vision_first",
+   51 |       private: "private_vision"
+   52 |     };
+   53 |     SettingsManager = class _SettingsManager {
+   54 |       static instance;
+   55 |       settings = {};
+   56 |       settingsPath;
+   57 |       constructor() {
+   58 |         if (!import_electron.app.isReady()) {
+   59 |           throw new Error("[SettingsManager] Cannot initialize before app.whenReady()");
+   60 |         }
+   61 |         this.settingsPath = import_path.default.join(import_electron.app.getPath("userData"), "settings.json");
+   62 |         this.loadSettings();
+   63 |       }
+   64 |       static getInstance() {
+   65 |         if (!_SettingsManager.instance) {
+   66 |           _SettingsManager.instance = new _SettingsManager();
+   67 |         }
+   68 |         return _SettingsManager.instance;
+   69 |       }
+   70 |       get(key) {
+   71 |         return this.settings[key];
+   72 |       }
+   73 |       set(key, value) {
+   74 |         this.settings[key] = value;
+   75 |         this.saveSettings();
+   76 |       }
+   77 |       // Resolved screen-understanding mode with default and runtime validation.
+   78 |       // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+   79 |       getScreenUnderstandingMode() {
+   80 |         const stored = this.settings.screenUnderstandingMode;
+   81 |         if (stored && VALID_SCREEN_UNDERSTANDING_MODES.includes(stored)) {
+   82 |           return stored;
+   83 |         }
+   84 |         return "vision_first";
+   85 |       }
+   86 |       setScreenUnderstandingMode(mode) {
+   87 |         if (!VALID_SCREEN_UNDERSTANDING_MODES.includes(mode)) {
+   88 |           throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+   89 |         }
+   90 |         this.settings.screenUnderstandingMode = mode;
+   91 |         this.saveSettings();
+   92 |       }
+   93 |       getTechnicalInterviewVisionFirst() {
+   94 |         return this.settings.technicalInterviewVisionFirst !== false;
+   95 |       }
+   96 |       loadSettings() {
+   97 |         try {
+   98 |           if (import_fs.default.existsSync(this.settingsPath)) {
+   99 |             const data = import_fs.default.readFileSync(this.settingsPath, "utf8");
+  100 |             try {
+  101 |               const parsed = JSON.parse(data);
+  102 |               if (typeof parsed === "object" && parsed !== null) {
+  103 |                 this.settings = parsed;
+  104 |                 this.migrateLegacySettings();
+  105 |                 console.log("[SettingsManager] Settings loaded successfully", { keys: Object.keys(this.settings).length });
+  106 |               } else {
+  107 |                 throw new Error("Settings JSON is not a valid object");
+  108 |               }
+  109 |             } catch (parseError) {
+  110 |               console.error("[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:", parseError);
+  111 |               this.settings = {};
+  112 |             }
+  113 |             console.log("[SettingsManager] Settings loaded");
+  114 |           }
+  115 |         } catch (e) {
+  116 |           console.error("[SettingsManager] Failed to read settings file:", e);
+  117 |           this.settings = {};
+  118 |         }
+  119 |       }
+  120 |       // Normalize legacy screen-understanding mode values written by older builds.
+  121 |       // Runs once on load; rewrites settings.json if any migration was applied.
+  122 |       migrateLegacySettings() {
+  123 |         const raw = this.settings.screenUnderstandingMode;
+  124 |         if (!raw) return;
+  125 |         if (VALID_SCREEN_UNDERSTANDING_MODES.includes(raw)) return;
+  126 |         const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  127 |         if (migrated) {
+  128 |           console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" \u2192 "${migrated}" (OCR runtime path removed)`);
+  129 |           this.settings.screenUnderstandingMode = migrated;
+  130 |           this.saveSettings();
+  131 |         } else {
+  132 |           console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" \u2014 defaulting to vision_first`);
+  133 |           this.settings.screenUnderstandingMode = "vision_first";
+  134 |           this.saveSettings();
+  135 |         }
+  136 |       }
+  137 |       saveSettings() {
+  138 |         try {
+  139 |           const tmpPath = this.settingsPath + ".tmp";
+  140 |           import_fs.default.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  141 |           import_fs.default.renameSync(tmpPath, this.settingsPath);
+  142 |         } catch (e) {
+  143 |           console.error("[SettingsManager] Failed to save settings:", e);
+  144 |         }
+  145 |       }
+  146 |     };
+  147 |   }
+  148 | });
+  149 | 
+  150 | // electron/audio/MicrophoneCapture -Backup.ts
+  151 | var MicrophoneCapture_Backup_exports = {};
+  152 | __export(MicrophoneCapture_Backup_exports, {
+  153 |   MicrophoneCapture: () => MicrophoneCapture
+  154 | });
+  155 | module.exports = __toCommonJS(MicrophoneCapture_Backup_exports);
+  156 | var import_events = require("events");
+  157 | 
+  158 | // electron/audio/nativeModuleLoader.ts
+  159 | var import_path2 = __toESM(require("path"));
+  160 | var REQUIRED_METHODS = ["getHardwareId", "verifyGumroadKey", "getInputDevices", "getOutputDevices"];
+  161 | var REQUIRED_CONSTRUCTORS = ["SystemAudioCapture", "MicrophoneCapture"];
+  162 | var SOFT_REQUIRED_METHODS = ["verifyDodoKey", "validateDodoKey", "deactivateDodoKey"];
+  163 | function validateNativeModule(mod) {
+  164 |   for (const fn of REQUIRED_METHODS) {
+  165 |     if (typeof mod[fn] !== "function") {
+  166 |       throw new Error(`NativeModule: missing or invalid method "${fn}" (expected function, got ${typeof mod[fn]})`);
+  167 |     }
+  168 |   }
+  169 |   for (const cls of REQUIRED_CONSTRUCTORS) {
+  170 |     if (typeof mod[cls] !== "function") {
+  171 |       throw new Error(`NativeModule: missing or invalid constructor "${cls}" (expected constructor, got ${typeof mod[cls]})`);
+  172 |     }
+  173 |   }
+  174 |   for (const fn of SOFT_REQUIRED_METHODS) {
+  175 |     if (typeof mod[fn] !== "function") {
+  176 |       console.warn(
+  177 |         `[nativeModuleLoader] WARNING: optional method "${fn}" not found in binary \u2014 Dodo license validation/deactivation will be unavailable until binary is rebuilt.`
+  178 |       );
+  179 |     }
+  180 |   }
+  181 |   let result;
+  182 |   try {
+  183 |     result = mod.getInputDevices();
+  184 |   } catch (e) {
+  185 |     const msg = e instanceof Error ? e.message : String(e);
+  186 |     throw new Error(`NativeModule: functional smoke-test threw (${msg}) \u2014 likely loaded asar stub instead of real binary`);
+  187 |   }
+  188 |   if (!Array.isArray(result)) {
+  189 |     throw new Error(
+  190 |       `NativeModule: getInputDevices() returned ${typeof result} instead of Array \u2014 likely loaded asar stub instead of real binary`
+  191 |     );
+  192 |   }
+  193 | }
+  194 | function getNativeBinaryName() {
+  195 |   const { platform, arch } = process;
+  196 |   const map = {
+  197 |     win32: {
+  198 |       x64: "index.win32-x64-msvc.node",
+  199 |       ia32: "index.win32-ia32-msvc.node",
+  200 |       arm64: "index.win32-arm64-msvc.node"
+  201 |     },
+  202 |     darwin: { x64: "index.darwin-x64.node", arm64: "index.darwin-arm64.node" },
+  203 |     linux: { x64: "index.linux-x64-gnu.node", arm64: "index.linux-arm64-gnu.node" }
+  204 |   };
+  205 |   return map[platform]?.[arch] ?? `index.${platform}-${arch}.node`;
+  206 | }
+  207 | var cached = void 0;
+  208 | function loadNativeModule() {
+  209 |   if (cached !== void 0) return cached;
+  210 |   let appPath;
+  211 |   let isDev = false;
+  212 |   let verboseLogging = false;
+  213 |   try {
+  214 |     const { app: app2 } = require("electron");
+  215 |     appPath = app2.getAppPath();
+  216 |     isDev = process.env.NODE_ENV === "development" && !app2.isPackaged;
+  217 |   } catch (e) {
+  218 |     console.error("[nativeModuleLoader] app.getAppPath() not available:", e);
+  219 |     cached = null;
+  220 |     return null;
+  221 |   }
+  222 |   try {
+  223 |     const { SettingsManager: SettingsManager2 } = (init_SettingsManager(), __toCommonJS(SettingsManager_exports));
+  224 |     verboseLogging = !!SettingsManager2.getInstance().get("verboseLogging");
+  225 |   } catch {
+  226 |   }
+  227 |   const binary = getNativeBinaryName();
+  228 |   const packagedPath = process.resourcesPath ? import_path2.default.join(process.resourcesPath, "app.asar.unpacked", "native-module", binary) : null;
+  229 |   const devPath = import_path2.default.join(appPath, "native-module", binary);
+  230 |   const devFallbackPath = import_path2.default.join(appPath, "..", "native-module", binary);
+  231 |   const candidates = isDev ? [devPath, devFallbackPath, ...packagedPath ? [packagedPath] : []] : [...packagedPath ? [packagedPath] : [], devPath, devFallbackPath];
+  232 |   for (const filePath of candidates) {
+  233 |     try {
+  234 |       const mod = require(filePath);
+  235 |       validateNativeModule(mod);
+  236 |       cached = mod;
+  237 |       if (verboseLogging) {
+  238 |         console.log(`[nativeModuleLoader] Loaded ${binary} from: ${filePath}`);
+  239 |       }
+  240 |       return cached;
+  241 |     } catch (err) {
+  242 |       const msg = err instanceof Error ? err.message : String(err);
+  243 |       if (verboseLogging) {
+  244 |         console.warn(`[nativeModuleLoader] Could not load from ${filePath}: ${msg}`);
+  245 |       }
+  246 |     }
+  247 |   }
+  248 |   console.error(`[nativeModuleLoader] Failed to load ${binary} from all ${candidates.length} candidate paths.`);
+  249 |   cached = null;
+  250 |   return null;
+  251 | }
+  252 | 
+  253 | // electron/audio/MicrophoneCapture -Backup.ts
+  254 | var NativeModule = loadNativeModule();
+  255 | var { MicrophoneCapture: RustMicCapture } = NativeModule || {};
+  256 | var MicrophoneCapture = class _MicrophoneCapture extends import_events.EventEmitter {
+  257 |   monitor = null;
+  258 |   isRecording = false;
+  259 |   deviceId = null;
+  260 |   // Audio chunk buffering: accumulate small native chunks and emit at a lower
+  261 |   // cadence (~100ms) to reduce IPC/event-loop pressure on the CPU.
+  262 |   _chunkBuffer = [];
+  263 |   // Target emit interval in ms. 100ms keeps latency acceptable while reducing
+  264 |   // high-frequency event loop flooding by ~10× vs raw native chunks (~10ms).
+  265 |   static BUFFER_INTERVAL_MS = 100;
+  266 |   // Optional size-based flush: if accumulated bytes exceed this, emit early.
+  267 |   static BUFFER_MAX_BYTES = 48e3 * 2 * 2;
+  268 |   // ~100ms at 48kHz 16-bit mono
+  269 |   _flushTimer = null;
+  270 |   constructor(deviceId) {
+  271 |     super();
+  272 |     this.deviceId = deviceId || null;
+  273 |     if (!RustMicCapture) {
+  274 |       console.error("[MicrophoneCapture] Rust class implementation not found.");
+  275 |     } else {
+  276 |       console.log(`[MicrophoneCapture] Initialized wrapper. Device ID: ${this.deviceId || "default"}`);
+  277 |       try {
+  278 |         console.log("[MicrophoneCapture] Creating native monitor (Eager Init)...");
+  279 |         this.monitor = new RustMicCapture(this.deviceId);
+  280 |       } catch (e) {
+  281 |         console.error("[MicrophoneCapture] Failed to create native monitor:", e);
+  282 |         throw e;
+  283 |       }
+  284 |     }
+  285 |   }
+  286 |   getSampleRate() {
+  287 |     if (this.monitor) {
+  288 |       if (typeof this.monitor.getSampleRate === "function") {
+  289 |         return this.monitor.getSampleRate();
+  290 |       } else if (typeof this.monitor.get_sample_rate === "function") {
+  291 |         return this.monitor.get_sample_rate();
+  292 |       }
+  293 |     }
+  294 |     return 48e3;
+  295 |   }
+  296 |   // Flush the accumulated buffer and emit a single aggregated chunk.
+  297 |   _flushBuffer() {
+  298 |     if (this._chunkBuffer.length === 0) return;
+  299 |     const aggregated = Buffer.concat(this._chunkBuffer);
+  300 |     this._chunkBuffer = [];
+  301 |     this.emit("data", aggregated);
+  302 |   }
+  303 |   /**
+  304 |    * Start capturing microphone audio
+  305 |    */
+  306 |   start() {
+  307 |     if (this.isRecording) return;
+  308 |     if (!RustMicCapture) {
+  309 |       console.error("[MicrophoneCapture] Cannot start: Rust module missing");
+  310 |       return;
+  311 |     }
+  312 |     if (!this.monitor) {
+  313 |       console.log("[MicrophoneCapture] Monitor not initialized. Re-initializing...");
+  314 |       try {
+  315 |         this.monitor = new RustMicCapture(this.deviceId);
+  316 |       } catch (e) {
+  317 |         this.emit("error", e);
+  318 |         return;
+  319 |       }
+  320 |     }
+  321 |     try {
+  322 |       console.log("[MicrophoneCapture] Starting native capture...");
+  323 |       this.isRecording = true;
+  324 |       this._chunkBuffer = [];
+  325 |       this._flushTimer = setInterval(() => {
+  326 |         this._flushBuffer();
+  327 |       }, _MicrophoneCapture.BUFFER_INTERVAL_MS);
+  328 |       this.monitor.start((err, chunk) => {
+  329 |         if (err) {
+  330 |           console.error("[MicrophoneCapture] Callback error:", err);
+  331 |           this.isRecording = false;
+  332 |           this.emit("error", err);
+  333 |           return;
+  334 |         }
+  335 |         if (chunk && chunk.length > 0) {
+  336 |           if (!this.isRecording) return;
+  337 |           this._chunkBuffer.push(chunk);
+  338 |           if (this._chunkBuffer.length > 1) {
+  339 |             const totalBytes = this._chunkBuffer.reduce((acc, b) => acc + b.length, 0);
+  340 |             if (totalBytes >= _MicrophoneCapture.BUFFER_MAX_BYTES) {
+  341 |               this._flushBuffer();
+  342 |             }
+  343 |           }
+  344 |         }
+  345 |       }, (err, _ended) => {
+  346 |         if (err) {
+  347 |           console.error("[MicrophoneCapture] Speech ended callback error:", err);
+  348 |           return;
+  349 |         }
+  350 |         this.emit("speech_ended");
+  351 |       });
+  352 |       this.emit("start");
+  353 |     } catch (error) {
+  354 |       console.error("[MicrophoneCapture] Failed to start:", error);
+  355 |       this.isRecording = false;
+  356 |       if (this._flushTimer) {
+  357 |         clearInterval(this._flushTimer);
+  358 |         this._flushTimer = null;
+  359 |       }
+  360 |       this._chunkBuffer = [];
+  361 |       this.emit("error", error);
+  362 |     }
+  363 |   }
+  364 |   /**
+  365 |    * Stop capturing.
+  366 |    *
+  367 |    * PERF: The native `monitor.stop()` blocks waiting for the DSP thread join
+  368 |    * AND CPAL stream drop (which itself waits for the platform audio thread —
+  369 |    * CoreAudio / WASAPI / ALSA — to release the device). On macOS that's
+  370 |    * 30–80ms; on Windows 100–300ms; on flaky USB devices, longer. We flip
+  371 |    * `isRecording = false` synchronously so external observers (and our own
+  372 |    * data-callback guard) see the stopped state immediately, then defer the
+  373 |    * native teardown so the Electron IPC handler returns without waiting.
+  374 |    */
+  375 |   stop() {
+  376 |     if (!this.isRecording) return;
+  377 |     console.log("[MicrophoneCapture] Stopping capture (deferred native teardown)...");
+  378 |     if (this._flushTimer) {
+  379 |       clearInterval(this._flushTimer);
+  380 |       this._flushTimer = null;
+  381 |     }
+  382 |     this._flushBuffer();
+  383 |     this._chunkBuffer = [];
+  384 |     this.isRecording = false;
+  385 |     const monitor = this.monitor;
+  386 |     setImmediate(() => {
+  387 |       try {
+  388 |         monitor?.stop();
+  389 |       } catch (e) {
+  390 |         console.error("[MicrophoneCapture] Error stopping (deferred):", e);
+  391 |       }
+  392 |     });
+  393 |     this.emit("stop");
+  394 |   }
+  395 |   destroy() {
+  396 |     this.stop();
+  397 |     if (this._flushTimer) {
+  398 |       clearInterval(this._flushTimer);
+  399 |       this._flushTimer = null;
+  400 |     }
+  401 |     this._chunkBuffer = [];
+  402 |     this.removeAllListeners();
+  403 |     this.monitor = null;
+  404 |   }
+  405 | };
+  406 | // Annotate the CommonJS export names for ESM import in node:
+  407 | 0 && (module.exports = {
+  408 |   MicrophoneCapture
+  409 | });
+  410 | //# sourceMappingURL=MicrophoneCapture -Backup.js.map
+
+===== FILE: dist-electron/electron/audio/MicrophoneCapture.js | total lines: 370 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __esm = (fn, res) => function __init() {
+    8 |   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // electron/services/SettingsManager.ts
+   33 | var SettingsManager_exports = {};
+   34 | __export(SettingsManager_exports, {
+   35 |   SettingsManager: () => SettingsManager,
+   36 |   VALID_SCREEN_UNDERSTANDING_MODES: () => VALID_SCREEN_UNDERSTANDING_MODES
+   37 | });
+   38 | var import_electron, import_fs, import_path, VALID_SCREEN_UNDERSTANDING_MODES, LEGACY_SCREEN_MODE_MIGRATION, SettingsManager;
+   39 | var init_SettingsManager = __esm({
+   40 |   "electron/services/SettingsManager.ts"() {
+   41 |     import_electron = require("electron");
+   42 |     import_fs = __toESM(require("fs"));
+   43 |     import_path = __toESM(require("path"));
+   44 |     VALID_SCREEN_UNDERSTANDING_MODES = ["vision_first", "vision_only", "private_vision"];
+   45 |     LEGACY_SCREEN_MODE_MIGRATION = {
+   46 |       auto: "vision_first",
+   47 |       balanced: "vision_first",
+   48 |       best: "vision_first",
+   49 |       fast: "vision_first",
+   50 |       ocr_only: "vision_first",
+   51 |       private: "private_vision"
+   52 |     };
+   53 |     SettingsManager = class _SettingsManager {
+   54 |       static instance;
+   55 |       settings = {};
+   56 |       settingsPath;
+   57 |       constructor() {
+   58 |         if (!import_electron.app.isReady()) {
+   59 |           throw new Error("[SettingsManager] Cannot initialize before app.whenReady()");
+   60 |         }
+   61 |         this.settingsPath = import_path.default.join(import_electron.app.getPath("userData"), "settings.json");
+   62 |         this.loadSettings();
+   63 |       }
+   64 |       static getInstance() {
+   65 |         if (!_SettingsManager.instance) {
+   66 |           _SettingsManager.instance = new _SettingsManager();
+   67 |         }
+   68 |         return _SettingsManager.instance;
+   69 |       }
+   70 |       get(key) {
+   71 |         return this.settings[key];
+   72 |       }
+   73 |       set(key, value) {
+   74 |         this.settings[key] = value;
+   75 |         this.saveSettings();
+   76 |       }
+   77 |       // Resolved screen-understanding mode with default and runtime validation.
+   78 |       // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+   79 |       getScreenUnderstandingMode() {
+   80 |         const stored = this.settings.screenUnderstandingMode;
+   81 |         if (stored && VALID_SCREEN_UNDERSTANDING_MODES.includes(stored)) {
+   82 |           return stored;
+   83 |         }
+   84 |         return "vision_first";
+   85 |       }
+   86 |       setScreenUnderstandingMode(mode) {
+   87 |         if (!VALID_SCREEN_UNDERSTANDING_MODES.includes(mode)) {
+   88 |           throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+   89 |         }
+   90 |         this.settings.screenUnderstandingMode = mode;
+   91 |         this.saveSettings();
+   92 |       }
+   93 |       getTechnicalInterviewVisionFirst() {
+   94 |         return this.settings.technicalInterviewVisionFirst !== false;
+   95 |       }
+   96 |       loadSettings() {
+   97 |         try {
+   98 |           if (import_fs.default.existsSync(this.settingsPath)) {
+   99 |             const data = import_fs.default.readFileSync(this.settingsPath, "utf8");
+  100 |             try {
+  101 |               const parsed = JSON.parse(data);
+  102 |               if (typeof parsed === "object" && parsed !== null) {
+  103 |                 this.settings = parsed;
+  104 |                 this.migrateLegacySettings();
+  105 |                 console.log("[SettingsManager] Settings loaded successfully", { keys: Object.keys(this.settings).length });
+  106 |               } else {
+  107 |                 throw new Error("Settings JSON is not a valid object");
+  108 |               }
+  109 |             } catch (parseError) {
+  110 |               console.error("[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:", parseError);
+  111 |               this.settings = {};
+  112 |             }
+  113 |             console.log("[SettingsManager] Settings loaded");
+  114 |           }
+  115 |         } catch (e) {
+  116 |           console.error("[SettingsManager] Failed to read settings file:", e);
+  117 |           this.settings = {};
+  118 |         }
+  119 |       }
+  120 |       // Normalize legacy screen-understanding mode values written by older builds.
+  121 |       // Runs once on load; rewrites settings.json if any migration was applied.
+  122 |       migrateLegacySettings() {
+  123 |         const raw = this.settings.screenUnderstandingMode;
+  124 |         if (!raw) return;
+  125 |         if (VALID_SCREEN_UNDERSTANDING_MODES.includes(raw)) return;
+  126 |         const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  127 |         if (migrated) {
+  128 |           console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" \u2192 "${migrated}" (OCR runtime path removed)`);
+  129 |           this.settings.screenUnderstandingMode = migrated;
+  130 |           this.saveSettings();
+  131 |         } else {
+  132 |           console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" \u2014 defaulting to vision_first`);
+  133 |           this.settings.screenUnderstandingMode = "vision_first";
+  134 |           this.saveSettings();
+  135 |         }
+  136 |       }
+  137 |       saveSettings() {
+  138 |         try {
+  139 |           const tmpPath = this.settingsPath + ".tmp";
+  140 |           import_fs.default.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  141 |           import_fs.default.renameSync(tmpPath, this.settingsPath);
+  142 |         } catch (e) {
+  143 |           console.error("[SettingsManager] Failed to save settings:", e);
+  144 |         }
+  145 |       }
+  146 |     };
+  147 |   }
+  148 | });
+  149 | 
+  150 | // electron/audio/MicrophoneCapture.ts
+  151 | var MicrophoneCapture_exports = {};
+  152 | __export(MicrophoneCapture_exports, {
+  153 |   MicrophoneCapture: () => MicrophoneCapture
+  154 | });
+  155 | module.exports = __toCommonJS(MicrophoneCapture_exports);
+  156 | var import_events = require("events");
+  157 | 
+  158 | // electron/audio/nativeModuleLoader.ts
+  159 | var import_path2 = __toESM(require("path"));
+  160 | var REQUIRED_METHODS = ["getHardwareId", "verifyGumroadKey", "getInputDevices", "getOutputDevices"];
+  161 | var REQUIRED_CONSTRUCTORS = ["SystemAudioCapture", "MicrophoneCapture"];
+  162 | var SOFT_REQUIRED_METHODS = ["verifyDodoKey", "validateDodoKey", "deactivateDodoKey"];
+  163 | function validateNativeModule(mod) {
+  164 |   for (const fn of REQUIRED_METHODS) {
+  165 |     if (typeof mod[fn] !== "function") {
+  166 |       throw new Error(`NativeModule: missing or invalid method "${fn}" (expected function, got ${typeof mod[fn]})`);
+  167 |     }
+  168 |   }
+  169 |   for (const cls of REQUIRED_CONSTRUCTORS) {
+  170 |     if (typeof mod[cls] !== "function") {
+  171 |       throw new Error(`NativeModule: missing or invalid constructor "${cls}" (expected constructor, got ${typeof mod[cls]})`);
+  172 |     }
+  173 |   }
+  174 |   for (const fn of SOFT_REQUIRED_METHODS) {
+  175 |     if (typeof mod[fn] !== "function") {
+  176 |       console.warn(
+  177 |         `[nativeModuleLoader] WARNING: optional method "${fn}" not found in binary \u2014 Dodo license validation/deactivation will be unavailable until binary is rebuilt.`
+  178 |       );
+  179 |     }
+  180 |   }
+  181 |   let result;
+  182 |   try {
+  183 |     result = mod.getInputDevices();
+  184 |   } catch (e) {
+  185 |     const msg = e instanceof Error ? e.message : String(e);
+  186 |     throw new Error(`NativeModule: functional smoke-test threw (${msg}) \u2014 likely loaded asar stub instead of real binary`);
+  187 |   }
+  188 |   if (!Array.isArray(result)) {
+  189 |     throw new Error(
+  190 |       `NativeModule: getInputDevices() returned ${typeof result} instead of Array \u2014 likely loaded asar stub instead of real binary`
+  191 |     );
+  192 |   }
+  193 | }
+  194 | function getNativeBinaryName() {
+  195 |   const { platform, arch } = process;
+  196 |   const map = {
+  197 |     win32: {
+  198 |       x64: "index.win32-x64-msvc.node",
+  199 |       ia32: "index.win32-ia32-msvc.node",
+  200 |       arm64: "index.win32-arm64-msvc.node"
+  201 |     },
+  202 |     darwin: { x64: "index.darwin-x64.node", arm64: "index.darwin-arm64.node" },
+  203 |     linux: { x64: "index.linux-x64-gnu.node", arm64: "index.linux-arm64-gnu.node" }
+  204 |   };
+  205 |   return map[platform]?.[arch] ?? `index.${platform}-${arch}.node`;
+  206 | }
+  207 | var cached = void 0;
+  208 | function loadNativeModule() {
+  209 |   if (cached !== void 0) return cached;
+  210 |   let appPath;
+  211 |   let isDev = false;
+  212 |   let verboseLogging = false;
+  213 |   try {
+  214 |     const { app: app2 } = require("electron");
+  215 |     appPath = app2.getAppPath();
+  216 |     isDev = process.env.NODE_ENV === "development" && !app2.isPackaged;
+  217 |   } catch (e) {
+  218 |     console.error("[nativeModuleLoader] app.getAppPath() not available:", e);
+  219 |     cached = null;
+  220 |     return null;
+  221 |   }
+  222 |   try {
+  223 |     const { SettingsManager: SettingsManager2 } = (init_SettingsManager(), __toCommonJS(SettingsManager_exports));
+  224 |     verboseLogging = !!SettingsManager2.getInstance().get("verboseLogging");
+  225 |   } catch {
+  226 |   }
+  227 |   const binary = getNativeBinaryName();
+  228 |   const packagedPath = process.resourcesPath ? import_path2.default.join(process.resourcesPath, "app.asar.unpacked", "native-module", binary) : null;
+  229 |   const devPath = import_path2.default.join(appPath, "native-module", binary);
+  230 |   const devFallbackPath = import_path2.default.join(appPath, "..", "native-module", binary);
+  231 |   const candidates = isDev ? [devPath, devFallbackPath, ...packagedPath ? [packagedPath] : []] : [...packagedPath ? [packagedPath] : [], devPath, devFallbackPath];
+  232 |   for (const filePath of candidates) {
+  233 |     try {
+  234 |       const mod = require(filePath);
+  235 |       validateNativeModule(mod);
+  236 |       cached = mod;
+  237 |       if (verboseLogging) {
+  238 |         console.log(`[nativeModuleLoader] Loaded ${binary} from: ${filePath}`);
+  239 |       }
+  240 |       return cached;
+  241 |     } catch (err) {
+  242 |       const msg = err instanceof Error ? err.message : String(err);
+  243 |       if (verboseLogging) {
+  244 |         console.warn(`[nativeModuleLoader] Could not load from ${filePath}: ${msg}`);
+  245 |       }
+  246 |     }
+  247 |   }
+  248 |   console.error(`[nativeModuleLoader] Failed to load ${binary} from all ${candidates.length} candidate paths.`);
+  249 |   cached = null;
+  250 |   return null;
+  251 | }
+  252 | 
+  253 | // electron/audio/MicrophoneCapture.ts
+  254 | var NativeModule = loadNativeModule();
+  255 | var { MicrophoneCapture: RustMicCapture } = NativeModule || {};
+  256 | var MicrophoneCapture = class extends import_events.EventEmitter {
+  257 |   monitor = null;
+  258 |   isRecording = false;
+  259 |   deviceId = null;
+  260 |   constructor(deviceId) {
+  261 |     super();
+  262 |     this.deviceId = deviceId || null;
+  263 |     if (!RustMicCapture) {
+  264 |       console.error("[MicrophoneCapture] Rust class implementation not found.");
+  265 |     } else {
+  266 |       console.log(`[MicrophoneCapture] Initialized wrapper. Device ID: ${this.deviceId || "default"}`);
+  267 |       try {
+  268 |         console.log("[MicrophoneCapture] Creating native monitor (Eager Init)...");
+  269 |         this.monitor = new RustMicCapture(this.deviceId);
+  270 |       } catch (e) {
+  271 |         console.error("[MicrophoneCapture] Failed to create native monitor:", e);
+  272 |         throw e;
+  273 |       }
+  274 |     }
+  275 |   }
+  276 |   getSampleRate() {
+  277 |     if (this.monitor) {
+  278 |       if (typeof this.monitor.getSampleRate === "function") {
+  279 |         return this.monitor.getSampleRate();
+  280 |       } else if (typeof this.monitor.get_sample_rate === "function") {
+  281 |         return this.monitor.get_sample_rate();
+  282 |       }
+  283 |     }
+  284 |     return 48e3;
+  285 |   }
+  286 |   /**
+  287 |    * Start capturing microphone audio
+  288 |    */
+  289 |   start() {
+  290 |     if (this.isRecording) return;
+  291 |     if (!RustMicCapture) {
+  292 |       console.error("[MicrophoneCapture] Cannot start: Rust module missing");
+  293 |       return;
+  294 |     }
+  295 |     if (!this.monitor) {
+  296 |       console.log("[MicrophoneCapture] Monitor not initialized. Re-initializing...");
+  297 |       try {
+  298 |         this.monitor = new RustMicCapture(this.deviceId);
+  299 |       } catch (e) {
+  300 |         this.emit("error", e);
+  301 |         return;
+  302 |       }
+  303 |     }
+  304 |     try {
+  305 |       console.log("[MicrophoneCapture] Starting native capture...");
+  306 |       this.isRecording = true;
+  307 |       this.monitor.start((err, chunk) => {
+  308 |         if (err) {
+  309 |           console.error("[MicrophoneCapture] Callback error:", err);
+  310 |           this.isRecording = false;
+  311 |           this.emit("error", err);
+  312 |           return;
+  313 |         }
+  314 |         if (chunk && chunk.length > 0) {
+  315 |           if (!this.isRecording) return;
+  316 |           if (Math.random() < 0.05) {
+  317 |             console.log(`[MicrophoneCapture] Emitting chunk: ${chunk.length} bytes to JS`);
+  318 |           }
+  319 |           this.emit("data", chunk);
+  320 |         }
+  321 |       }, (err, _ended) => {
+  322 |         if (err) {
+  323 |           console.error("[MicrophoneCapture] Speech ended callback error:", err);
+  324 |           return;
+  325 |         }
+  326 |         this.emit("speech_ended");
+  327 |       });
+  328 |       this.emit("start");
+  329 |     } catch (error) {
+  330 |       console.error("[MicrophoneCapture] Failed to start:", error);
+  331 |       this.isRecording = false;
+  332 |       this.emit("error", error);
+  333 |     }
+  334 |   }
+  335 |   /**
+  336 |    * Stop capturing.
+  337 |    *
+  338 |    * PERF: The native `monitor.stop()` blocks waiting for the DSP thread join
+  339 |    * AND CPAL stream drop (which itself waits for the platform audio thread —
+  340 |    * CoreAudio / WASAPI / ALSA — to release the device). On macOS that's
+  341 |    * 30–80ms; on Windows 100–300ms; on flaky USB devices, longer. We flip
+  342 |    * `isRecording = false` synchronously so external observers (and our own
+  343 |    * data-callback guard) see the stopped state immediately, then defer the
+  344 |    * native teardown so the Electron IPC handler returns without waiting.
+  345 |    */
+  346 |   stop() {
+  347 |     if (!this.isRecording) return;
+  348 |     console.log("[MicrophoneCapture] Stopping capture (deferred native teardown)...");
+  349 |     this.isRecording = false;
+  350 |     const monitor = this.monitor;
+  351 |     setImmediate(() => {
+  352 |       try {
+  353 |         monitor?.stop();
+  354 |       } catch (e) {
+  355 |         console.error("[MicrophoneCapture] Error stopping (deferred):", e);
+  356 |       }
+  357 |     });
+  358 |     this.emit("stop");
+  359 |   }
+  360 |   destroy() {
+  361 |     this.stop();
+  362 |     this.removeAllListeners();
+  363 |     this.monitor = null;
+  364 |   }
+  365 | };
+  366 | // Annotate the CommonJS export names for ESM import in node:
+  367 | 0 && (module.exports = {
+  368 |   MicrophoneCapture
+  369 | });
+  370 | //# sourceMappingURL=MicrophoneCapture.js.map
+

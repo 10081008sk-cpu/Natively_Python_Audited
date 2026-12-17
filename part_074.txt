@@ -1,0 +1,1737 @@
+===== FILE: electron/IntelligenceEngine.ts | total lines: 1209 =====
+    1 | // IntelligenceEngine.ts
+    2 | // LLM mode routing and orchestration.
+    3 | // Extracted from IntelligenceManager to decouple LLM logic from state management.
+    4 | 
+    5 | import { EventEmitter } from 'events';
+    6 | import { LLMHelper } from './LLMHelper';
+    7 | import { SessionTracker, TranscriptSegment, SuggestionTrigger, ContextItem } from './SessionTracker';
+    8 | import {
+    9 |     AnswerLLM, AssistLLM, BrainstormLLM, ClarifyLLM, CodeHintLLM, FollowUpLLM, RecapLLM,
+   10 |     FollowUpQuestionsLLM, WhatToAnswerLLM,
+   11 |     prepareTranscriptForWhatToAnswer, buildTemporalContext,
+   12 |     AssistantResponse as LLMAssistantResponse, classifyIntent, planNextAssistantAction, PlannerDecision
+   13 | } from './llm';
+   14 | import { DynamicActionEngine } from './services/dynamic-actions/DynamicActionEngine';
+   15 | import { DynamicAction } from './services/dynamic-actions/DynamicAction';
+   16 | import { ScreenContext } from './services/screen/ScreenContextService';
+   17 | 
+   18 | // Mode types
+   19 | export type IntelligenceMode = 'idle' | 'assist' | 'what_to_say' | 'follow_up' | 'recap' | 'clarify' | 'manual' | 'follow_up_questions' | 'code_hint' | 'brainstorm';
+   20 | 
+   21 | // Refinement intent detection (refined to avoid false positives)
+   22 | function detectRefinementIntent(userText: string): { isRefinement: boolean; intent: string } {
+   23 |     const lowercased = userText.toLowerCase().trim();
+   24 |     const refinementPatterns = [
+   25 |         { pattern: /make it longer|expand on this|elaborate more/i, intent: 'expand' },
+   26 |         { pattern: /rephrase that|say it differently|put it another way/i, intent: 'rephrase' },
+   27 |         { pattern: /give me an example|provide an instance/i, intent: 'add_example' },
+   28 |         { pattern: /make it more confident|be more assertive|sound stronger/i, intent: 'more_confident' },
+   29 |         { pattern: /make it casual|be less formal|sound relaxed/i, intent: 'more_casual' },
+   30 |         { pattern: /make it formal|be more professional|sound professional/i, intent: 'more_formal' },
+   31 |         { pattern: /simplify this|make it simpler|explain specifically/i, intent: 'simplify' },
+   32 |     ];
+   33 | 
+   34 |     for (const { pattern, intent } of refinementPatterns) {
+   35 |         if (pattern.test(lowercased)) {
+   36 |             return { isRefinement: true, intent };
+   37 |         }
+   38 |     }
+   39 | 
+   40 |     return { isRefinement: false, intent: '' };
+   41 | }
+   42 | 
+   43 | // Events emitted by IntelligenceEngine
+   44 | export interface IntelligenceModeEvents {
+   45 |     'assist_update': (insight: string) => void;
+   46 |     'suggested_answer': (answer: string, question: string, confidence: number) => void;
+   47 |     'suggested_answer_token': (token: string, question: string, confidence: number) => void;
+   48 |     'refined_answer': (answer: string, intent: string) => void;
+   49 |     'refined_answer_token': (token: string, intent: string) => void;
+   50 |     'recap': (summary: string) => void;
+   51 |     'recap_token': (token: string) => void;
+   52 |     'clarify': (clarification: string) => void;
+   53 |     'clarify_token': (token: string) => void;
+   54 |     'follow_up_questions_update': (questions: string) => void;
+   55 |     'follow_up_questions_token': (token: string) => void;
+   56 |     'manual_answer_started': () => void;
+   57 |     'manual_answer_result': (answer: string, question: string) => void;
+   58 |     'mode_changed': (mode: IntelligenceMode) => void;
+   59 |     'error': (error: Error, mode: IntelligenceMode) => void;
+   60 |     // ARCHITECTURE: dedicated channel for live negotiation coaching payloads.
+   61 |     // Previously the coaching JSON was multiplexed into the suggested_answer
+   62 |     // / suggested_answer_token streams as a sentinel-string, which forced the
+   63 |     // renderer to JSON.parse every streaming token to detect the marker.
+   64 |     // Splitting the channel removes that hack and gives coaching its own
+   65 |     // typed payload.
+   66 |     'negotiation_coaching': (payload: unknown) => void;
+   67 |     // Phase 3: Cluely-style auto-detected action card. Engine emits one per
+   68 |     // newly created candidate action (post-dedupe). Renderer subscribes via
+   69 |     // window.electronAPI.onIntelligenceDynamicAction and renders cards.
+   70 |     'dynamic_action_emitted': (action: DynamicAction) => void;
+   71 | }
+   72 | 
+   73 | export class IntelligenceEngine extends EventEmitter {
+   74 |     // Mode state
+   75 |     private activeMode: IntelligenceMode = 'idle';
+   76 | 
+   77 |     // Mode-specific LLMs
+   78 |     private answerLLM: AnswerLLM | null = null;
+   79 |     private assistLLM: AssistLLM | null = null;
+   80 |     private clarifyLLM: ClarifyLLM | null = null;
+   81 |     private followUpLLM: FollowUpLLM | null = null;
+   82 |     private recapLLM: RecapLLM | null = null;
+   83 |     private followUpQuestionsLLM: FollowUpQuestionsLLM | null = null;
+   84 |     private whatToAnswerLLM: WhatToAnswerLLM | null = null;
+   85 |     private codeHintLLM: CodeHintLLM | null = null;
+   86 |     private brainstormLLM: BrainstormLLM | null = null;
+   87 | 
+   88 |     // Concurrency tracking
+   89 |     private assistCancellationToken: AbortController | null = null;
+   90 |     private currentGenerationId: number = 0;
+   91 | 
+   92 |     // Keep reference to LLMHelper for client access
+   93 |     private llmHelper: LLMHelper;
+   94 | 
+   95 |     // Reference to SessionTracker for context
+   96 |     private session: SessionTracker;
+   97 | 
+   98 |     // Timestamps for tracking
+   99 |     private lastTranscriptTime: number = 0;
+  100 |     private lastTriggerTime: number = 0;
+  101 |     private readonly triggerCooldown: number = 3000; // 3 seconds
+  102 |     // Dedupe identical finalized interviewer questions so a repeated final
+  103 |     // (provider re-final or overlapping segment) cannot generate twice.
+  104 |     private lastFinalTrigger: { text: string; at: number } = { text: '', at: 0 };
+  105 | 
+  106 |     // Speculative inference: start LLM on high-confidence interviewer partials
+  107 |     private speculativeTimer: ReturnType<typeof setTimeout> | null = null;
+  108 |     private speculativeText: string | null = null;
+  109 |     // epoch ms after which speculativeText is stale; Infinity while stream is still running
+  110 |     private speculativeTextExpiry: number = Infinity;
+  111 |     private readonly SPECULATIVE_DEBOUNCE_MS = 350;
+  112 |     private readonly SPECULATIVE_MIN_WORDS = 7;
+  113 |     private readonly SPECULATIVE_MIN_CONFIDENCE = 0.75;
+  114 |     private readonly SPECULATIVE_SIMILARITY_THRESHOLD = 0.75;
+  115 | 
+  116 |     // Phase 3 dynamic actions — engine state. Created lazily on first
+  117 |     // setSessionContext call (or per-test injection). Null while engine has no
+  118 |     // active meeting, so detectAndEmitDynamicActions becomes a no-op safely.
+  119 |     private dynamicActionEngine: DynamicActionEngine | null = null;
+  120 |     private currentSessionId: string | null = null;
+  121 |     private currentDynamicActionModeId: string | null = null;
+  122 |     private currentDynamicActionTemplateType: string | null = null;
+  123 | 
+  124 |     private static isNonAnswerSentinel(answer: string): boolean {
+  125 |         const normalized = answer.trim().toLowerCase().replace(/[.!?]+$/g, '');
+  126 |         return normalized === 'nothing actionable right now'
+  127 |             || normalized === 'nothing to capture right now';
+  128 |     }
+  129 | 
+  130 |     constructor(llmHelper: LLMHelper, session: SessionTracker) {
+  131 |         super();
+  132 |         this.llmHelper = llmHelper;
+  133 |         this.session = session;
+  134 |         this.initializeLLMs();
+  135 | 
+  136 |         // Dedicated channel: LLMHelper invokes this when KnowledgeOrchestrator
+  137 |         // produces a live-negotiation-coaching payload. We forward it on the
+  138 |         // typed 'negotiation_coaching' event — no in-band JSON sentinels.
+  139 |         this.llmHelper.setNegotiationCoachingHandler((payload) => {
+  140 |             this.emit('negotiation_coaching', payload);
+  141 |         });
+  142 |     }
+  143 | 
+  144 |     getLLMHelper(): LLMHelper {
+  145 |         return this.llmHelper;
+  146 |     }
+  147 | 
+  148 |     getRecapLLM(): RecapLLM | null {
+  149 |         return this.recapLLM;
+  150 |     }
+  151 | 
+  152 |     // ============================================
+  153 |     // LLM Initialization
+  154 |     // ============================================
+  155 | 
+  156 |     /**
+  157 |      * Initialize or Re-Initialize mode-specific LLMs with shared Gemini client and Groq client
+  158 |      * Must be called after API keys are updated.
+  159 |      */
+  160 |     initializeLLMs(): void {
+  161 |         console.log(`[IntelligenceEngine] Initializing LLMs with LLMHelper`);
+  162 |         this.answerLLM = new AnswerLLM(this.llmHelper);
+  163 |         this.assistLLM = new AssistLLM(this.llmHelper);
+  164 |         this.clarifyLLM = new ClarifyLLM(this.llmHelper);
+  165 |         this.followUpLLM = new FollowUpLLM(this.llmHelper);
+  166 |         this.recapLLM = new RecapLLM(this.llmHelper);
+  167 |         this.followUpQuestionsLLM = new FollowUpQuestionsLLM(this.llmHelper);
+  168 |         this.whatToAnswerLLM = new WhatToAnswerLLM(this.llmHelper);
+  169 |         this.codeHintLLM = new CodeHintLLM(this.llmHelper);
+  170 |         this.brainstormLLM = new BrainstormLLM(this.llmHelper);
+  171 | 
+  172 |         // Sync RecapLLM reference to SessionTracker for epoch compaction
+  173 |         this.session.setRecapLLM(this.recapLLM);
+  174 |     }
+  175 | 
+  176 |     reinitializeLLMs(): void {
+  177 |         this.initializeLLMs();
+  178 |     }
+  179 | 
+  180 |     // ============================================
+  181 |     // Transcript Handling (delegates to SessionTracker)
+  182 |     // ============================================
+  183 | 
+  184 |     private static wordsOf(text: string): Set<string> {
+  185 |         return new Set(text.toLowerCase().match(/\b\w+\b/g) ?? []);
+  186 |     }
+  187 | 
+  188 |     // Returns a score in [0,1] that accounts for partial-to-final comparisons.
+  189 |     // Pure Jaccard underestimates similarity when the speculative text is a prefix of the final
+  190 |     // transcript (e.g., "Can you walk me through" vs. "Can you walk me through your design process?").
+  191 |     // We blend Jaccard with a containment score (what fraction of speculative words appear in final).
+  192 |     private static jaccardSimilarity(a: string, b: string): number {
+  193 |         const setA = IntelligenceEngine.wordsOf(a);
+  194 |         const setB = IntelligenceEngine.wordsOf(b);
+  195 |         if (setA.size === 0 && setB.size === 0) return 1;
+  196 |         let intersection = 0;
+  197 |         setA.forEach(w => { if (setB.has(w)) intersection++; });
+  198 |         const jaccard = intersection / (setA.size + setB.size - intersection);
+  199 |         // Containment: fraction of setA (speculative/partial) covered by setB (final)
+  200 |         const containment = setA.size > 0 ? intersection / setA.size : 0;
+  201 |         return Math.max(jaccard, containment * 0.9); // weight containment slightly below pure Jaccard
+  202 |     }
+  203 | 
+  204 |     private static hasQuestionSignal(text: string): boolean {
+  205 |         if (text.trimEnd().endsWith('?')) return true;
+  206 |         return /\b(what|how|why|where|when|which|who|can you|could you|tell me|explain|describe|walk me through|talk me through)\b/i.test(text);
+  207 |     }
+  208 | 
+  209 |     // Fires speculative LLM inference on a stable high-confidence interviewer partial.
+  210 |     // Debounced so rapid word-by-word partials don't spawn multiple streams.
+  211 |     private maybeSpeculate(segment: TranscriptSegment): void {
+  212 |         if (this.activeMode !== 'idle' && this.activeMode !== 'assist') return;
+  213 | 
+  214 |         // Snapshot values now — STT adapters may mutate the same segment object in place.
+  215 |         const text = segment.text;
+  216 |         const confidence = segment.confidence ?? 0;
+  217 |         const words = text.trim().split(/\s+/).filter(Boolean);
+  218 |         if (
+  219 |             confidence < this.SPECULATIVE_MIN_CONFIDENCE ||
+  220 |             words.length < this.SPECULATIVE_MIN_WORDS ||
+  221 |             !IntelligenceEngine.hasQuestionSignal(text)
+  222 |         ) return;
+  223 | 
+  224 |         if (this.speculativeTimer !== null) {
+  225 |             clearTimeout(this.speculativeTimer);
+  226 |         }
+  227 | 
+  228 |         this.speculativeTimer = setTimeout(() => {
+  229 |             this.speculativeTimer = null;
+  230 |             // Re-check mode: a high-priority mode may have started during the debounce window.
+  231 |             if (this.activeMode !== 'idle' && this.activeMode !== 'assist') return;
+  232 |             // Don't overwrite a speculative stream that is already in flight.
+  233 |             if (this.speculativeText !== null) return;
+  234 |             if (Date.now() - this.lastTriggerTime < this.triggerCooldown) return;
+  235 |             console.log(`[IntelligenceEngine] Speculative inference fired on interim`, { length: text.length, confidence });
+  236 |             this.runWhatShouldISay(text, confidence || 0.8, undefined, { speculative: true })
+  237 |                 .catch(err => console.error('[IntelligenceEngine] Speculative run error:', err));
+  238 |         }, this.SPECULATIVE_DEBOUNCE_MS);
+  239 |     }
+  240 | 
+  241 |     /**
+  242 |      * Process transcript from native audio, and trigger follow-up if appropriate
+  243 |      */
+  244 |     handleTranscript(segment: TranscriptSegment, skipRefinementCheck: boolean = false): void {
+  245 |         const result = this.session.handleTranscript(segment);
+  246 |         this.lastTranscriptTime = Date.now();
+  247 | 
+  248 |         if (segment.speaker === 'interviewer') {
+  249 |             if (!segment.final) {
+  250 |                 this.maybeSpeculate(segment);
+  251 |             } else if (this.speculativeTimer !== null) {
+  252 |                 // Final arrived — cancel debounce; handleSuggestionTrigger will do Jaccard check
+  253 |                 clearTimeout(this.speculativeTimer);
+  254 |                 this.speculativeTimer = null;
+  255 |             }
+  256 |         }
+  257 | 
+  258 |         // Phase 3: detect dynamic action triggers on every final segment.
+  259 |         // Wrapped in try/catch so a regex bug or store fault never breaks the
+  260 |         // primary transcript path. No-op when engine has no active session
+  261 |         // or when current mode has no trigger pack registered.
+  262 |         if (segment.final) {
+  263 |             try {
+  264 |                 this.detectAndEmitDynamicActions(segment);
+  265 |             } catch (err) {
+  266 |                 // Intentionally swallow — dynamic actions are auxiliary and
+  267 |                 // must never break the answer pipeline.
+  268 |                 console.warn('[IntelligenceEngine] detectAndEmitDynamicActions failed', (err as Error)?.message);
+  269 |             }
+  270 |         }
+  271 | 
+  272 |         // Check for follow-up intent if user is speaking
+  273 |         if (result && !skipRefinementCheck && result.role === 'user' && this.session.getLastAssistantMessage()) {
+  274 |             const { isRefinement, intent } = detectRefinementIntent(segment.text.trim());
+  275 |             if (isRefinement) {
+  276 |                 this.runFollowUp(intent, segment.text.trim());
+  277 |             }
+  278 |         }
+  279 |     }
+  280 | 
+  281 |     // Phase 3 dynamic actions — public API ===========================================================
+  282 | 
+  283 |     /**
+  284 |      * Bind the engine to the active meeting/mode. Called by IntelligenceManager
+  285 |      * at meeting start and on every mode switch. Re-binding clears the per-session
+  286 |      * action store (see ModeBleeding tests) so old-mode candidates do not leak.
+  287 |      */
+  288 |     setDynamicActionContext(params: {
+  289 |         sessionId: string;
+  290 |         modeId: string;
+  291 |         modeTemplateType: string;
+  292 |     }): void {
+  293 |         const { sessionId, modeId, modeTemplateType } = params;
+  294 |         if (!this.dynamicActionEngine) {
+  295 |             this.dynamicActionEngine = new DynamicActionEngine();
+  296 |         }
+  297 |         // If session changed, drop store so we don't bleed actions across meetings.
+  298 |         if (this.currentSessionId && this.currentSessionId !== sessionId) {
+  299 |             this.dynamicActionEngine = new DynamicActionEngine();
+  300 |         }
+  301 |         this.currentSessionId = sessionId;
+  302 |         this.currentDynamicActionModeId = modeId;
+  303 |         this.currentDynamicActionTemplateType = modeTemplateType;
+  304 |     }
+  305 | 
+  306 |     clearDynamicActionContext(): void {
+  307 |         this.currentSessionId = null;
+  308 |         this.currentDynamicActionModeId = null;
+  309 |         this.currentDynamicActionTemplateType = null;
+  310 |         this.dynamicActionEngine = null;
+  311 |     }
+  312 | 
+  313 |     acceptDynamicAction(actionId: string): DynamicAction | null {
+  314 |         if (!this.dynamicActionEngine) return null;
+  315 |         return this.dynamicActionEngine.acceptAction(actionId);
+  316 |     }
+  317 | 
+  318 |     dismissDynamicAction(actionId: string): void {
+  319 |         if (!this.dynamicActionEngine) return;
+  320 |         this.dynamicActionEngine.dismissAction(actionId);
+  321 |     }
+  322 | 
+  323 |     getActiveDynamicActions(): DynamicAction[] {
+  324 |         if (!this.dynamicActionEngine || !this.currentSessionId) return [];
+  325 |         return this.dynamicActionEngine.getTopActions(this.currentSessionId);
+  326 |     }
+  327 | 
+  328 |     // For tests — injection seam.
+  329 |     _setDynamicActionEngineForTest(engine: DynamicActionEngine | null): void {
+  330 |         this.dynamicActionEngine = engine;
+  331 |     }
+  332 | 
+  333 |     private detectAndEmitDynamicActions(segment: TranscriptSegment): void {
+  334 |         if (!this.dynamicActionEngine || !this.currentSessionId
+  335 |             || !this.currentDynamicActionModeId || !this.currentDynamicActionTemplateType) {
+  336 |             return;
+  337 |         }
+  338 |         const text = (segment.text || '').trim();
+  339 |         if (!text) return;
+  340 | 
+  341 |         const newActions = this.dynamicActionEngine.detectActions({
+  342 |             transcript: text,
+  343 |             speaker: segment.speaker,
+  344 |             modeTemplateType: this.currentDynamicActionTemplateType,
+  345 |             modeId: this.currentDynamicActionModeId,
+  346 |             sessionId: this.currentSessionId,
+  347 |         });
+  348 | 
+  349 |         // The store dedupes within the per-session store, so each emitted action
+  350 |         // is a *new* candidate — safe to forward to renderer for rendering.
+  351 |         for (const action of newActions) {
+  352 |             this.emit('dynamic_action_emitted', action);
+  353 |         }
+  354 |     }
+  355 | 
+  356 |     /**
+  357 |      * Handle suggestion trigger from native audio service
+  358 |      * This is the primary auto-trigger path
+  359 |      */
+  360 |     async handleSuggestionTrigger(trigger: SuggestionTrigger): Promise<void> {
+  361 |         if (trigger.confidence < 0.5) return;
+  362 | 
+  363 |         // Only valid finalized interviewer speech reaches this path. Suppress a
+  364 |         // duplicate final for the same normalized question inside a short window.
+  365 |         const triggerText = (trigger.lastQuestion || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  366 |         if (triggerText) {
+  367 |             const now = Date.now();
+  368 |             if (triggerText === this.lastFinalTrigger.text && now - this.lastFinalTrigger.at < 8000) {
+  369 |                 console.log('[IntelligenceEngine] Duplicate finalized trigger suppressed');
+  370 |                 return;
+  371 |             }
+  372 |             this.lastFinalTrigger = { text: triggerText, at: now };
+  373 |         }
+  374 | 
+  375 |         const plannerDecision = await this.planSuggestionTrigger(trigger);
+  376 |         if (plannerDecision.kind === 'silent') {
+  377 |             console.log('[IntelligenceEngine] Planner stayed silent', { reason: plannerDecision.reason, confidence: plannerDecision.confidence });
+  378 |             return;
+  379 |         }
+  380 | 
+  381 |         if (plannerDecision.kind !== 'answer') {
+  382 |             await this.runPlannerDecision(plannerDecision, trigger.lastQuestion);
+  383 |             return;
+  384 |         }
+  385 | 
+  386 |         // If a speculative stream answered (or is answering) this question, reuse it.
+  387 |         if (this.speculativeText !== null) {
+  388 |             const expired = Date.now() > this.speculativeTextExpiry;
+  389 |             const stale = expired || !trigger.lastQuestion; // empty question — reject conservatively
+  390 |             if (!stale) {
+  391 |                 const similarity = IntelligenceEngine.jaccardSimilarity(this.speculativeText, trigger.lastQuestion);
+  392 |                 this.speculativeText = null;
+  393 |                 this.speculativeTextExpiry = Infinity;
+  394 |                 if (similarity >= this.SPECULATIVE_SIMILARITY_THRESHOLD) {
+  395 |                     console.log(`[IntelligenceEngine] Speculative stream accepted (Jaccard=${similarity.toFixed(2)}) — continuing`);
+  396 |                     this.lastTriggerTime = Date.now();
+  397 |                     return;
+  398 |                 }
+  399 |                 console.log(`[IntelligenceEngine] Speculative stream rejected (Jaccard=${similarity.toFixed(2)}) — restarting`);
+  400 |             } else {
+  401 |                 console.log(`[IntelligenceEngine] Speculative result discarded (expired=${expired}, noQuestion=${!trigger.lastQuestion})`);
+  402 |                 this.speculativeText = null;
+  403 |                 this.speculativeTextExpiry = Infinity;
+  404 |             }
+  405 |             // IMPORTANT: no await between this increment and runWhatShouldISay below —
+  406 |             // the increment must be synchronous with the new stream launch to preserve generation-id ordering.
+  407 |             ++this.currentGenerationId;
+  408 |         }
+  409 | 
+  410 |         await this.runWhatShouldISay(trigger.lastQuestion, trigger.confidence);
+  411 |     }
+  412 | 
+  413 |     private async planSuggestionTrigger(trigger: SuggestionTrigger): Promise<PlannerDecision> {
+  414 |         const contextItems = this.session.getContext(180);
+  415 |         const transcriptContext = contextItems.map(item => item.text).join('\n');
+  416 |         const preparedTranscript = prepareTranscriptForWhatToAnswer(contextItems.map(item => ({
+  417 |             role: item.role,
+  418 |             text: item.text,
+  419 |             timestamp: item.timestamp,
+  420 |         })), 12);
+  421 |         const lastInterviewerTurn = this.session.getLastInterviewerTurn();
+  422 |         const intentResult = await classifyIntent(
+  423 |             lastInterviewerTurn,
+  424 |             preparedTranscript,
+  425 |             this.session.getAssistantResponseHistory().length
+  426 |         );
+  427 |         const detectedCodingQuestion = this.session.getDetectedCodingQuestion();
+  428 | 
+  429 |         return planNextAssistantAction({
+  430 |             triggerQuestion: trigger.lastQuestion,
+  431 |             confidence: trigger.confidence,
+  432 |             transcriptContext,
+  433 |             intentResult,
+  434 |             hasRecentAssistantResponse: this.session.getAssistantResponseHistory().length > 0,
+  435 |             hasDetectedCodingQuestion: Boolean(detectedCodingQuestion.question),
+  436 |             now: Date.now(),
+  437 |             lastTriggerTime: this.lastTriggerTime,
+  438 |             cooldownMs: this.triggerCooldown,
+  439 |         });
+  440 |     }
+  441 | 
+  442 |     private async runPlannerDecision(decision: PlannerDecision, question?: string): Promise<void> {
+  443 |         switch (decision.kind) {
+  444 |             case 'clarify':
+  445 |                 await this.runClarify();
+  446 |                 return;
+  447 |             case 'recap':
+  448 |                 await this.runRecap();
+  449 |                 return;
+  450 |             case 'follow_up_questions':
+  451 |                 await this.runFollowUpQuestions();
+  452 |                 return;
+  453 |             case 'brainstorm':
+  454 |                 await this.runBrainstorm(undefined, question);
+  455 |                 return;
+  456 |             case 'answer':
+  457 |             case 'silent':
+  458 |                 return;
+  459 |         }
+  460 |     }
+  461 | 
+  462 |     // ============================================
+  463 |     // Mode Executors
+  464 |     // ============================================
+  465 | 
+  466 |     /**
+  467 |      * MODE 1: Assist (Passive)
+  468 |      * Low-priority observational insights
+  469 |      */
+  470 |     async runAssistMode(): Promise<string | null> {
+  471 |         if (this.activeMode !== 'idle' && this.activeMode !== 'assist') {
+  472 |             return null;
+  473 |         }
+  474 | 
+  475 |         if (this.assistCancellationToken) {
+  476 |             this.assistCancellationToken.abort();
+  477 |         }
+  478 | 
+  479 |         this.assistCancellationToken = new AbortController();
+  480 |         this.setMode('assist');
+  481 | 
+  482 |         try {
+  483 |             if (!this.assistLLM) {
+  484 |                 this.setMode('idle');
+  485 |                 return null;
+  486 |             }
+  487 | 
+  488 |             const context = this.session.getFormattedContext(60);
+  489 |             if (!context) {
+  490 |                 this.setMode('idle');
+  491 |                 return null;
+  492 |             }
+  493 | 
+  494 |             const insight = await this.assistLLM.generate(context);
+  495 | 
+  496 |             if (this.assistCancellationToken?.signal.aborted) {
+  497 |                 return null;
+  498 |             }
+  499 | 
+  500 |             if (insight) {
+  501 |                 this.emit('assist_update', insight);
+  502 |             }
+  503 |             this.setMode('idle');
+  504 |             return insight;
+  505 | 
+  506 |         } catch (error) {
+  507 |             if ((error as Error).name === 'AbortError') {
+  508 |                 return null;
+  509 |             }
+  510 |             this.emit('error', error as Error, 'assist');
+  511 |             this.setMode('idle');
+  512 |             return null;
+  513 |         }
+  514 |     }
+  515 | 
+  516 |     /**
+  517 |      * MODE 2: What Should I Say (Primary)
+  518 |      * Manual trigger - uses clean transcript pipeline for question inference
+  519 |      * NEVER returns null - always provides a usable response
+  520 |      */
+  521 |     async runWhatShouldISay(question?: string, confidence: number = 0.8, imagePaths?: string[], options?: { speculative?: boolean; skipCooldown?: boolean; screenContext?: ScreenContext; promptInstruction?: string }): Promise<string | null> {
+  522 |         const now = Date.now();
+  523 |         const isSpeculative = options?.speculative === true;
+  524 |         const skipCooldown = options?.skipCooldown === true;
+  525 | 
+  526 |         // Cooldown bypass: explicit images (user intent), speculative pre-fetch, or test harness.
+  527 |         const hasImages = imagePaths && imagePaths.length > 0;
+  528 |         if (!hasImages && !isSpeculative && !skipCooldown && now - this.lastTriggerTime < this.triggerCooldown) {
+  529 |             return null;
+  530 |         }
+  531 | 
+  532 |         if (this.assistCancellationToken) {
+  533 |             this.assistCancellationToken.abort();
+  534 |             this.assistCancellationToken = null;
+  535 |         }
+  536 | 
+  537 |         this.setMode('what_to_say');
+  538 |         // Speculative runs don't stamp lastTriggerTime at start — the cooldown slot
+  539 |         // is reserved for the real trigger. We stamp it only on successful completion.
+  540 |         if (!isSpeculative) {
+  541 |             this.lastTriggerTime = now;
+  542 |         }
+  543 |         // Record the question text so handleSuggestionTrigger can do Jaccard comparison.
+  544 |         // Expiry stays at Infinity while the stream is running — set to a close window only on completion.
+  545 |         if (isSpeculative) {
+  546 |             this.speculativeText = question ?? null;
+  547 |             this.speculativeTextExpiry = Infinity;
+  548 |         }
+  549 | 
+  550 |         try {
+  551 |             if (!this.whatToAnswerLLM) {
+  552 |                 if (!this.answerLLM) {
+  553 |                     if (isSpeculative) { this.speculativeText = null; this.speculativeTextExpiry = Infinity; }
+  554 |                     this.setMode('idle');
+  555 |                     return "Please configure your API Keys in Settings to use this feature.";
+  556 |                 }
+  557 |                 const context = this.session.getFormattedContext(180);
+  558 |                 const answer = await this.answerLLM.generate(question || '', context);
+  559 |                 if (isSpeculative) {
+  560 |                     this.speculativeText = null;
+  561 |                     this.speculativeTextExpiry = Infinity;
+  562 |                     this.lastTriggerTime = Date.now();
+  563 |                     this.setMode('idle');
+  564 |                     return answer || "Could you repeat that? I want to make sure I address your question properly.";
+  565 |                 }
+  566 |                 if (answer) {
+  567 |                     this.session.addAssistantMessage(answer);
+  568 |                     this.emit('suggested_answer', answer, question || 'inferred', confidence);
+  569 |                 }
+  570 |                 this.setMode('idle');
+  571 |                 return answer || "Could you repeat that? I want to make sure I address your question properly.";
+  572 |             }
+  573 | 
+  574 |             const contextItems = this.session.getContext(180);
+  575 | 
+  576 |             // Inject latest interim transcript if available
+  577 |             const lastInterim = this.session.getLastInterimInterviewer();
+  578 |             if (lastInterim && lastInterim.text.trim().length > 0) {
+  579 |                 const lastItem = contextItems[contextItems.length - 1];
+  580 |                 const isDuplicate = lastItem &&
+  581 |                     lastItem.role === 'interviewer' &&
+  582 |                     (lastItem.text === lastInterim.text || Math.abs(lastItem.timestamp - lastInterim.timestamp) < 1000);
+  583 | 
+  584 |                 if (!isDuplicate) {
+  585 |                     console.log(`[IntelligenceEngine] Injecting interim transcript`, { length: lastInterim.text.length });
+  586 |                     contextItems.push({
+  587 |                         role: 'interviewer',
+  588 |                         text: lastInterim.text,
+  589 |                         timestamp: lastInterim.timestamp
+  590 |                     });
+  591 |                 }
+  592 |             }
+  593 | 
+  594 |             const transcriptTurns = contextItems.map(item => ({
+  595 |                 role: item.role,
+  596 |                 text: item.text,
+  597 |                 timestamp: item.timestamp
+  598 |             }));
+  599 | 
+  600 |             const preparedTranscript = prepareTranscriptForWhatToAnswer(transcriptTurns, 12);
+  601 | 
+  602 |             const temporalContext = buildTemporalContext(
+  603 |                 contextItems,
+  604 |                 this.session.getAssistantResponseHistory(),
+  605 |                 180
+  606 |             );
+  607 | 
+  608 |             const lastInterviewerTurn = this.session.getLastInterviewerTurn();
+  609 |             const intentResult = await classifyIntent(
+  610 |                 lastInterviewerTurn,
+  611 |                 preparedTranscript,
+  612 |                 this.session.getAssistantResponseHistory().length
+  613 |             );
+  614 | 
+  615 |             const screenContext = options?.screenContext;
+  616 |             console.log('[IntelligenceEngine] Temporal RAG', {
+  617 |                 previousResponses: temporalContext.previousResponses.length,
+  618 |                 tone: temporalContext.toneSignals[0]?.type || 'neutral',
+  619 |                 intent: intentResult.intent,
+  620 |                 imageCount: imagePaths?.length || 0,
+  621 |                 screenOcrAvailable: Boolean(screenContext?.ocrText),
+  622 |                 screenOcrTextLength: screenContext?.ocrText?.length || 0,
+  623 |             });
+  624 | 
+  625 |             const generationId = ++this.currentGenerationId;
+  626 |             let fullAnswer = "";
+  627 |             // RC-03 fix: hold a reference to the generator so we can call .return()
+  628 |             // to properly terminate the network request when a new generation starts.
+  629 |             const stream = this.whatToAnswerLLM.generateStream(preparedTranscript, temporalContext, intentResult, imagePaths, screenContext, options?.promptInstruction);
+  630 |             let streamAborted = false;
+  631 | 
+  632 |             for await (const token of stream) {
+  633 |                 if (this.currentGenerationId !== generationId) {
+  634 |                     console.log('[IntelligenceEngine] _what_to_say stream aborted by new generation');
+  635 |                     // RC-03 fix: .return() signals the generator to clean up and stops
+  636 |                     // the underlying network request (SDK generators honour this).
+  637 |                     await stream.return(undefined);
+  638 |                     streamAborted = true;
+  639 |                     break;
+  640 |                 }
+  641 |                 fullAnswer += token;
+  642 |             }
+  643 | 
+  644 |             if (streamAborted) {
+  645 |                 // Aborted mid-stream — don't update session or emit final event
+  646 |                 if (isSpeculative) {
+  647 |                     this.speculativeText = null;
+  648 |                     this.speculativeTextExpiry = Infinity;
+  649 |                     // Stamp lastTriggerTime so the real trigger that caused this abort
+  650 |                     // doesn't allow a rapid second trigger within the cooldown window.
+  651 |                     this.lastTriggerTime = Date.now();
+  652 |                 }
+  653 |                 this.setMode('idle');
+  654 |                 return null;
+  655 |             }
+  656 | 
+  657 |             if (!fullAnswer || fullAnswer.trim().length < 5) {
+  658 |                 fullAnswer = "Could you repeat that? I want to make sure I address your question properly.";
+  659 |             }
+  660 | 
+  661 |             if (IntelligenceEngine.isNonAnswerSentinel(fullAnswer)) {
+  662 |                 if (isSpeculative) {
+  663 |                     this.speculativeText = null;
+  664 |                     this.speculativeTextExpiry = Infinity;
+  665 |                     this.lastTriggerTime = Date.now();
+  666 |                 }
+  667 |                 this.setMode('idle');
+  668 |                 return null;
+  669 |             }
+  670 | 
+  671 |             if (isSpeculative) {
+  672 |                 this.lastTriggerTime = Date.now();
+  673 |                 this.speculativeTextExpiry = this.lastTriggerTime + this.triggerCooldown + 500;
+  674 |                 this.setMode('idle');
+  675 |                 return fullAnswer;
+  676 |             }
+  677 | 
+  678 |             this.emit('suggested_answer_token', fullAnswer, question || 'inferred', confidence);
+  679 |             this.session.addAssistantMessage(fullAnswer);
+  680 | 
+  681 |             this.session.pushUsage({
+  682 |                 type: 'assist',
+  683 |                 timestamp: Date.now(),
+  684 |                 question: question || 'What to Answer',
+  685 |                 answer: fullAnswer
+  686 |             });
+  687 | 
+  688 |             this.emit('suggested_answer', fullAnswer, question || 'What to Answer', confidence);
+  689 | 
+  690 |             this.setMode('idle');
+  691 |             return fullAnswer;
+  692 | 
+  693 |         } catch (error) {
+  694 |             if (isSpeculative) { this.speculativeText = null; this.speculativeTextExpiry = Infinity; }
+  695 |             this.emit('error', error as Error, 'what_to_say');
+  696 |             this.setMode('idle');
+  697 |             return "Could you repeat that? I want to make sure I address your question properly.";
+  698 |         }
+  699 |     }
+  700 | 
+  701 |     /**
+  702 |      * MODE 3: Follow-Up (Refinement)
+  703 |      * Modify the last assistant message
+  704 |      */
+  705 |     async runFollowUp(intent: string, userRequest?: string): Promise<string | null> {
+  706 |         console.log(`[IntelligenceEngine] runFollowUp called with intent: ${intent}`);
+  707 |         const lastMsg = this.session.getLastAssistantMessage();
+  708 |         if (!lastMsg) {
+  709 |             console.warn('[IntelligenceEngine] No lastAssistantMessage found for follow-up');
+  710 |             return null;
+  711 |         }
+  712 | 
+  713 |         this.setMode('follow_up');
+  714 | 
+  715 |         try {
+  716 |             if (!this.followUpLLM) {
+  717 |                 console.error('[IntelligenceEngine] FollowUpLLM not initialized');
+  718 |                 this.setMode('idle');
+  719 |                 return null;
+  720 |             }
+  721 | 
+  722 |             const context = this.session.getFormattedContext(60);
+  723 |             const refinementRequest = userRequest || intent;
+  724 | 
+  725 |             const generationId = ++this.currentGenerationId;
+  726 |             let fullRefined = "";
+  727 |             const stream = this.followUpLLM.generateStream(
+  728 |                 lastMsg,
+  729 |                 refinementRequest,
+  730 |                 context
+  731 |             );
+  732 |             let streamAborted = false;
+  733 | 
+  734 |             for await (const token of stream) {
+  735 |                 if (this.currentGenerationId !== generationId) {
+  736 |                     console.log('[IntelligenceEngine] _follow_up stream aborted by new generation');
+  737 |                     await stream.return(undefined);
+  738 |                     streamAborted = true;
+  739 |                     break;
+  740 |                 }
+  741 |                 this.emit('refined_answer_token', token, intent);
+  742 |                 fullRefined += token;
+  743 |             }
+  744 | 
+  745 |             if (!streamAborted && fullRefined) {
+  746 |                 this.session.addAssistantMessage(fullRefined);
+  747 |                 this.emit('refined_answer', fullRefined, intent);
+  748 | 
+  749 |                 const intentMap: Record<string, string> = {
+  750 |                     'expand': 'Expand Answer',
+  751 |                     'rephrase': 'Rephrase Answer',
+  752 |                     'add_example': 'Add Example',
+  753 |                     'more_confident': 'Make More Confident',
+  754 |                     'more_casual': 'Make More Casual',
+  755 |                     'more_formal': 'Make More Formal',
+  756 |                     'simplify': 'Simplify Answer'
+  757 |                 };
+  758 | 
+  759 |                 const displayQuestion = userRequest || intentMap[intent] || `Refining: ${intent}`;
+  760 | 
+  761 |                 this.session.pushUsage({
+  762 |                     type: 'followup',
+  763 |                     timestamp: Date.now(),
+  764 |                     question: displayQuestion,
+  765 |                     answer: fullRefined
+  766 |                 });
+  767 |             }
+  768 | 
+  769 |             this.setMode('idle');
+  770 |             return fullRefined;
+  771 | 
+  772 |         } catch (error) {
+  773 |             this.emit('error', error as Error, 'follow_up');
+  774 |             this.setMode('idle');
+  775 |             return null;
+  776 |         }
+  777 |     }
+  778 | 
+  779 |     /**
+  780 |      * MODE 4: Recap (Summary)
+  781 |      * Neutral conversation summary
+  782 |      */
+  783 |     async runRecap(): Promise<string | null> {
+  784 |         console.log('[IntelligenceEngine] runRecap called');
+  785 |         this.setMode('recap');
+  786 | 
+  787 |         try {
+  788 |             if (!this.recapLLM) {
+  789 |                 console.error('[IntelligenceEngine] RecapLLM not initialized');
+  790 |                 this.setMode('idle');
+  791 |                 return null;
+  792 |             }
+  793 | 
+  794 |             const context = this.session.getFormattedContext(120);
+  795 |             if (!context) {
+  796 |                 console.warn('[IntelligenceEngine] No context available for recap');
+  797 |                 this.setMode('idle');
+  798 |                 return null;
+  799 |             }
+  800 | 
+  801 |             const generationId = ++this.currentGenerationId;
+  802 |             let fullSummary = "";
+  803 |             const stream = this.recapLLM.generateStream(context);
+  804 |             let streamAborted = false;
+  805 | 
+  806 |             for await (const token of stream) {
+  807 |                 if (this.currentGenerationId !== generationId) {
+  808 |                     console.log('[IntelligenceEngine] _recap stream aborted by new generation');
+  809 |                     await stream.return(undefined);
+  810 |                     streamAborted = true;
+  811 |                     break;
+  812 |                 }
+  813 |                 this.emit('recap_token', token);
+  814 |                 fullSummary += token;
+  815 |             }
+  816 | 
+  817 |             // Only emit final if not aborted
+  818 |             if (!streamAborted && fullSummary && this.currentGenerationId === generationId) {
+  819 |                 this.emit('recap', fullSummary);
+  820 | 
+  821 |                 // Track recap as an assistant message so "make it shorter" / other
+  822 |                 // refinements can target it via FollowUpLLM (which reads the last
+  823 |                 // assistant message).
+  824 |                 this.session.addAssistantMessage(fullSummary);
+  825 | 
+  826 |                 this.session.pushUsage({
+  827 |                     type: 'chat',
+  828 |                     timestamp: Date.now(),
+  829 |                     question: 'Recap Meeting',
+  830 |                     answer: fullSummary
+  831 |                 });
+  832 |             }
+  833 |             if (this.currentGenerationId === generationId) {
+  834 |                 this.setMode('idle');
+  835 |             }
+  836 |             return fullSummary;
+  837 | 
+  838 |         } catch (error) {
+  839 |             this.emit('error', error as Error, 'recap');
+  840 |             this.setMode('idle');
+  841 |             return null;
+  842 |         }
+  843 |     }
+  844 | 
+  845 |     /**
+  846 |      * MODE: Clarify
+  847 |      * Ask a clarifying question to the interviewer
+  848 |      */
+  849 |     async runClarify(): Promise<string | null> {
+  850 |         console.log('[IntelligenceEngine] runClarify called');
+  851 |         this.setMode('clarify');
+  852 | 
+  853 |         try {
+  854 |             if (!this.clarifyLLM) {
+  855 |                 console.error('[IntelligenceEngine] ClarifyLLM not initialized');
+  856 |                 this.setMode('idle');
+  857 |                 return null;
+  858 |             }
+  859 | 
+  860 |             const rawContext = this.session.getFormattedContext(180);
+  861 |             // If no transcript yet, use a generic prompt — the LLM will ask a scoping question
+  862 |             const context = rawContext || '[No transcript available yet. The candidate just joined the interview. Generate an opening clarifying question to understand the scope and constraints of the upcoming problem.]';
+  863 | 
+  864 |             const generationId = ++this.currentGenerationId;
+  865 |             let fullClarification = "";
+  866 |             const stream = this.clarifyLLM.generateStream(context);
+  867 |             let streamAborted = false;
+  868 | 
+  869 |             for await (const token of stream) {
+  870 |                 if (this.currentGenerationId !== generationId) {
+  871 |                     console.log('[IntelligenceEngine] _clarify stream aborted by new generation');
+  872 |                     await stream.return(undefined);
+  873 |                     streamAborted = true;
+  874 |                     break;
+  875 |                 }
+  876 |                 this.emit('clarify_token', token);
+  877 |                 fullClarification += token;
+  878 |             }
+  879 | 
+  880 |             if (streamAborted) {
+  881 |                 this.setMode('idle');
+  882 |                 return null;
+  883 |             }
+  884 | 
+  885 |             // Only update history and emit final if not aborted
+  886 |             if (fullClarification && this.currentGenerationId === generationId) {
+  887 |                 this.emit('clarify', fullClarification);
+  888 |                 this.session.addAssistantMessage(fullClarification);
+  889 | 
+  890 |                 this.session.pushUsage({
+  891 |                     type: 'chat',
+  892 |                     timestamp: Date.now(),
+  893 |                     question: 'Clarify Question',
+  894 |                     answer: fullClarification
+  895 |                 });
+  896 |             }
+  897 |             if (this.currentGenerationId === generationId) {
+  898 |                 this.setMode('idle');
+  899 |             }
+  900 |             return fullClarification;
+  901 | 
+  902 |         } catch (error) {
+  903 |             this.emit('error', error as Error, 'clarify');
+  904 |             this.setMode('idle');
+  905 |             return null;
+  906 |         }
+  907 |     }
+  908 | 
+  909 |     /**
+  910 |      * MODE 6: Follow-Up Questions
+  911 |      * Suggest strategic questions for the user to ask
+  912 |      */
+  913 |     async runFollowUpQuestions(): Promise<string | null> {
+  914 |         console.log('[IntelligenceEngine] runFollowUpQuestions called');
+  915 |         this.setMode('follow_up_questions');
+  916 | 
+  917 |         try {
+  918 |             if (!this.followUpQuestionsLLM) {
+  919 |                 console.error('[IntelligenceEngine] FollowUpQuestionsLLM not initialized');
+  920 |                 this.setMode('idle');
+  921 |                 return null;
+  922 |             }
+  923 | 
+  924 |             const context = this.session.getFormattedContext(120);
+  925 |             if (!context) {
+  926 |                 console.warn('[IntelligenceEngine] No context available for follow-up questions');
+  927 |                 this.setMode('idle');
+  928 |                 return null;
+  929 |             }
+  930 | 
+  931 |             const generationId = ++this.currentGenerationId;
+  932 |             let fullQuestions = "";
+  933 |             const stream = this.followUpQuestionsLLM.generateStream(context);
+  934 |             let streamAborted = false;
+  935 | 
+  936 |             for await (const token of stream) {
+  937 |                 if (this.currentGenerationId !== generationId) {
+  938 |                     console.log('[IntelligenceEngine] _follow_up_questions stream aborted by new generation');
+  939 |                     await stream.return(undefined);
+  940 |                     streamAborted = true;
+  941 |                     break;
+  942 |                 }
+  943 |                 this.emit('follow_up_questions_token', token);
+  944 |                 fullQuestions += token;
+  945 |             }
+  946 | 
+  947 |             if (streamAborted) {
+  948 |                 this.setMode('idle');
+  949 |                 return null;
+  950 |             }
+  951 | 
+  952 |             if (fullQuestions && this.currentGenerationId === generationId) {
+  953 |                 this.emit('follow_up_questions_update', fullQuestions);
+  954 |                 this.session.pushUsage({
+  955 |                     type: 'followup_questions',
+  956 |                     timestamp: Date.now(),
+  957 |                     question: 'Generate Follow-up Questions',
+  958 |                     answer: fullQuestions
+  959 |                 });
+  960 |             }
+  961 |             if (this.currentGenerationId === generationId) {
+  962 |                 this.setMode('idle');
+  963 |             }
+  964 |             return fullQuestions;
+  965 | 
+  966 |         } catch (error) {
+  967 |             this.emit('error', error as Error, 'follow_up_questions');
+  968 |             this.setMode('idle');
+  969 |             return null;
+  970 |         }
+  971 |     }
+  972 | 
+  973 |     /**
+  974 |      * MODE 5: Manual Answer (Fallback)
+  975 |      * Explicit bypass when auto-detection fails
+  976 |      */
+  977 |     async runManualAnswer(question: string): Promise<string | null> {
+  978 |         this.emit('manual_answer_started');
+  979 |         this.setMode('manual');
+  980 | 
+  981 |         try {
+  982 |             if (!this.answerLLM) {
+  983 |                 this.setMode('idle');
+  984 |                 return null;
+  985 |             }
+  986 | 
+  987 |             const context = this.session.getFormattedContext(120);
+  988 |             const answer = await this.answerLLM.generate(question, context);
+  989 | 
+  990 |             if (answer) {
+  991 |                 this.session.addAssistantMessage(answer);
+  992 |                 this.emit('manual_answer_result', answer, question);
+  993 | 
+  994 |                 this.session.pushUsage({
+  995 |                     type: 'chat',
+  996 |                     timestamp: Date.now(),
+  997 |                     question: question,
+  998 |                     answer: answer
+  999 |                 });
+ 1000 |             }
+ 1001 | 
+ 1002 |             this.setMode('idle');
+ 1003 |             return answer;
+ 1004 | 
+ 1005 |         } catch (error) {
+ 1006 |             this.emit('error', error as Error, 'manual');
+ 1007 |             this.setMode('idle');
+ 1008 |             return null;
+ 1009 |         }
+ 1010 |     }
+ 1011 | 
+ 1012 |     /**
+ 1013 |      * MODE 7: Code Hint (Live Code Reviewer)
+ 1014 |      * Analyzes a screenshot of partially written code against the detected/provided question
+ 1015 |      * and returns a short targeted hint. Question comes from (priority order):
+ 1016 |      *   1. problemStatement passed in from ipcHandler (screenshot extraction — highest confidence)
+ 1017 |      *   2. session.detectedCodingQuestion (detected from interviewer transcript)
+ 1018 |      *   3. transcriptContext (last N seconds of conversation — fallback for inference)
+ 1019 |      */
+ 1020 |     async runCodeHint(imagePaths?: string[], problemStatement?: string): Promise<string | null> {
+ 1021 |         if (this.assistCancellationToken) {
+ 1022 |             this.assistCancellationToken.abort();
+ 1023 |             this.assistCancellationToken = null;
+ 1024 |         }
+ 1025 | 
+ 1026 |         this.setMode('code_hint');
+ 1027 | 
+ 1028 |         try {
+ 1029 |             if (!this.codeHintLLM) {
+ 1030 |                 this.setMode('idle');
+ 1031 |                 return "Please configure your API Keys in Settings to use this feature.";
+ 1032 |             }
+ 1033 | 
+ 1034 |             // Resolve question context from available sources (priority order)
+ 1035 |             const sessionQuestion = this.session.getDetectedCodingQuestion();
+ 1036 |             const questionContext = problemStatement ?? sessionQuestion.question ?? null;
+ 1037 |             const questionSource = problemStatement
+ 1038 |                 ? 'screenshot'
+ 1039 |                 : sessionQuestion.source;
+ 1040 | 
+ 1041 |             // Pull transcript as fallback context when no question is pinned
+ 1042 |             const transcriptContext = questionContext === null
+ 1043 |                 ? this.session.getFormattedContext(180)
+ 1044 |                 : null;
+ 1045 | 
+ 1046 |             console.log(`[IntelligenceEngine] Code hint — question source: ${questionContext ? (questionSource ?? 'passed') : 'none'}, transcript lines: ${transcriptContext ? transcriptContext.split('\n').length : 0}, images: ${imagePaths?.length ?? 0}`);
+ 1047 | 
+ 1048 |             const generationId = ++this.currentGenerationId;
+ 1049 |             let fullHint = "";
+ 1050 |             const stream = this.codeHintLLM.generateStream(
+ 1051 |                 imagePaths,
+ 1052 |                 questionContext ?? undefined,
+ 1053 |                 questionSource,
+ 1054 |                 transcriptContext ?? undefined
+ 1055 |             );
+ 1056 | 
+ 1057 |             let streamAborted = false;
+ 1058 | 
+ 1059 |             for await (const token of stream) {
+ 1060 |                 if (this.currentGenerationId !== generationId) {
+ 1061 |                     console.log('[IntelligenceEngine] code_hint stream aborted by new generation');
+ 1062 |                     await stream.return(undefined);
+ 1063 |                     streamAborted = true;
+ 1064 |                     break;
+ 1065 |                 }
+ 1066 |                 this.emit('suggested_answer_token', token, 'Code Hint', 1.0);
+ 1067 |                 fullHint += token;
+ 1068 |             }
+ 1069 | 
+ 1070 |             if (streamAborted) {
+ 1071 |                 this.setMode('idle');
+ 1072 |                 return null;
+ 1073 |             }
+ 1074 | 
+ 1075 |             if (!fullHint || fullHint.trim().length < 5) {
+ 1076 |                 fullHint = "I couldn't detect any code in the screenshot. Try screenshotting your code editor directly.";
+ 1077 |             }
+ 1078 | 
+ 1079 |             this.session.addAssistantMessage(fullHint);
+ 1080 |             this.session.pushUsage({
+ 1081 |                 type: 'assist',
+ 1082 |                 timestamp: Date.now(),
+ 1083 |                 question: 'Code Hint',
+ 1084 |                 answer: fullHint
+ 1085 |             });
+ 1086 | 
+ 1087 |             this.emit('suggested_answer', fullHint, 'Code Hint', 1.0);
+ 1088 |             this.setMode('idle');
+ 1089 |             return fullHint;
+ 1090 | 
+ 1091 |         } catch (error) {
+ 1092 |             this.emit('error', error as Error, 'code_hint');
+ 1093 |             this.setMode('idle');
+ 1094 |             return null;
+ 1095 |         }
+ 1096 |     }
+ 1097 | 
+ 1098 |     /**
+ 1099 |      * MODE 8: Brainstorm (Strategic Approach Generator)
+ 1100 |      * Generates a spoken script outlining 2-3 problem-solving approaches with trade-offs.
+ 1101 |      */
+ 1102 |     async runBrainstorm(imagePaths?: string[], problemStatement?: string): Promise<string | null> {
+ 1103 |         if (this.assistCancellationToken) {
+ 1104 |             this.assistCancellationToken.abort();
+ 1105 |             this.assistCancellationToken = null;
+ 1106 |         }
+ 1107 | 
+ 1108 |         this.setMode('brainstorm');
+ 1109 | 
+ 1110 |         try {
+ 1111 |             if (!this.brainstormLLM) {
+ 1112 |                 this.setMode('idle');
+ 1113 |                 return "Please configure your API Keys in Settings to use this feature.";
+ 1114 |             }
+ 1115 | 
+ 1116 |             let context = this.session.getFormattedContext(180);
+ 1117 |             // Prepend the problem statement so the LLM knows exactly what to brainstorm
+ 1118 |             const resolvedProblem = problemStatement?.trim() ||
+ 1119 |                 this.session.getDetectedCodingQuestion().question?.trim();
+ 1120 | 
+ 1121 |             if (!context.trim() && !resolvedProblem && (!imagePaths || imagePaths.length === 0)) {
+ 1122 |                 this.setMode('idle');
+ 1123 |                 const msg = "There's nothing to brainstorm right now. Make sure your question is visible or spoken aloud, then try again.";
+ 1124 |                 this.session.addAssistantMessage(msg);
+ 1125 |                 this.emit('suggested_answer', msg, 'Brainstorming Approaches', 1.0);
+ 1126 |                 return msg;
+ 1127 |             }
+ 1128 | 
+ 1129 |             if (resolvedProblem) {
+ 1130 |                 context = `<problem_statement>\n${resolvedProblem}\n</problem_statement>\n\n${context}`;
+ 1131 |             }
+ 1132 |             const generationId = ++this.currentGenerationId;
+ 1133 |             let fullResult = "";
+ 1134 |             const stream = this.brainstormLLM.generateStream(context, imagePaths);
+ 1135 |             let streamAborted = false;
+ 1136 | 
+ 1137 |             for await (const token of stream) {
+ 1138 |                 if (this.currentGenerationId !== generationId) {
+ 1139 |                     console.log('[IntelligenceEngine] brainstorm stream aborted by new generation');
+ 1140 |                     await stream.return(undefined);
+ 1141 |                     streamAborted = true;
+ 1142 |                     break;
+ 1143 |                 }
+ 1144 |                 this.emit('suggested_answer_token', token, 'Brainstorming Approaches', 1.0);
+ 1145 |                 fullResult += token;
+ 1146 |             }
+ 1147 | 
+ 1148 |             if (streamAborted) {
+ 1149 |                 this.setMode('idle');
+ 1150 |                 return null;
+ 1151 |             }
+ 1152 | 
+ 1153 |             if (!fullResult || fullResult.trim().length < 5) {
+ 1154 |                 fullResult = "I couldn't generate brainstorm approaches. Make sure your question is visible and try again.";
+ 1155 |             }
+ 1156 | 
+ 1157 |             this.session.addAssistantMessage(fullResult);
+ 1158 |             this.session.pushUsage({
+ 1159 |                 type: 'assist',
+ 1160 |                 timestamp: Date.now(),
+ 1161 |                 question: 'Brainstorm',
+ 1162 |                 answer: fullResult
+ 1163 |             });
+ 1164 | 
+ 1165 |             this.emit('suggested_answer', fullResult, 'Brainstorming Approaches', 1.0);
+ 1166 |             this.setMode('idle');
+ 1167 |             return fullResult;
+ 1168 | 
+ 1169 |         } catch (error) {
+ 1170 |             this.emit('error', error as Error, 'brainstorm');
+ 1171 |             this.setMode('idle');
+ 1172 |             return null;
+ 1173 |         }
+ 1174 |     }
+ 1175 | 
+ 1176 |     // ============================================
+ 1177 |     // State Management
+ 1178 |     // ============================================
+ 1179 | 
+ 1180 |     private setMode(mode: IntelligenceMode): void {
+ 1181 |         if (this.activeMode !== mode) {
+ 1182 |             this.activeMode = mode;
+ 1183 |             this.emit('mode_changed', mode);
+ 1184 |         }
+ 1185 |     }
+ 1186 | 
+ 1187 |     getActiveMode(): IntelligenceMode {
+ 1188 |         return this.activeMode;
+ 1189 |     }
+ 1190 | 
+ 1191 |     /**
+ 1192 |      * Reset engine state (cancels any in-flight operations)
+ 1193 |      */
+ 1194 |     reset(): void {
+ 1195 |         this.activeMode = 'idle';
+ 1196 |         this.currentGenerationId++; // Increment to break all active LLM streams
+ 1197 |         if (this.assistCancellationToken) {
+ 1198 |             this.assistCancellationToken.abort();
+ 1199 |             this.assistCancellationToken = null;
+ 1200 |         }
+ 1201 |         if (this.speculativeTimer !== null) {
+ 1202 |             clearTimeout(this.speculativeTimer);
+ 1203 |             this.speculativeTimer = null;
+ 1204 |         }
+ 1205 |         this.speculativeText = null;
+ 1206 |         this.speculativeTextExpiry = Infinity;
+ 1207 |         this.lastFinalTrigger = { text: '', at: 0 };
+ 1208 |     }
+ 1209 | }
+
+===== FILE: electron/IntelligenceManager.ts | total lines: 320 =====
+    1 | // IntelligenceManager.ts
+    2 | // Thin facade that delegates to focused sub-modules.
+    3 | // Maintains full backward compatibility — all existing callers continue to work unchanged.
+    4 | //
+    5 | // Sub-modules:
+    6 | //   SessionTracker     — state, transcript arrays, context management, epoch compaction
+    7 | //   IntelligenceEngine — LLM mode routing (6 modes), event emission
+    8 | //   MeetingPersistence — meeting stop/save/recovery
+    9 | 
+   10 | import { EventEmitter } from 'events';
+   11 | import { LLMHelper } from './LLMHelper';
+   12 | import { SessionTracker } from './SessionTracker';
+   13 | import { IntelligenceEngine } from './IntelligenceEngine';
+   14 | import { MeetingPersistence } from './MeetingPersistence';
+   15 | import { DatabaseManager } from './db/DatabaseManager';
+   16 | import { ScreenContext } from './services/screen/ScreenContextService';
+   17 | import { saveLastPromptOutput } from './services/LastPromptOutputWriter';
+   18 | 
+   19 | // Re-export types for backward compatibility
+   20 | export type { TranscriptSegment, SuggestionTrigger, ContextItem } from './SessionTracker';
+   21 | export type { IntelligenceMode, IntelligenceModeEvents } from './IntelligenceEngine';
+   22 | export type { DynamicAction } from './services/dynamic-actions/DynamicAction';
+   23 | 
+   24 | export const GEMINI_FLASH_MODEL = "gemini-3.1-flash-lite-preview";
+   25 | 
+   26 | /**
+   27 |  * IntelligenceManager - Facade for the intelligence layer.
+   28 |  * 
+   29 |  * Delegates to:
+   30 |  * - SessionTracker:     context, transcripts, epoch summaries
+   31 |  * - IntelligenceEngine: LLM modes (assist, whatToSay, followUp, recap, clarify, manual, followUpQuestions)
+   32 |  * - MeetingPersistence: meeting stop/save/recovery
+   33 |  */
+   34 | export class IntelligenceManager extends EventEmitter {
+   35 |     private session: SessionTracker;
+   36 |     private engine: IntelligenceEngine;
+   37 |     private persistence: MeetingPersistence;
+   38 | 
+   39 |     constructor(llmHelper: LLMHelper) {
+   40 |         super();
+   41 |         this.session = new SessionTracker();
+   42 |         // Save every completed prompt/output to last-prompt-output.txt
+   43 |         // (userData dir, next to natively.db). Covers all intents because
+   44 |         // IntelligenceEngine + IPC chat both record usage via SessionTracker.
+   45 |         this.session.setUsageListener(entry => {
+   46 |             saveLastPromptOutput(entry);
+   47 |         });
+   48 |         this.engine = new IntelligenceEngine(llmHelper, this.session);
+   49 |         this.persistence = new MeetingPersistence(this.session, llmHelper);
+   50 | 
+   51 |         // Forward all engine events through the facade
+   52 |         this.forwardEngineEvents();
+   53 |     }
+   54 | 
+   55 |     /**
+   56 |      * Forward all events from IntelligenceEngine through this facade
+   57 |      * so existing listeners on IntelligenceManager continue to work.
+   58 |      */
+   59 |     private forwardEngineEvents(): void {
+   60 |         const events = [
+   61 |             'assist_update', 'suggested_answer', 'suggested_answer_token',
+   62 |             'refined_answer', 'refined_answer_token',
+   63 |             'recap', 'recap_token', 'clarify', 'clarify_token',
+   64 |             'follow_up_questions_update', 'follow_up_questions_token',
+   65 |             'manual_answer_started', 'manual_answer_result',
+   66 |             'mode_changed', 'error',
+   67 |             // Sprint 7: dedicated channel for negotiation coaching payloads.
+   68 |             'negotiation_coaching',
+   69 |             // Phase 3: Cluely-style dynamic action card emissions.
+   70 |             'dynamic_action_emitted',
+   71 |         ];
+   72 | 
+   73 |         for (const event of events) {
+   74 |             this.engine.on(event, (...args: any[]) => {
+   75 |                 this.emit(event, ...args);
+   76 |             });
+   77 |         }
+   78 |     }
+   79 | 
+   80 |     // ============================================
+   81 |     // LLM Initialization (delegates to engine)
+   82 |     // ============================================
+   83 | 
+   84 |     initializeLLMs(): void {
+   85 |         // Cancel any in-flight streams before swapping LLM clients
+   86 |         this.engine.reset();
+   87 |         this.engine.initializeLLMs();
+   88 |     }
+   89 | 
+   90 |     reinitializeLLMs(): void {
+   91 |         this.engine.reset();
+   92 |         this.engine.reinitializeLLMs();
+   93 |     }
+   94 | 
+   95 |     // ============================================
+   96 |     // Context Management (delegates to session)
+   97 |     // ============================================
+   98 | 
+   99 |     setMeetingMetadata(metadata: any): void {
+  100 |         this.session.setMeetingMetadata(metadata);
+  101 |     }
+  102 | 
+  103 |     addTranscript(segment: import('./SessionTracker').TranscriptSegment, skipRefinementCheck: boolean = false): void {
+  104 |         if (skipRefinementCheck) {
+  105 |             // Direct add without refinement detection
+  106 |             this.session.addTranscript(segment);
+  107 |         } else {
+  108 |             // Let the engine handle transcript + refinement detection
+  109 |             this.engine.handleTranscript(segment, false);
+  110 |         }
+  111 |     }
+  112 | 
+  113 |     addAssistantMessage(text: string): void {
+  114 |         this.session.addAssistantMessage(text);
+  115 |     }
+  116 | 
+  117 |     getContext(lastSeconds: number = 120) {
+  118 |         return this.session.getContext(lastSeconds);
+  119 |     }
+  120 | 
+  121 |     getLastAssistantMessage(): string | null {
+  122 |         return this.session.getLastAssistantMessage();
+  123 |     }
+  124 | 
+  125 |     getFormattedContext(lastSeconds: number = 120): string {
+  126 |         return this.session.getFormattedContext(lastSeconds);
+  127 |     }
+  128 | 
+  129 |     getLastInterviewerTurn(): string | null {
+  130 |         return this.session.getLastInterviewerTurn();
+  131 |     }
+  132 | 
+  133 |     logUsage(type: string, question: string, answer: string): void {
+  134 |         this.session.logUsage(type, question, answer);
+  135 |     }
+  136 | 
+  137 |     // ============================================
+  138 |     // Transcript Handling (delegates to engine)
+  139 |     // ============================================
+  140 | 
+  141 |     handleTranscript(segment: import('./SessionTracker').TranscriptSegment): void {
+  142 |         this.engine.handleTranscript(segment);
+  143 |     }
+  144 | 
+  145 |     async handleSuggestionTrigger(trigger: import('./SessionTracker').SuggestionTrigger): Promise<void> {
+  146 |         return this.engine.handleSuggestionTrigger(trigger);
+  147 |     }
+  148 | 
+  149 |     // ============================================
+  150 |     // Mode Executors (delegates to engine)
+  151 |     // ============================================
+  152 | 
+  153 |     async runAssistMode(): Promise<string | null> {
+  154 |         return this.engine.runAssistMode();
+  155 |     }
+  156 | 
+  157 |     async runWhatShouldISay(question?: string, confidence?: number, imagePaths?: string[], options?: { skipCooldown?: boolean; screenContext?: ScreenContext; promptInstruction?: string }): Promise<string | null> {
+  158 |         return this.engine.runWhatShouldISay(question, confidence, imagePaths, options);
+  159 |     }
+  160 | 
+  161 |     async runFollowUp(intent: string, userRequest?: string): Promise<string | null> {
+  162 |         return this.engine.runFollowUp(intent, userRequest);
+  163 |     }
+  164 | 
+  165 |     async runRecap(): Promise<string | null> {
+  166 |         return this.engine.runRecap();
+  167 |     }
+  168 | 
+  169 |     async runClarify(): Promise<string | null> {
+  170 |         return this.engine.runClarify();
+  171 |     }
+  172 | 
+  173 |     async runFollowUpQuestions(): Promise<string | null> {
+  174 |         return this.engine.runFollowUpQuestions();
+  175 |     }
+  176 | 
+  177 |     async runManualAnswer(question: string): Promise<string | null> {
+  178 |         return this.engine.runManualAnswer(question);
+  179 |     }
+  180 | 
+  181 |     async runCodeHint(imagePaths?: string[], problemStatement?: string): Promise<string | null> {
+  182 |         return this.engine.runCodeHint(imagePaths, problemStatement);
+  183 |     }
+  184 | 
+  185 |     setCodingQuestion(question: string, source: 'screenshot' | 'transcript'): void {
+  186 |         this.session.setCodingQuestion(question, source);
+  187 |     }
+  188 | 
+  189 |     getDetectedCodingQuestion(): { question: string | null; source: 'screenshot' | 'transcript' | null } {
+  190 |         return this.session.getDetectedCodingQuestion();
+  191 |     }
+  192 | 
+  193 |     clearCodingQuestion(): void {
+  194 |         this.session.clearCodingQuestion();
+  195 |     }
+  196 | 
+  197 |     async runBrainstorm(imagePaths?: string[], problemStatement?: string): Promise<string | null> {
+  198 |         return this.engine.runBrainstorm(imagePaths, problemStatement);
+  199 |     }
+  200 | 
+  201 |     // ============================================
+  202 |     // State Management
+  203 |     // ============================================
+  204 | 
+  205 |     getActiveMode() {
+  206 |         return this.engine.getActiveMode();
+  207 |     }
+  208 | 
+  209 |     setMode(mode: import('./IntelligenceEngine').IntelligenceMode): void {
+  210 |         // This was private in the original, but kept for compatibility
+  211 |         (this.engine as any).setMode(mode);
+  212 |     }
+  213 | 
+  214 |     // ============================================
+  215 |     // Meeting Lifecycle (delegates to persistence)
+  216 |     // ============================================
+  217 | 
+  218 |     async stopMeeting(): Promise<string | null> {
+  219 |         return this.persistence.stopMeeting();
+  220 |     }
+  221 | 
+  222 |     async recoverUnprocessedMeetings(): Promise<void> {
+  223 |         return this.persistence.recoverUnprocessedMeetings();
+  224 |     }
+  225 | 
+  226 |     /**
+  227 |      * Cancel any in-flight LLM generation without touching session transcripts
+  228 |      * or meeting state (used when the active mode changes mid-response).
+  229 |      */
+  230 |     abortGeneration(): void {
+  231 |         this.engine.reset();
+  232 |     }
+  233 | 
+  234 |     /**
+  235 |      * Phase 1.6 — delete meetings older than the configured retention window.
+  236 |      * Returns the number of deleted rows.
+  237 |      */
+  238 |     runRetentionCleanup(): number {
+  239 |         try {
+  240 |             const { SettingsManager } = require('./services/SettingsManager');
+  241 |             const retention = SettingsManager.getInstance().get('meetingRetention');
+  242 |             if (retention !== '7d' && retention !== '30d') return 0;
+  243 |             const days = retention === '7d' ? 7 : 30;
+  244 |             const cutoff = Date.now() - days * 24 * 60 * 60 * 1000;
+  245 |             const db = DatabaseManager.getInstance();
+  246 |             let deleted = 0;
+  247 |             for (const meeting of db.getRecentMeetings(10000)) {
+  248 |                 const created = Date.parse(meeting.date);
+  249 |                 if (Number.isFinite(created) && created < cutoff && db.deleteMeeting(meeting.id)) {
+  250 |                     deleted++;
+  251 |                 }
+  252 |             }
+  253 |             return deleted;
+  254 |         } catch (e) {
+  255 |             console.warn('[IntelligenceManager] Retention cleanup failed:', e);
+  256 |             return 0;
+  257 |         }
+  258 |     }
+  259 | 
+  260 |     // ============================================
+  261 |     // Mode Context Management
+  262 |     // ============================================
+  263 | 
+  264 |     /**
+  265 |      * Clear mode-specific transient context without resetting the full session.
+  266 |      * Called when user switches modes to prevent old mode's context (Interviewer
+  267 |      * Q's, JD context, assistant response history) from bleeding into the new mode.
+  268 |      */
+  269 |     clearSessionContext(): void {
+  270 |         this.session.clearSessionContext();
+  271 |     }
+  272 | 
+  273 |     // ============================================
+  274 |     // Phase 3 — Dynamic Actions facade
+  275 |     // ============================================
+  276 | 
+  277 |     /**
+  278 |      * Bind dynamic-action engine to the active meeting/mode.
+  279 |      * Caller is the IPC handler that starts a meeting (with sessionId) or
+  280 |      * the modes:set-active handler that switches the active mode mid-meeting.
+  281 |      */
+  282 |     setDynamicActionContext(params: { sessionId: string; modeId: string; modeTemplateType: string }): void {
+  283 |         this.engine.setDynamicActionContext(params);
+  284 |     }
+  285 | 
+  286 |     clearDynamicActionContext(): void {
+  287 |         this.engine.clearDynamicActionContext();
+  288 |     }
+  289 | 
+  290 |     acceptDynamicAction(actionId: string): import('./services/dynamic-actions/DynamicAction').DynamicAction | null {
+  291 |         return this.engine.acceptDynamicAction(actionId);
+  292 |     }
+  293 | 
+  294 |     dismissDynamicAction(actionId: string): void {
+  295 |         this.engine.dismissDynamicAction(actionId);
+  296 |     }
+  297 | 
+  298 |     getActiveDynamicActions(): import('./services/dynamic-actions/DynamicAction').DynamicAction[] {
+  299 |         return this.engine.getActiveDynamicActions();
+  300 |     }
+  301 | 
+  302 |     // ============================================
+  303 |     // Reset (resets all sub-modules)
+  304 |     // ============================================
+  305 | 
+  306 |     /**
+  307 |      * resetEngine: Cancel in-flight LLM streams WITHOUT touching session state.
+  308 |      * Use this when swapping API keys or providers mid-session so the transcript
+  309 |      * is not wiped. (full reset() also clears the session — only use that at
+  310 |      * end of meeting or explicit session teardown.)
+  311 |      */
+  312 |     resetEngine(): void {
+  313 |         this.engine.reset();
+  314 |     }
+  315 | 
+  316 |     reset(): void {
+  317 |         this.session.reset();
+  318 |         this.engine.reset();
+  319 |     }
+  320 | }
+
+===== FILE: electron/IntentClassifier.ts | total lines: 202 =====
+    1 | import { EmbeddingEngine } from './onnx/EmbeddingEngine';
+    2 | 
+    3 | const TAXONOMY: Record<string, string[]> = {
+    4 |   TECHNICAL: [
+    5 |     'java', 'react', 'sql', 'spring boot', 'system design', 'docker', 'kubernetes',
+    6 |     'api', 'database', 'microservices', 'algorithm', 'data structure', 'coding',
+    7 |     'programming', 'typescript', 'javascript', 'python', 'c++', 'golang', 'rust',
+    8 |     'aws', 'azure', 'cloud', 'devops', 'ci/cd', 'testing', 'debugging', 'architecture',
+    9 |   ],
+   10 |   CODING: [
+   11 |     'write code', 'implement', 'function', 'class', 'method', 'algorithm', 'solve',
+   12 |     'bug', 'error', 'fix', 'debug', 'refactor', 'optimize',
+   13 |   ],
+   14 |   SYSTEM_DESIGN: [
+   15 |     'design', 'architecture', 'scale', 'distributed', 'system design', 'high-level',
+   16 |     'load balancer', 'database design', 'microservices',
+   17 |   ],
+   18 |   HR: [
+   19 |     'salary', 'notice period', 'bond', 'relocation', 'package', 'ctc', 'hike',
+   20 |     'increment', 'background check', 'offer letter', 'joining date',
+   21 |   ],
+   22 |   BEHAVIORAL: [
+   23 |     'tell me about yourself', 'strength', 'weakness', 'teamwork', 'leadership',
+   24 |     'conflict', 'experience', 'project', 'achievement', 'failure',
+   25 |   ],
+   26 |   CASUAL_CHAT: [
+   27 |     'hello', 'hi', 'how are you', 'thank you', 'thanks', 'bye', 'goodbye',
+   28 |     'good morning', 'good evening',
+   29 |   ],
+   30 | };
+   31 | 
+   32 | const ALLOWED_CATEGORIES = new Set(['TECHNICAL', 'CODING', 'SYSTEM_DESIGN']);
+   33 | const BLOCKED_CATEGORIES = new Set(['HR', 'BEHAVIORAL', 'CASUAL_CHAT']);
+   34 | 
+   35 | export class IntentClassifier {
+   36 |   private static instance: IntentClassifier | null = null;
+   37 |   private engine: EmbeddingEngine;
+   38 |   private categoryEmbeddings: Map<string, Float32Array> | null = null;
+   39 |   private ready = false;
+   40 | 
+   41 |   private constructor() {
+   42 |     this.engine = new EmbeddingEngine();
+   43 |   }
+   44 | 
+   45 |   static getInstance(): IntentClassifier {
+   46 |     if (!IntentClassifier.instance) {
+   47 |       IntentClassifier.instance = new IntentClassifier();
+   48 |     }
+   49 |     return IntentClassifier.instance;
+   50 |   }
+   51 | 
+   52 |   getTaxonomyTerms(): Record<string, string[]> {
+   53 |     return { ...TAXONOMY };
+   54 |   }
+   55 | 
+   56 |   async classify(
+   57 |     text: string,
+   58 |     embedding?: Float32Array,
+   59 |   ): Promise<{ category: string; confidence: number; isAllowed: boolean }> {
+   60 |     const lowerText = text.toLowerCase().trim();
+   61 |     if (!lowerText) {
+   62 |       return { category: 'CASUAL_CHAT', confidence: 0, isAllowed: false };
+   63 |     }
+   64 | 
+   65 |     const keywordResult = this.classifyByKeywords(lowerText);
+   66 |     if (keywordResult.confidence >= 0.8) {
+   67 |       return keywordResult;
+   68 |     }
+   69 | 
+   70 |     if (!this.ready) {
+   71 |       try {
+   72 |         await this.initEmbeddings();
+   73 |       } catch {
+   74 |         return keywordResult;
+   75 |       }
+   76 |     }
+   77 | 
+   78 |     try {
+   79 |       const textEmbedding = embedding ?? (await this.engine.getEmbedding(text));
+   80 |       return this.classifyBySimilarity(textEmbedding, keywordResult);
+   81 |     } catch {
+   82 |       return keywordResult;
+   83 |     }
+   84 |   }
+   85 | 
+   86 |   private classifyByKeywords(text: string): { category: string; confidence: number; isAllowed: boolean } {
+   87 |     let bestCategory = 'CASUAL_CHAT';
+   88 |     let bestScore = 0;
+   89 | 
+   90 |     for (const [category, terms] of Object.entries(TAXONOMY)) {
+   91 |       let matchCount = 0;
+   92 |       for (const term of terms) {
+   93 |         if (text.includes(term)) {
+   94 |           matchCount++;
+   95 |         }
+   96 |       }
+   97 |       if (matchCount === 0) continue;
+   98 |       const score = matchCount / terms.length;
+   99 |       if (score > bestScore) {
+  100 |         bestScore = score;
+  101 |         bestCategory = category;
+  102 |       }
+  103 |     }
+  104 | 
+  105 |     if (bestScore === 0) {
+  106 |       for (const [category, terms] of Object.entries(TAXONOMY)) {
+  107 |         for (const term of terms) {
+  108 |           const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  109 |           if (new RegExp('\\b' + escaped + '\\b', 'i').test(text)) {
+  110 |             const score = 0.6 / Object.keys(TAXONOMY).length;
+  111 |             return {
+  112 |               category,
+  113 |               confidence: score,
+  114 |               isAllowed: ALLOWED_CATEGORIES.has(category),
+  115 |             };
+  116 |           }
+  117 |         }
+  118 |       }
+  119 |     }
+  120 | 
+  121 |     return {
+  122 |       category: bestCategory,
+  123 |       confidence: bestScore,
+  124 |       isAllowed: ALLOWED_CATEGORIES.has(bestCategory),
+  125 |     };
+  126 |   }
+  127 | 
+  128 |   private async initEmbeddings(): Promise<void> {
+  129 |     await this.engine.ensureLoaded();
+  130 |     this.categoryEmbeddings = new Map();
+  131 | 
+  132 |     for (const [category, terms] of Object.entries(TAXONOMY)) {
+  133 |       const embeddings: Float32Array[] = [];
+  134 |       for (const term of terms) {
+  135 |         try {
+  136 |           const emb = await this.engine.getEmbedding(term);
+  137 |           embeddings.push(emb);
+  138 |         } catch {
+  139 |           // skip failed terms
+  140 |         }
+  141 |       }
+  142 |       if (embeddings.length > 0) {
+  143 |         const dim = embeddings[0].length;
+  144 |         const avg = new Float32Array(dim);
+  145 |         for (const emb of embeddings) {
+  146 |           for (let i = 0; i < dim; i++) {
+  147 |             avg[i] += emb[i];
+  148 |           }
+  149 |         }
+  150 |         for (let i = 0; i < dim; i++) {
+  151 |           avg[i] /= embeddings.length;
+  152 |         }
+  153 |         this.categoryEmbeddings.set(category, avg);
+  154 |       }
+  155 |     }
+  156 | 
+  157 |     this.ready = this.categoryEmbeddings.size > 0;
+  158 |   }
+  159 | 
+  160 |   private classifyBySimilarity(
+  161 |     textEmbedding: Float32Array,
+  162 |     fallback: { category: string; confidence: number; isAllowed: boolean },
+  163 |   ): { category: string; confidence: number; isAllowed: boolean } {
+  164 |     if (!this.categoryEmbeddings || this.categoryEmbeddings.size === 0) {
+  165 |       return fallback;
+  166 |     }
+  167 | 
+  168 |     let bestCategory = fallback.category;
+  169 |     let bestScore = fallback.confidence;
+  170 | 
+  171 |     for (const [category, catEmbedding] of this.categoryEmbeddings.entries()) {
+  172 |       const similarity = this.cosineSimilarity(textEmbedding, catEmbedding);
+  173 |       if (similarity > bestScore) {
+  174 |         bestScore = similarity;
+  175 |         bestCategory = category;
+  176 |       }
+  177 |     }
+  178 | 
+  179 |     const isAllowed = bestScore >= 0.8 && ALLOWED_CATEGORIES.has(bestCategory)
+  180 |       ? true
+  181 |       : ALLOWED_CATEGORIES.has(bestCategory);
+  182 | 
+  183 |     const isBlocked = BLOCKED_CATEGORIES.has(bestCategory);
+  184 |     return {
+  185 |       category: bestCategory,
+  186 |       confidence: bestScore,
+  187 |       isAllowed: !isBlocked && isAllowed,
+  188 |     };
+  189 |   }
+  190 | 
+  191 |   private cosineSimilarity(a: Float32Array, b: Float32Array): number {
+  192 |     const len = Math.min(a.length, b.length);
+  193 |     let dot = 0, normA = 0, normB = 0;
+  194 |     for (let i = 0; i < len; i++) {
+  195 |       dot += a[i] * b[i];
+  196 |       normA += a[i] * a[i];
+  197 |       normB += b[i] * b[i];
+  198 |     }
+  199 |     const denom = Math.sqrt(normA) * Math.sqrt(normB);
+  200 |     return denom === 0 ? 0 : dot / denom;
+  201 |   }
+  202 | }
+

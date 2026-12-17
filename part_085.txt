@@ -1,0 +1,2119 @@
+===== FILE: electron/audio/OpenAIStreamingSTT.ts | total lines: 859 =====
+    1 | /**
+    2 |  * OpenAIStreamingSTT - WebSocket-first, REST-fallback Speech-to-Text for OpenAI
+    3 |  *
+    4 |  * Priority chain (automatic, with audio buffering during transitions):
+    5 |  *   1. WebSocket Realtime API → gpt-4o-transcribe        (server VAD, noise reduction)
+    6 |  *   2. WebSocket Realtime API → gpt-4o-mini-transcribe   (server VAD, noise reduction)
+    7 |  *   3. REST API              → whisper-1                 (client VAD flush)
+    8 |  *
+    9 |  * Implements the same EventEmitter interface as all other STT providers:
+   10 |  *   Events:  'transcript' ({ text, isFinal, confidence }), 'error' (Error)
+   11 |  *   Methods: start(), stop(), write(chunk), setSampleRate(), setAudioChannelCount(),
+   12 |  *            setRecognitionLanguage(), setCredentials(), notifySpeechEnded()
+   13 |  */
+   14 | 
+   15 | import { EventEmitter } from 'events';
+   16 | import WebSocket from 'ws';
+   17 | import axios from 'axios';
+   18 | import FormData from 'form-data';
+   19 | import { RECOGNITION_LANGUAGES } from '../config/languages';
+   20 | import { streamingStttWsOptions } from './dnsHelpers';
+   21 | 
+   22 | // ─── Constants ────────────────────────────────────────────────────────────────
+   23 | 
+   24 | const DEFAULT_OPENAI_BASE = 'https://api.openai.com';
+   25 | const REALTIME_WS_URL = 'wss://api.openai.com/v1/realtime?intent=transcription';
+   26 | const REST_ENDPOINT   = 'https://api.openai.com/v1/audio/transcriptions';
+   27 | 
+   28 | /** Derive REST transcription endpoint from a user-supplied base URL.
+   29 |  *  Strips a trailing slash so we don't end up with `//v1/...`. Accepts both
+   30 |  *  `https://my-host.tld` and `https://my-host.tld/v1` (the latter occurs in the wild). */
+   31 | function deriveRestEndpoint(baseUrl: string): string {
+   32 |     const trimmed = baseUrl.replace(/\/+$/, '');
+   33 |     return /\/v\d+$/.test(trimmed)
+   34 |         ? `${trimmed}/audio/transcriptions`
+   35 |         : `${trimmed}/v1/audio/transcriptions`;
+   36 | }
+   37 | 
+   38 | /** WebSocket model priority order */
+   39 | const WS_MODELS = ['gpt-4o-transcribe', 'gpt-4o-mini-transcribe'] as const;
+   40 | type WsModel = typeof WS_MODELS[number];
+   41 | 
+   42 | /** Max consecutive WebSocket failures before advancing to next model / REST */
+   43 | const MAX_WS_FAILURES_PER_MODEL = 3;
+   44 | 
+   45 | /** Exponential backoff reconnect delays */
+   46 | const RECONNECT_BASE_MS = 1000;
+   47 | const RECONNECT_MAX_MS  = 30_000;
+   48 | 
+   49 | /** Keep-alive ping interval (ms) — prevents idle disconnects */
+   50 | const KEEPALIVE_INTERVAL_MS = 20_000;
+   51 | 
+   52 | /** Rolling audio ring-buffer: sized for worst-case raw INPUT audio (48kHz stereo 16-bit × 30s).
+   53 |  *  The ring buffer stores PRE-RESAMPLED chunks from write(), not the 24kHz WS output. */
+   54 | const MAX_RING_BUFFER_BYTES = 48_000 * 2 * 2 * 30; // 5 760 000 bytes (48kHz stereo × 16-bit × 30s)
+   55 | 
+   56 | /** REST safety-net flush interval when in REST fallback mode */
+   57 | const REST_SAFETY_NET_MS = 10_000;
+   58 | 
+   59 | /** Minimum buffered bytes before attempting a REST upload */
+   60 | const REST_MIN_UPLOAD_BYTES = 4_000;
+   61 | 
+   62 | /** WebSocket Audio Batching: Number of 24kHz samples to accumulate before sending to prevent rate limits (~250ms) */
+   63 | const SEND_THRESHOLD_SAMPLES = 6000;
+   64 | 
+   65 | /** Silence RMS threshold — skip REST uploads for silent buffers */
+   66 | const SILENCE_RMS_THRESHOLD = 50;
+   67 | 
+   68 | /** PCM parameters */
+   69 | const WS_SAMPLE_RATE      = 24_000; // OpenAI Realtime API requires 24 kHz for pcm16
+   70 | const REST_SAMPLE_RATE    = 16_000; // whisper-1 REST accepts 16 kHz
+   71 | const BITS_PER_SAMPLE     = 16;
+   72 | const NUM_CHANNELS        = 1;
+   73 | 
+   74 | // ─── State ────────────────────────────────────────────────────────────────────
+   75 | 
+   76 | type Mode = 'ws' | 'rest';
+   77 | 
+   78 | // ─── Class ────────────────────────────────────────────────────────────────────
+   79 | 
+   80 | export class OpenAIStreamingSTT extends EventEmitter {
+   81 |     // Public config
+   82 |     private apiKey: string;
+   83 |     private languageKey = 'en';
+   84 | 
+   85 |     // Audio config (set from pipeline)
+   86 |     private inputSampleRate = 16_000;
+   87 |     private numChannels     = NUM_CHANNELS;
+   88 | 
+   89 |     // Lifecycle
+   90 |     private isActive     = false;
+   91 |     private isConnecting = false;
+   92 |     private shouldReconnect = false;
+   93 | 
+   94 |     // WebSocket state
+   95 |     private ws: WebSocket | null = null;
+   96 |     private wsModelIndex = 0;           // index into WS_MODELS
+   97 |     private wsFailures   = 0;           // consecutive failures for current WS model
+   98 |     private reconnectAttempts = 0;
+   99 |     private reconnectTimer: NodeJS.Timeout | null = null;
+  100 |     private keepAliveTimer: NodeJS.Timeout | null = null;
+  101 |     private connectionTimeoutTimer: NodeJS.Timeout | null = null;
+  102 |     private sessionSetupTimer: NodeJS.Timeout | null = null;
+  103 |     private isSessionReady = false;     // set after transcription_session.created
+  104 | 
+  105 |     // Audio batching state
+  106 |     private pcmAccumulator: Int16Array[] = [];
+  107 |     private pcmAccumulatorLen = 0;
+  108 | 
+  109 |     // Mode
+  110 |     private mode: Mode = 'ws';
+  111 | 
+  112 |     // Rolling pre-buffer: holds audio while connecting / transitioning
+  113 |     // Used to avoid losing speech at the start of a WS session or during fallback
+  114 |     private ringBuffer: Buffer[] = [];
+  115 |     private ringBufferBytes = 0;
+  116 | 
+  117 |     // REST fallback state
+  118 |     private restChunks: Buffer[]   = [];
+  119 |     private restTotalBytes         = 0;
+  120 |     private restSafetyTimer: NodeJS.Timeout | null = null;
+  121 |     private restIsUploading        = false;
+  122 |     private restFlushPending       = false;
+  123 | 
+  124 |     // Custom OpenAI-compatible endpoint (e.g. self-hosted Speaches). When set, the
+  125 |     // WebSocket Realtime path is skipped — third-party servers don't implement it.
+  126 |     private restEndpoint: string = REST_ENDPOINT;
+  127 |     private isCustomEndpoint = false;
+  128 | 
+  129 |     // ─── Constructor ──────────────────────────────────────────────────────────
+  130 | 
+  131 |     constructor(apiKey: string, baseUrl?: string) {
+  132 |         super();
+  133 |         this.apiKey = apiKey;
+  134 |         const effectiveBase = (baseUrl || '').trim();
+  135 |         if (effectiveBase && effectiveBase !== DEFAULT_OPENAI_BASE) {
+  136 |             this.restEndpoint = deriveRestEndpoint(effectiveBase);
+  137 |             this.isCustomEndpoint = true;
+  138 |             console.log(`[OpenAIStreaming] Initialized — custom endpoint (REST only): ${this.restEndpoint}`);
+  139 |         } else {
+  140 |             console.log('[OpenAIStreaming] Initialized — WebSocket priority (gpt-4o-transcribe → gpt-4o-mini-transcribe → whisper-1 REST)');
+  141 |         }
+  142 |     }
+  143 | 
+  144 |     // ─── Public Configuration (STTProvider interface) ─────────────────────────
+  145 | 
+  146 |     public setApiKey(apiKey: string): void {
+  147 |         this.apiKey = apiKey;
+  148 |         console.log('[OpenAIStreaming] API key updated');
+  149 |     }
+  150 | 
+  151 |     public setSampleRate(rate: number): void {
+  152 |         if (this.inputSampleRate === rate) return;
+  153 |         this.inputSampleRate = rate;
+  154 |         console.log(`[OpenAIStreaming] Input sample rate set to ${rate}Hz`);
+  155 |     }
+  156 | 
+  157 |     public setAudioChannelCount(count: number): void {
+  158 |         if (this.numChannels === count) return;
+  159 |         this.numChannels = count;
+  160 |         console.log(`[OpenAIStreaming] Channel count set to ${count}`);
+  161 |     }
+  162 | 
+  163 |     public setRecognitionLanguage(key: string): void {
+  164 |         const prev = this.languageKey;
+  165 |         this.languageKey = key;
+  166 |         if (key !== prev && this.isActive && this.mode === 'ws') {
+  167 |             console.log(`[OpenAIStreaming] Language changed to ${key} — restarting WS session`);
+  168 |             this._closeWs(true);
+  169 |             this._connectWs();
+  170 |         }
+  171 |     }
+  172 | 
+  173 |     /** No-op — no credential files needed */
+  174 |     public setCredentials(_path: string): void {}
+  175 | 
+  176 |     // ─── Lifecycle ────────────────────────────────────────────────────────────
+  177 | 
+  178 |     public start(): void {
+  179 |         if (this.isActive) return;
+  180 |         console.log('[OpenAIStreaming] Starting...');
+  181 |         this.isActive       = true;
+  182 |         this.shouldReconnect = true;
+  183 |         this.wsModelIndex   = 0;
+  184 |         this.wsFailures     = 0;
+  185 |         this.reconnectAttempts = 0;
+  186 | 
+  187 |         // Custom endpoints (e.g. Speaches) don't implement OpenAI's Realtime WebSocket
+  188 |         // protocol. Go straight to REST mode for them.
+  189 |         if (this.isCustomEndpoint) {
+  190 |             this.mode = 'rest';
+  191 |             this._switchToRest();
+  192 |             return;
+  193 |         }
+  194 | 
+  195 |         this.mode = 'ws';
+  196 |         this._connectWs();
+  197 |     }
+  198 | 
+  199 |     public stop(): void {
+  200 |         if (!this.isActive) return;
+  201 |         console.log('[OpenAIStreaming] Stopping...');
+  202 |         this.isActive        = false;
+  203 |         this.shouldReconnect = false;
+  204 | 
+  205 |         // Flush any remaining buffered audio to the WS before closing so we
+  206 |         // don't silently drop up to ~250ms of speech at the end of a session.
+  207 |         // Then commit the input buffer so the server transcribes the trailing
+  208 |         // audio even if its VAD hasn't tripped on the silence yet.
+  209 |         if (this.mode === 'ws' && this.ws?.readyState === WebSocket.OPEN &&
+  210 |             this.isSessionReady) {
+  211 |             if (this.pcmAccumulatorLen > 0) {
+  212 |                 const combined = new Int16Array(this.pcmAccumulatorLen);
+  213 |                 let offset = 0;
+  214 |                 for (const arr of this.pcmAccumulator) {
+  215 |                     combined.set(arr, offset);
+  216 |                     offset += arr.length;
+  217 |                 }
+  218 |                 try {
+  219 |                     this.ws.send(JSON.stringify({
+  220 |                         type:  'input_audio_buffer.append',
+  221 |                         audio: Buffer.from(combined.buffer).toString('base64'),
+  222 |                     }));
+  223 |                 } catch { /* ignore — we're closing anyway */ }
+  224 |             }
+  225 |             try {
+  226 |                 this.ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+  227 |             } catch { /* ignore — we're closing anyway */ }
+  228 |         }
+  229 | 
+  230 |         this._clearTimers();
+  231 |         this._closeWs(false);
+  232 |         this._stopRestTimer();
+  233 | 
+  234 |         this.restChunks     = [];
+  235 |         this.restTotalBytes = 0;
+  236 |         this.ringBuffer     = [];
+  237 |         this.ringBufferBytes = 0;
+  238 |         this.pcmAccumulator = [];
+  239 |         this.pcmAccumulatorLen = 0;
+  240 |     }
+  241 | 
+  242 |     public write(chunk: Buffer): void {
+  243 |         if (!this.isActive) return;
+  244 | 
+  245 |         if (this.mode === 'ws') {
+  246 |             // Always push to ring-buffer while not yet connected (pre-buffer)
+  247 |             if (!this.isSessionReady) {
+  248 |                 this._ringBufferPush(chunk);
+  249 |                 // Trigger lazy connect if not already in progress
+  250 |                 if (!this.isConnecting && this.shouldReconnect && !this.reconnectTimer) {
+  251 |                     this._connectWs();
+  252 |                 }
+  253 |                 return;
+  254 |             }
+  255 |             this._sendWsAudioChunk(chunk);
+  256 |         } else {
+  257 |             // REST mode — accumulate for batch upload
+  258 |             this.restChunks.push(chunk);
+  259 |             this.restTotalBytes += chunk.length;
+  260 |         }
+  261 |     }
+  262 | 
+  263 |     /**
+  264 |      * Called by Rust native VAD when speech ends.
+  265 |      * On WebSocket path: server handles VAD — this is a no-op.
+  266 |      * On REST fallback path: triggers immediate flush.
+  267 |      */
+  268 |     public notifySpeechEnded(): void {
+  269 |         if (!this.isActive) return;
+  270 |         if (this.mode === 'rest') {
+  271 |             console.log('[OpenAIStreaming][REST] Speech ended — flushing buffer');
+  272 |             this._restFlushAndUpload();
+  273 |         }
+  274 |         // WebSocket path: server VAD handles this; nothing to do.
+  275 |     }
+  276 | 
+  277 |     public finalize(): void {
+  278 |         if (!this.isActive) return;
+  279 |         if (this.mode === 'rest') {
+  280 |             console.log('[OpenAIStreaming][REST] Finalize — flushing buffer');
+  281 |             this._restFlushAndUpload();
+  282 |             return;
+  283 |         }
+  284 |         if (this.ws?.readyState !== WebSocket.OPEN || !this.isSessionReady) return;
+  285 | 
+  286 |         if (this.pcmAccumulatorLen > 0) {
+  287 |             const combined = new Int16Array(this.pcmAccumulatorLen);
+  288 |             let offset = 0;
+  289 |             for (const arr of this.pcmAccumulator) {
+  290 |                 combined.set(arr, offset);
+  291 |                 offset += arr.length;
+  292 |             }
+  293 |             this.pcmAccumulator = [];
+  294 |             this.pcmAccumulatorLen = 0;
+  295 |             try {
+  296 |                 this.ws.send(JSON.stringify({
+  297 |                     type:  'input_audio_buffer.append',
+  298 |                     audio: Buffer.from(combined.buffer).toString('base64'),
+  299 |                 }));
+  300 |             } catch (err) {
+  301 |                 console.error('[OpenAIStreaming][WS] Finalize append failed:', err);
+  302 |             }
+  303 |         }
+  304 |         try {
+  305 |             this.ws.send(JSON.stringify({ type: 'input_audio_buffer.commit' }));
+  306 |             console.log('[OpenAIStreaming][WS] Finalize — committed input buffer');
+  307 |         } catch (err) {
+  308 |             console.error('[OpenAIStreaming][WS] Finalize commit failed:', err);
+  309 |         }
+  310 |     }
+  311 | 
+  312 |     // ─── WebSocket Path ───────────────────────────────────────────────────────
+  313 | 
+  314 |     private _connectWs(): void {
+  315 |         if (this.isConnecting || !this.shouldReconnect) return;
+  316 |         this.isConnecting  = true;
+  317 |         this.isSessionReady = false;
+  318 | 
+  319 |         const model: WsModel = WS_MODELS[this.wsModelIndex] ?? WS_MODELS[0];
+  320 |         console.log(`[OpenAIStreaming] Connecting WebSocket (model=${model}, attempt=${this.reconnectAttempts + 1})...`);
+  321 | 
+  322 |         // streamingStttWsOptions: IPv4-only DNS + 15s handshake cap (dnsHelpers.ts).
+  323 |         this.ws = new WebSocket(REALTIME_WS_URL, streamingStttWsOptions({
+  324 |             headers: {
+  325 |                 Authorization:   `Bearer ${this.apiKey}`,
+  326 |                 'OpenAI-Beta':   'realtime=v1',
+  327 |             },
+  328 |         }) as any);
+  329 | 
+  330 |         // 10-second connection timeout to prevent hanging on dropped networks
+  331 |         this.connectionTimeoutTimer = setTimeout(() => {
+  332 |             console.warn(`[OpenAIStreaming] WebSocket connection timed out after 10s (attempt=${this.reconnectAttempts + 1})`);
+  333 |             if (this.ws) {
+  334 |                 this.ws.removeAllListeners();
+  335 |                 this.ws.close();
+  336 |                 this.ws = null;
+  337 |                 this.isConnecting = false;
+  338 |                 this._handleWsClose(1006, Buffer.from('Connection Timeout'));
+  339 |             }
+  340 |         }, 10_000);
+  341 | 
+  342 |         this.ws.on('open', () => {
+  343 |             if (this.connectionTimeoutTimer) {
+  344 |                 clearTimeout(this.connectionTimeoutTimer);
+  345 |                 this.connectionTimeoutTimer = null;
+  346 |             }
+  347 |             console.log(`[OpenAIStreaming] WebSocket open — sending session config (model=${model})`);
+  348 |             this.isConnecting      = false;
+  349 |             this.reconnectAttempts = 0;
+  350 | 
+  351 |             // Start 5-second timeout waiting for session.created
+  352 |             this.sessionSetupTimer = setTimeout(() => {
+  353 |                 console.warn(`[OpenAIStreaming] Server accepted connection but failed to create session within 5s. Forcing disconnect...`);
+  354 |                 // Force a disconnect to trigger the fallback logic
+  355 |                 if (this.ws) {
+  356 |                     this.ws.removeAllListeners();
+  357 |                     this.ws.close();
+  358 |                     this.ws = null;
+  359 |                     this._handleWsClose(1008, Buffer.from('Session Setup Timeout'));
+  360 |                 }
+  361 |             }, 5_000);
+  362 | 
+  363 |             // Configure the transcription session
+  364 |             // 'auto' key → empty string so Whisper/gpt-4o-transcribe auto-detects the language
+  365 |             const lang = (this.languageKey && this.languageKey !== 'auto')
+  366 |                 ? (RECOGNITION_LANGUAGES[this.languageKey]?.iso639 ?? '')
+  367 |                 : '';
+  368 | 
+  369 |             this.ws!.send(JSON.stringify({
+  370 |                 type: 'session.update',
+  371 |                 session: {
+  372 |                     audio: {
+  373 |                         input: {
+  374 |                             format: {
+  375 |                                 type: 'audio/pcm',
+  376 |                                 rate: WS_SAMPLE_RATE,
+  377 |                             },
+  378 |                             transcription: {
+  379 |                                 model,
+  380 |                                 prompt: '',
+  381 |                                 language: lang || '',
+  382 |                             },
+  383 |                             // Server VAD — offload voice activity detection entirely to the server
+  384 |                             turn_detection: {
+  385 |                                 type:                'server_vad',
+  386 |                                 threshold:           0.5,
+  387 |                                 prefix_padding_ms:   300,
+  388 |                                 silence_duration_ms: 500,
+  389 |                             },
+  390 |                             // Server-side noise reduction
+  391 |                             noise_reduction: {
+  392 |                                 type: 'near_field',
+  393 |                             },
+  394 |                         },
+  395 |                     },
+  396 |                 },
+  397 |             }));
+  398 |         });
+  399 | 
+  400 |         this.ws.on('message', (raw: WebSocket.Data) => {
+  401 |             try {
+  402 |                 const msg = JSON.parse(raw.toString());
+  403 |                 this._handleWsMessage(msg);
+  404 |             } catch (err) {
+  405 |                 console.error('[OpenAIStreaming] WS parse error:', err);
+  406 |             }
+  407 |         });
+  408 | 
+  409 |         this.ws.on('error', (err: Error) => {
+  410 |             console.error(`[OpenAIStreaming] WS error: ${err.message}`);
+  411 |             // The 'close' event will follow, so we handle reconnect there.
+  412 |         });
+  413 | 
+  414 |         this.ws.on('close', (code: number, reason: Buffer) => {
+  415 |             this._handleWsClose(code, reason);
+  416 |         });
+  417 |     }
+  418 | 
+  419 |     private _handleWsClose(code: number, reason: Buffer): void {
+  420 |         this.isConnecting   = false;
+  421 |         this.isSessionReady = false;
+  422 |         this._clearKeepAlive();
+  423 |         if (this.connectionTimeoutTimer) {
+  424 |             clearTimeout(this.connectionTimeoutTimer);
+  425 |             this.connectionTimeoutTimer = null;
+  426 |         }
+  427 |         if (this.sessionSetupTimer) {
+  428 |             clearTimeout(this.sessionSetupTimer);
+  429 |             this.sessionSetupTimer = null;
+  430 |         }
+  431 |         console.log(`[OpenAIStreaming] WS closed (code=${code}, reason=${reason.toString() || 'none'})`);
+  432 | 
+  433 |         if (!this.shouldReconnect) return;
+  434 | 
+  435 |         // Count this as a failure
+  436 |         this.wsFailures++;
+  437 | 
+  438 |         if (this.wsFailures >= MAX_WS_FAILURES_PER_MODEL) {
+  439 |             // Advance to next WebSocket model
+  440 |             this.wsModelIndex++;
+  441 |             this.wsFailures = 0;
+  442 | 
+  443 |             if (this.wsModelIndex >= WS_MODELS.length) {
+  444 |                 // All WS models exhausted — fall back to REST
+  445 |                 console.warn('[OpenAIStreaming] All WebSocket models failed — falling back to whisper-1 REST');
+  446 |                 this._switchToRest();
+  447 |             } else {
+  448 |                 const nextModel = WS_MODELS[this.wsModelIndex];
+  449 |                 console.warn(`[OpenAIStreaming] Switching to next WebSocket model: ${nextModel}`);
+  450 |                 this.reconnectAttempts = 0;
+  451 |                 this._scheduleWsReconnect();
+  452 |             }
+  453 |         } else {
+  454 |             // Same model, retry with backoff (e.g. transient network error)
+  455 |             this._scheduleWsReconnect();
+  456 |         }
+  457 |     }
+  458 | 
+  459 |     private _handleWsMessage(msg: Record<string, any>): void {
+  460 |         switch (msg.type) {
+  461 |             case 'transcription_session.created':
+  462 |             case 'session.created':
+  463 |                 if (this.sessionSetupTimer) {
+  464 |                     clearTimeout(this.sessionSetupTimer);
+  465 |                     this.sessionSetupTimer = null;
+  466 |                 }
+  467 |                 console.log('[OpenAIStreaming] Session created — flushing ring buffer');
+  468 |                 this.isSessionReady = true;
+  469 |                 this.wsFailures     = 0; // Reset failures on successful session
+  470 |                 this._startKeepAlive();
+  471 |                 this._flushRingBuffer();
+  472 |                 break;
+  473 | 
+  474 |             case 'transcript.text.delta':
+  475 |                 if (msg.delta) {
+  476 |                     this.emit('transcript', {
+  477 |                         text:       msg.delta,
+  478 |                         isFinal:    false,
+  479 |                         confidence: 1.0,
+  480 |                     });
+  481 |                 }
+  482 |                 break;
+  483 | 
+  484 |             case 'transcript.text.done':
+  485 |                 if (msg.text) {
+  486 |                     console.log(`[OpenAIStreaming] Final transcript received`, { length: msg.text.length });
+  487 |                     this.emit('transcript', {
+  488 |                         text:       msg.text,
+  489 |                         isFinal:    true,
+  490 |                         confidence: 1.0,
+  491 |                     });
+  492 |                 }
+  493 |                 break;
+  494 | 
+  495 |             // VAD events emitted by the server (informational — we don't need to act on them)
+  496 |             case 'input_audio_buffer.speech_started':
+  497 |                 console.log('[OpenAIStreaming] Server VAD: speech started');
+  498 |                 break;
+  499 |             case 'input_audio_buffer.speech_stopped':
+  500 |                 console.log('[OpenAIStreaming] Server VAD: speech stopped');
+  501 |                 break;
+  502 |             case 'input_audio_buffer.committed':
+  503 |                 // Audio chunk committed for transcription
+  504 |                 break;
+  505 | 
+  506 |             case 'error': {
+  507 |                 const errMsg = msg.error?.message ?? JSON.stringify(msg);
+  508 |                 console.error(`[OpenAIStreaming] Server error: ${errMsg}`);
+  509 |                 this.emit('error', new Error(errMsg));
+  510 |                 break;
+  511 |             }
+  512 | 
+  513 |             default:
+  514 |                 // Uncomment for verbose debugging:
+  515 |                 // console.log(`[OpenAIStreaming] Unhandled message type: ${msg.type}`);
+  516 |                 break;
+  517 |         }
+  518 |     }
+  519 | 
+  520 |     private _sendWsAudioChunk(pcmChunk: Buffer): void {
+  521 |         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  522 | 
+  523 |         // Downsample if necessary (e.g. 48kHz → 24kHz for Realtime API)
+  524 |         const pcm16 = this._resamplePcm16(pcmChunk, WS_SAMPLE_RATE);
+  525 | 
+  526 |         const inputS16 = new Int16Array(pcm16.buffer, pcm16.byteOffset, pcm16.byteLength / 2);
+  527 |         
+  528 |         this.pcmAccumulator.push(inputS16);
+  529 |         this.pcmAccumulatorLen += inputS16.length;
+  530 | 
+  531 |         if (this.pcmAccumulatorLen >= SEND_THRESHOLD_SAMPLES) {
+  532 |             // Combine accumulated chunks
+  533 |             const combined = new Int16Array(this.pcmAccumulatorLen);
+  534 |             let offset = 0;
+  535 |             for (const arr of this.pcmAccumulator) {
+  536 |                 combined.set(arr, offset);
+  537 |                 offset += arr.length;
+  538 |             }
+  539 | 
+  540 |             // Reset accumulator
+  541 |             this.pcmAccumulator = [];
+  542 |             this.pcmAccumulatorLen = 0;
+  543 | 
+  544 |             const base64 = Buffer.from(combined.buffer).toString('base64');
+  545 | 
+  546 |             try {
+  547 |                 this.ws.send(JSON.stringify({
+  548 |                     type:  'input_audio_buffer.append',
+  549 |                     audio: base64,
+  550 |                 }));
+  551 |             } catch (err) {
+  552 |                 console.warn('[OpenAIStreaming] WS send failed:', err);
+  553 |             }
+  554 |         }
+  555 |     }
+  556 | 
+  557 |     private _closeWs(graceful: boolean): void {
+  558 |         if (!this.ws) return;
+  559 |         try {
+  560 |             if (graceful && this.ws.readyState === WebSocket.OPEN) {
+  561 |                 this.ws.send(JSON.stringify({ type: 'session.close' }));
+  562 |             }
+  563 |         } catch { /* ignore */ }
+  564 |         this.ws.removeAllListeners();
+  565 |         this.ws.close();
+  566 |         this.ws = null;
+  567 |         this.isSessionReady = false;
+  568 |         this.isConnecting = false; // Allow immediate reconnect (e.g. language change)
+  569 |         this.pcmAccumulator = [];
+  570 |         this.pcmAccumulatorLen = 0;
+  571 |         if (this.connectionTimeoutTimer) {
+  572 |             clearTimeout(this.connectionTimeoutTimer);
+  573 |             this.connectionTimeoutTimer = null;
+  574 |         }
+  575 |         if (this.sessionSetupTimer) {
+  576 |             clearTimeout(this.sessionSetupTimer);
+  577 |             this.sessionSetupTimer = null;
+  578 |         }
+  579 |     }
+  580 | 
+  581 |     private _scheduleWsReconnect(): void {
+  582 |         if (!this.shouldReconnect) return;
+  583 |         const delay = Math.min(
+  584 |             RECONNECT_BASE_MS * Math.pow(2, this.reconnectAttempts),
+  585 |             RECONNECT_MAX_MS,
+  586 |         );
+  587 |         this.reconnectAttempts++;
+  588 |         console.log(`[OpenAIStreaming] WS reconnect in ${delay}ms (attempt ${this.reconnectAttempts})`);
+  589 |         this.reconnectTimer = setTimeout(() => {
+  590 |             this.reconnectTimer = null;
+  591 |             if (this.shouldReconnect && this.mode === 'ws') {
+  592 |                 this._connectWs();
+  593 |             }
+  594 |         }, delay);
+  595 |     }
+  596 | 
+  597 |     // ─── Keep-alive ───────────────────────────────────────────────────────────
+  598 | 
+  599 |     /** 8 bytes of PCM silence (4 samples × 2 bytes) — safest keepalive for the Realtime API */
+  600 |     private static readonly KEEPALIVE_AUDIO_B64 = Buffer.alloc(8).toString('base64');
+  601 | 
+  602 |     private _startKeepAlive(): void {
+  603 |         this._clearKeepAlive();
+  604 |         this.keepAliveTimer = setInterval(() => {
+  605 |             if (this.ws?.readyState === WebSocket.OPEN) {
+  606 |                 try {
+  607 |                     // Send a minimal silent PCM frame to prevent idle disconnects.
+  608 |                     // An empty string ('') can be rejected by some API versions; 8 zero-bytes is safe.
+  609 |                     this.ws.send(JSON.stringify({
+  610 |                         type:  'input_audio_buffer.append',
+  611 |                         audio: OpenAIStreamingSTT.KEEPALIVE_AUDIO_B64,
+  612 |                     }));
+  613 |                 } catch { /* ignore */ }
+  614 |             }
+  615 |         }, KEEPALIVE_INTERVAL_MS);
+  616 |     }
+  617 | 
+  618 |     private _clearKeepAlive(): void {
+  619 |         if (this.keepAliveTimer) {
+  620 |             clearInterval(this.keepAliveTimer);
+  621 |             this.keepAliveTimer = null;
+  622 |         }
+  623 |     }
+  624 | 
+  625 |     private _clearTimers(): void {
+  626 |         this._clearKeepAlive();
+  627 |         if (this.reconnectTimer) {
+  628 |             clearTimeout(this.reconnectTimer);
+  629 |             this.reconnectTimer = null;
+  630 |         }
+  631 |         if (this.connectionTimeoutTimer) {
+  632 |             clearTimeout(this.connectionTimeoutTimer);
+  633 |             this.connectionTimeoutTimer = null;
+  634 |         }
+  635 |         if (this.sessionSetupTimer) {
+  636 |             clearTimeout(this.sessionSetupTimer);
+  637 |             this.sessionSetupTimer = null;
+  638 |         }
+  639 |     }
+  640 | 
+  641 |     // ─── Ring Buffer (pre-buffer during connecting / transitions) ────────────
+  642 | 
+  643 |     private _ringBufferPush(chunk: Buffer): void {
+  644 |         this.ringBuffer.push(chunk);
+  645 |         this.ringBufferBytes += chunk.length;
+  646 | 
+  647 |         // Evict oldest chunks when over limit
+  648 |         while (this.ringBufferBytes > MAX_RING_BUFFER_BYTES && this.ringBuffer.length > 0) {
+  649 |             const evicted = this.ringBuffer.shift()!;
+  650 |             this.ringBufferBytes -= evicted.length;
+  651 |         }
+  652 |     }
+  653 | 
+  654 |     /** Flush the ring buffer once the session is ready */
+  655 |     private _flushRingBuffer(): void {
+  656 |         if (this.ringBuffer.length === 0) return;
+  657 |         console.log(`[OpenAIStreaming] Flushing ${this.ringBuffer.length} buffered chunks (${this.ringBufferBytes} bytes)`);
+  658 |         const chunks = this.ringBuffer.splice(0);
+  659 |         this.ringBufferBytes = 0;
+  660 |         for (const chunk of chunks) {
+  661 |             this._sendWsAudioChunk(chunk);
+  662 |         }
+  663 |     }
+  664 | 
+  665 |     // ─── REST Fallback Path ───────────────────────────────────────────────────
+  666 | 
+  667 |     private _switchToRest(): void {
+  668 |         this.mode = 'rest';
+  669 |         this._clearTimers();
+  670 |         this._closeWs(false);
+  671 | 
+  672 |         // Transfer ring-buffer contents to the REST accumulator so buffered audio isn't lost
+  673 |         if (this.ringBuffer.length > 0) {
+  674 |             console.log(`[OpenAIStreaming][REST] Transferring ${this.ringBufferBytes} ring-buffer bytes to REST accumulator`);
+  675 |             const chunks = this.ringBuffer.splice(0);
+  676 |             this.ringBufferBytes = 0;
+  677 |             for (const chunk of chunks) {
+  678 |                 this.restChunks.push(chunk);
+  679 |                 this.restTotalBytes += chunk.length;
+  680 |             }
+  681 |         }
+  682 | 
+  683 |         // Start safety-net timer
+  684 |         this._startRestTimer();
+  685 |         console.log('[OpenAIStreaming][REST] Switched to whisper-1 REST fallback');
+  686 |     }
+  687 | 
+  688 |     private _startRestTimer(): void {
+  689 |         this._stopRestTimer();
+  690 |         this.restSafetyTimer = setInterval(() => {
+  691 |             this._restFlushAndUpload();
+  692 |         }, REST_SAFETY_NET_MS);
+  693 |     }
+  694 | 
+  695 |     private _stopRestTimer(): void {
+  696 |         if (this.restSafetyTimer) {
+  697 |             clearInterval(this.restSafetyTimer);
+  698 |             this.restSafetyTimer = null;
+  699 |         }
+  700 |     }
+  701 | 
+  702 |     private async _restFlushAndUpload(): Promise<void> {
+  703 |         if (this.restChunks.length === 0 || this.restTotalBytes < REST_MIN_UPLOAD_BYTES) return;
+  704 |         if (this.restIsUploading) {
+  705 |             this.restFlushPending = true;
+  706 |             return;
+  707 |         }
+  708 | 
+  709 |         // Reset safety-net timer to prevent double-flush
+  710 |         this._startRestTimer();
+  711 | 
+  712 |         const chunks = this.restChunks.splice(0);
+  713 |         this.restTotalBytes = 0;
+  714 | 
+  715 |         const rawPcm = Buffer.concat(chunks);
+  716 | 
+  717 |         // Skip silent buffers
+  718 |         if (this._isSilent(rawPcm)) {
+  719 |             if (Math.random() < 0.1) {
+  720 |                 console.log(`[OpenAIStreaming][REST] Skipping silent buffer (${rawPcm.length} bytes)`);
+  721 |             }
+  722 |             return;
+  723 |         }
+  724 | 
+  725 |         // Downsample to 16kHz mono before creating WAV (input may be 48kHz)
+  726 |         const pcm16k = this._resamplePcm16(rawPcm, REST_SAMPLE_RATE);
+  727 |         const wavBuffer = this._addWavHeader(pcm16k, REST_SAMPLE_RATE);
+  728 |         this.restIsUploading = true;
+  729 | 
+  730 |         try {
+  731 |             const transcript = await this._restUpload(wavBuffer);
+  732 |             if (transcript && transcript.trim().length > 0) {
+  733 |                 console.log(`[OpenAIStreaming][REST] Transcript received`, { length: transcript.trim().length });
+  734 |                 this.emit('transcript', {
+  735 |                     text:       transcript.trim(),
+  736 |                     isFinal:    true,
+  737 |                     confidence: 1.0,
+  738 |                 });
+  739 |             }
+  740 |         } catch (err) {
+  741 |             console.error('[OpenAIStreaming][REST] Upload error:', err);
+  742 |             this.emit('error', err instanceof Error ? err : new Error(String(err)));
+  743 |         } finally {
+  744 |             this.restIsUploading = false;
+  745 |             if (this.restFlushPending) {
+  746 |                 this.restFlushPending = false;
+  747 |                 this._restFlushAndUpload();
+  748 |             }
+  749 |         }
+  750 |     }
+  751 | 
+  752 |     private async _restUpload(wavBuffer: Buffer): Promise<string> {
+  753 |         const form = new FormData();
+  754 |         form.append('file', wavBuffer, {
+  755 |             filename:    'audio.wav',
+  756 |             contentType: 'audio/wav',
+  757 |         });
+  758 |         form.append('model', 'whisper-1');
+  759 | 
+  760 |         const lang = (this.languageKey && this.languageKey !== 'auto')
+  761 |             ? (RECOGNITION_LANGUAGES[this.languageKey]?.iso639 ?? '')
+  762 |             : '';
+  763 |         if (lang) form.append('language', lang);
+  764 | 
+  765 |         const response = await axios.post(this.restEndpoint, form, {
+  766 |             headers: {
+  767 |                 Authorization: `Bearer ${this.apiKey}`,
+  768 |                 ...form.getHeaders(),
+  769 |             },
+  770 |             timeout: 30_000,
+  771 |         });
+  772 | 
+  773 |         const data = response.data;
+  774 |         if (typeof data === 'string') return data;
+  775 |         return data?.text ?? '';
+  776 |     }
+  777 | 
+  778 |     // ─── Audio Utilities ──────────────────────────────────────────────────────
+  779 | 
+  780 |     /**
+  781 |      * Convert raw PCM buffer from the capture pipeline into 16-bit PCM at the given target rate.
+  782 |      * The pipeline outputs Int16LE PCM, potentially at a higher sample rate (e.g. 48kHz).
+  783 |      */
+  784 |     private _resamplePcm16(chunk: Buffer, targetRate: number): Buffer {
+  785 |         // Safe read from unaligned memory
+  786 |         const numSamples = chunk.length / 2;
+  787 |         const inputS16 = new Int16Array(numSamples);
+  788 |         for (let i = 0; i < numSamples; i++) {
+  789 |             inputS16[i] = chunk.readInt16LE(i * 2);
+  790 |         }
+  791 | 
+  792 |         if (this.inputSampleRate === targetRate && this.numChannels === 1) {
+  793 |             return Buffer.from(inputS16.buffer);
+  794 |         }
+  795 | 
+  796 |         // Mix down multi-channel to mono first, then downsample
+  797 |         let monoS16: Int16Array;
+  798 |         if (this.numChannels > 1) {
+  799 |             const monoLength = Math.floor(inputS16.length / this.numChannels);
+  800 |             monoS16 = new Int16Array(monoLength);
+  801 |             for (let i = 0; i < monoLength; i++) {
+  802 |                 let sum = 0;
+  803 |                 for (let c = 0; c < this.numChannels; c++) {
+  804 |                     sum += inputS16[i * this.numChannels + c];
+  805 |                 }
+  806 |                 monoS16[i] = Math.round(sum / this.numChannels);
+  807 |             }
+  808 |         } else {
+  809 |             monoS16 = inputS16;
+  810 |         }
+  811 | 
+  812 |         // Downsample
+  813 |         if (this.inputSampleRate === targetRate) {
+  814 |             return Buffer.from(monoS16.buffer);
+  815 |         }
+  816 | 
+  817 |         const factor       = this.inputSampleRate / targetRate;
+  818 |         const outputLength = Math.floor(monoS16.length / factor);
+  819 |         const outputS16    = new Int16Array(outputLength);
+  820 |         for (let i = 0; i < outputLength; i++) {
+  821 |             outputS16[i] = monoS16[Math.floor(i * factor)];
+  822 |         }
+  823 |         return Buffer.from(outputS16.buffer);
+  824 |     }
+  825 | 
+  826 |     private _isSilent(pcm: Buffer): boolean {
+  827 |         let sum   = 0;
+  828 |         let count = 0;
+  829 |         const step = 20;
+  830 |         for (let i = 0; i < pcm.length - 1; i += 2 * step) {
+  831 |             const sample = pcm.readInt16LE(i);
+  832 |             sum  += sample * sample;
+  833 |             count++;
+  834 |         }
+  835 |         if (count === 0) return true;
+  836 |         return Math.sqrt(sum / count) < SILENCE_RMS_THRESHOLD;
+  837 |     }
+  838 | 
+  839 |     /** Build a WAV file header for mono 16-bit PCM at the given sample rate.
+  840 |      *  The caller is responsible for passing the correct rate that matches `samples`. */
+  841 |     private _addWavHeader(samples: Buffer, sampleRate: number): Buffer {
+  842 |         const buf = Buffer.alloc(44 + samples.length);
+  843 |         buf.write('RIFF', 0);
+  844 |         buf.writeUInt32LE(36 + samples.length, 4);
+  845 |         buf.write('WAVE', 8);
+  846 |         buf.write('fmt ', 12);
+  847 |         buf.writeUInt32LE(16, 16);
+  848 |         buf.writeUInt16LE(1, 20);                                                                   // PCM
+  849 |         buf.writeUInt16LE(NUM_CHANNELS, 22);
+  850 |         buf.writeUInt32LE(sampleRate, 24);
+  851 |         buf.writeUInt32LE(sampleRate * NUM_CHANNELS * (BITS_PER_SAMPLE / 8), 28);
+  852 |         buf.writeUInt16LE(NUM_CHANNELS * (BITS_PER_SAMPLE / 8), 32);
+  853 |         buf.writeUInt16LE(BITS_PER_SAMPLE, 34);
+  854 |         buf.write('data', 36);
+  855 |         buf.writeUInt32LE(samples.length, 40);
+  856 |         samples.copy(buf, 44);
+  857 |         return buf;
+  858 |     }
+  859 | }
+
+===== FILE: electron/audio/RestSTT.ts | total lines: 511 =====
+    1 | /**
+    2 |  * RestSTT - REST-based Speech-to-Text for Groq, OpenAI Whisper, ElevenLabs, Azure, and IBM Watson
+    3 |  *
+    4 |  * Implements the same EventEmitter interface as GoogleSTT:
+    5 |  *   Events: 'transcript' ({ text, isFinal, confidence }), 'error' (Error)
+    6 |  *   Methods: start(), stop(), write(chunk: Buffer)
+    7 |  *
+    8 |  * Buffers raw PCM chunks, prepends a WAV header, and uploads via REST every ~3 seconds.
+    9 |  * Supports two upload modes:
+   10 |  *   - Multipart FormData (Groq, OpenAI, ElevenLabs)
+   11 |  *   - Raw binary body (Azure, IBM Watson)
+   12 |  */
+   13 | 
+   14 | import { EventEmitter } from 'events';
+   15 | import axios from 'axios';
+   16 | import FormData from 'form-data';
+   17 | import { RECOGNITION_LANGUAGES } from '../config/languages';
+   18 | 
+   19 | export type RestSttProvider = 'groq' | 'openai' | 'elevenlabs' | 'azure' | 'ibmwatson';
+   20 | 
+   21 | interface RestSttProviderConfig {
+   22 |     endpoint: string;
+   23 |     model: string;
+   24 |     authHeader: Record<string, string>;
+   25 |     uploadType: 'multipart' | 'binary';
+   26 |     extraFormFields?: Record<string, string>;
+   27 |     /** Extract transcript text from the API response */
+   28 |     extractTranscript: (data: any) => string;
+   29 | }
+   30 | 
+   31 | type ProviderConfigFactory = (apiKey: string, region?: string, languageKey?: string) => RestSttProviderConfig;
+   32 | 
+   33 | const PROVIDER_CONFIGS: Record<RestSttProvider, ProviderConfigFactory> = {
+   34 |     groq: (apiKey, region, languageKey) => {
+   35 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.iso639 : undefined;
+   36 |         return {
+   37 |             endpoint: 'https://api.groq.com/openai/v1/audio/transcriptions',
+   38 |             model: 'whisper-large-v3-turbo',
+   39 |             authHeader: { Authorization: `Bearer ${apiKey}` },
+   40 |             uploadType: 'multipart',
+   41 |             extraFormFields: {
+   42 |                 temperature: '0',
+   43 |                 response_format: 'json',
+   44 |                 ...(lang ? { language: lang } : {})
+   45 |             },
+   46 |             extractTranscript: (data: any) => {
+   47 |                 if (typeof data === 'string') return data;
+   48 |                 return data?.text ?? '';
+   49 |             },
+   50 |         };
+   51 |     },
+   52 |     openai: (apiKey, region, languageKey) => {
+   53 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.iso639 : undefined;
+   54 |         return {
+   55 |             endpoint: 'https://api.openai.com/v1/audio/transcriptions',
+   56 |             model: 'whisper-1',
+   57 |             authHeader: { Authorization: `Bearer ${apiKey}` },
+   58 |             uploadType: 'multipart',
+   59 |             extraFormFields: {
+   60 |                 ...(lang ? { language: lang } : {})
+   61 |             },
+   62 |             extractTranscript: (data: any) => {
+   63 |                 if (typeof data === 'string') return data;
+   64 |                 return data?.text ?? '';
+   65 |             },
+   66 |         };
+   67 |     },
+   68 |     elevenlabs: (apiKey, region, languageKey) => {
+   69 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.iso639 : undefined;
+   70 |         return {
+   71 |             endpoint: 'https://api.elevenlabs.io/v1/speech-to-text',
+   72 |             model: 'scribe_v2',
+   73 |             authHeader: { 'xi-api-key': apiKey },
+   74 |             uploadType: 'multipart',
+   75 |             extraFormFields: {
+   76 |                 ...(lang ? { language_code: lang } : {})
+   77 |             },
+   78 |             extractTranscript: (data: any) => {
+   79 |                 if (typeof data === 'string') return data;
+   80 |                 return data?.text ?? '';
+   81 |             },
+   82 |         };
+   83 |     },
+   84 |     azure: (apiKey, region = 'eastus', languageKey) => {
+   85 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.bcp47 : undefined;
+   86 |         const finalLang = lang || 'en-US';
+   87 |         return {
+   88 |             endpoint: `https://${region}.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1?language=${finalLang}`,
+   89 |             model: '',
+   90 |             authHeader: { 'Ocp-Apim-Subscription-Key': apiKey },
+   91 |             uploadType: 'binary',
+   92 |             extractTranscript: (data: any) => {
+   93 |                 return data?.DisplayText ?? '';
+   94 |             },
+   95 |         };
+   96 |     },
+   97 |     ibmwatson: (apiKey, region = 'us-south', languageKey) => {
+   98 |         const lang = (languageKey && languageKey !== 'auto') ? RECOGNITION_LANGUAGES[languageKey]?.bcp47 : undefined;
+   99 |         const finalLang = lang || 'en-US';
+  100 |         return {
+  101 |             endpoint: `https://api.${region}.speech-to-text.watson.cloud.ibm.com/v1/recognize?language=${finalLang}`,
+  102 |             model: '',
+  103 |             authHeader: { Authorization: `Basic ${Buffer.from(`apikey:${apiKey}`).toString('base64')}` },
+  104 |             uploadType: 'binary',
+  105 |             extractTranscript: (data: any) => {
+  106 |                 try {
+  107 |                     return data?.results?.[0]?.alternatives?.[0]?.transcript ?? '';
+  108 |                 } catch {
+  109 |                     return '';
+  110 |                 }
+  111 |             },
+  112 |         };
+  113 |     },
+  114 | };
+  115 | 
+  116 | // Minimum buffer size before sending (avoid sending tiny fragments)
+  117 | // 16kHz * 2 bytes/sample * 1 channel * 0.125 seconds = 4000 bytes
+  118 | // Lowered from 16000 to allow short command utterances ("Yes", "Stop") to flush instantly.
+  119 | const MIN_BUFFER_BYTES = 4000;
+  120 | 
+  121 | // Safety-net upload interval (ms). Primary flush is triggered by speech_ended events.
+  122 | // This fires as a backstop if someone talks continuously for >10s without any pause,
+  123 | // preventing unbounded buffer growth and Whisper API timeouts.
+  124 | const SAFETY_NET_INTERVAL_MS = 10000;
+  125 | 
+  126 | // Silence threshold - if RMS is below this, skip the upload
+  127 | const SILENCE_RMS_THRESHOLD = 50;
+  128 | 
+  129 | export class RestSTT extends EventEmitter {
+  130 |     private provider: RestSttProvider;
+  131 |     private apiKey: string;
+  132 |     private region?: string;
+  133 |     private config: RestSttProviderConfig;
+  134 | 
+  135 |     private chunks: Buffer[] = [];
+  136 |     private totalBufferedBytes = 0;
+  137 |     private safetyNetTimer: NodeJS.Timeout | null = null;
+  138 |     private isActive = false;
+  139 |     private isUploading = false;
+  140 |     private flushPending = false;  // Bug #2 fix: queue flush when upload in progress
+  141 | 
+  142 |     // Audio config (must match SystemAudioCapture output)
+  143 |     private sampleRate = 16000;
+  144 |     private numChannels = 1;
+  145 |     private bitsPerSample = 16;
+  146 | 
+  147 |     constructor(provider: RestSttProvider, apiKey: string, modelOverride?: string, region?: string) {
+  148 |         super();
+  149 |         this.provider = provider;
+  150 |         this.apiKey = apiKey;
+  151 |         this.region = region;
+  152 |         this.config = PROVIDER_CONFIGS[provider](apiKey, region);
+  153 |         if (modelOverride) {
+  154 |             this.config.model = modelOverride;
+  155 |         }
+  156 |         console.log(`[RestSTT] Initialized for provider: ${provider}, model: ${this.config.model || '(default)'}`);
+  157 |     }
+  158 | 
+  159 |     /**
+  160 |      * Update API key (e.g., when user saves a new key)
+  161 |      */
+  162 |     public setApiKey(apiKey: string): void {
+  163 |         this.apiKey = apiKey;
+  164 |         this.config = PROVIDER_CONFIGS[this.provider](apiKey, this.region);
+  165 |         console.log(`[RestSTT] API key updated for ${this.provider}`);
+  166 |     }
+  167 | 
+  168 |     /**
+  169 |      * Update sample rate to match the audio source
+  170 |      */
+  171 |     public setSampleRate(rate: number): void {
+  172 |         if (this.sampleRate === rate) return;
+  173 |         console.log(`[RestSTT] Updating sample rate to ${rate}Hz`);
+  174 |         this.sampleRate = rate;
+  175 |     }
+  176 | 
+  177 |     /**
+  178 |      * Update channel count
+  179 |      */
+  180 |     public setAudioChannelCount(count: number): void {
+  181 |         if (this.numChannels === count) return;
+  182 |         console.log(`[RestSTT] Updating channel count to ${count}`);
+  183 |         this.numChannels = count;
+  184 |     }
+  185 | 
+  186 |     /**
+  187 |      * Update recognition language
+  188 |      */
+  189 |     public setRecognitionLanguage(key: string): void {
+  190 |         console.log(`[RestSTT] Updating recognition language to: ${key}`);
+  191 |         this.config = PROVIDER_CONFIGS[this.provider](this.apiKey, this.region, key);
+  192 |     }
+  193 | 
+  194 |     /**
+  195 |      * No-op for RestSTT (no Google credentials needed)
+  196 |      */
+  197 |     public setCredentials(_keyFilePath: string): void {
+  198 |         console.log(`[RestSTT] setCredentials called (no-op for REST provider)`);
+  199 |     }
+  200 | 
+  201 |     /**
+  202 |      * Start the upload timer
+  203 |      */
+  204 |     public start(): void {
+  205 |         if (this.isActive) return;
+  206 | 
+  207 |         console.log(`[RestSTT] Starting (${this.provider})...`);
+  208 |         this.isActive = true;
+  209 |         this.chunks = [];
+  210 |         this.totalBufferedBytes = 0;
+  211 | 
+  212 |         // Safety-net timer: flush even during continuous speech to prevent
+  213 |         // unbounded buffer growth and Whisper API file-size/timeout errors.
+  214 |         // Primary flush is driven by Rust speech_ended events.
+  215 |         this.safetyNetTimer = setInterval(() => {
+  216 |             this.flushAndUpload();
+  217 |         }, SAFETY_NET_INTERVAL_MS);
+  218 |     }
+  219 | 
+  220 |     /**
+  221 |      * Stop the upload timer and flush remaining buffer
+  222 |      */
+  223 |     public stop(): void {
+  224 |         if (!this.isActive) return;
+  225 | 
+  226 |         console.log(`[RestSTT] Stopping (${this.provider})...`);
+  227 |         this.isActive = false;
+  228 | 
+  229 |         if (this.safetyNetTimer) {
+  230 |             clearInterval(this.safetyNetTimer);
+  231 |             this.safetyNetTimer = null;
+  232 |         }
+  233 | 
+  234 |         // Flush remaining audio
+  235 |         this.flushAndUpload();
+  236 |     }
+  237 | 
+  238 |     /**
+  239 |      * Write raw PCM audio data to the internal buffer
+  240 |      */
+  241 |     public write(audioData: Buffer): void {
+  242 |         if (!this.isActive) return;
+  243 |         this.chunks.push(audioData);
+  244 |         this.totalBufferedBytes += audioData.length;
+  245 |     }
+  246 | 
+  247 |     /**
+  248 |      * Called when the native SilenceSuppressor detects speech has ended.
+  249 |      * The internal Rust engine already applies a 150-200ms VAD hangover to avoid
+  250 |      * word-breaks, so we flush immediately without adding redundant TS debouncing.
+  251 |      */
+  252 |     public notifySpeechEnded(): void {
+  253 |         if (!this.isActive) return;
+  254 | 
+  255 |         console.log(`[RestSTT] Speech ended detected by native VAD — flushing buffer immediately`);
+  256 |         this.flushAndUpload();
+  257 |     }
+  258 | 
+  259 |     public finalize(): void {
+  260 |         if (!this.isActive) return;
+  261 |         console.log(`[RestSTT] Finalize — flushing buffer immediately`);
+  262 |         this.flushAndUpload();
+  263 |     }
+  264 | 
+  265 |     /**
+  266 |      * Concatenate buffered chunks, add WAV header, and upload to REST API
+  267 |      */
+  268 |     private async flushAndUpload(): Promise<void> {
+  269 |         // Skip if no data
+  270 |         if (this.chunks.length === 0 || this.totalBufferedBytes < MIN_BUFFER_BYTES) return;
+  271 | 
+  272 |         // Bug #2 fix: if currently uploading, queue a flush for when it completes
+  273 |         if (this.isUploading) {
+  274 |             this.flushPending = true;
+  275 |             return;
+  276 |         }
+  277 | 
+  278 |         // Reset safety-net timer to prevent double-flush
+  279 |         if (this.safetyNetTimer) {
+  280 |             clearInterval(this.safetyNetTimer);
+  281 |             this.safetyNetTimer = setInterval(() => {
+  282 |                 this.flushAndUpload();
+  283 |             }, SAFETY_NET_INTERVAL_MS);
+  284 |         }
+  285 | 
+  286 |         // Grab current buffer and reset
+  287 |         const currentChunks = this.chunks;
+  288 |         this.chunks = [];
+  289 |         const currentBytes = this.totalBufferedBytes;
+  290 |         this.totalBufferedBytes = 0;
+  291 | 
+  292 |         // Concatenate all chunks
+  293 |         const rawPcm = Buffer.concat(currentChunks);
+  294 | 
+  295 |         // Check for silence (skip upload if audio is too quiet)
+  296 |         if (this.isSilent(rawPcm)) {
+  297 |             if (Math.random() < 0.1) {
+  298 |                 console.log(`[RestSTT] Skipping silent buffer (${rawPcm.length} bytes)`);
+  299 |             }
+  300 |             return;
+  301 |         }
+  302 | 
+  303 |         // Resample to 16kHz mono before upload. At 48kHz stereo this produces a
+  304 |         // 6x smaller WAV file, reducing upload latency and keeping file sizes well
+  305 |         // under the Groq/OpenAI 25MB limit even for 10-second safety-net flushes.
+  306 |         const TARGET_RATE = 16_000;
+  307 |         const pcm16k = this.sampleRate === TARGET_RATE && this.numChannels === 1
+  308 |             ? rawPcm
+  309 |             : this.resampleTo16kHz(rawPcm);
+  310 | 
+  311 |         // Add WAV header — stamp with actual rate/channel after resampling (always 16kHz mono)
+  312 |         const wavBuffer = this.addWavHeader(pcm16k, TARGET_RATE);
+  313 | 
+  314 |         this.isUploading = true;
+  315 | 
+  316 |         try {
+  317 |             const transcript = await this.uploadAudio(wavBuffer);
+  318 | 
+  319 |             if (transcript && transcript.trim().length > 0) {
+  320 |                 console.log(`[RestSTT] Transcript received`, { length: transcript.trim().length });
+  321 |                 this.emit('transcript', {
+  322 |                     text: transcript.trim(),
+  323 |                     isFinal: true,
+  324 |                     confidence: 1.0,
+  325 |                 });
+  326 |             }
+  327 |         } catch (err) {
+  328 |             console.error(`[RestSTT] Upload error:`, err);
+  329 |             this.emit('error', err instanceof Error ? err : new Error(String(err)));
+  330 |         } finally {
+  331 |             this.isUploading = false;
+  332 | 
+  333 |             // Bug #2 fix: if a flush was requested while we were uploading, process it now
+  334 |             if (this.flushPending) {
+  335 |                 this.flushPending = false;
+  336 |                 this.flushAndUpload();
+  337 |             }
+  338 |         }
+  339 |     }
+  340 | 
+  341 |     /**
+  342 |      * Upload WAV audio to the REST endpoint
+  343 |      */
+  344 |     private async uploadAudio(wavBuffer: Buffer): Promise<string> {
+  345 |         if (this.config.uploadType === 'binary') {
+  346 |             return this.uploadBinary(wavBuffer);
+  347 |         }
+  348 |         return this.uploadMultipart(wavBuffer);
+  349 |     }
+  350 | 
+  351 |     /**
+  352 |      * Upload via multipart FormData (Groq, OpenAI, ElevenLabs)
+  353 |      */
+  354 |     private async uploadMultipart(wavBuffer: Buffer): Promise<string> {
+  355 |         const form = new FormData();
+  356 | 
+  357 |         form.append('file', wavBuffer, {
+  358 |             filename: 'audio.wav',
+  359 |             contentType: 'audio/wav',
+  360 |         });
+  361 | 
+  362 |         // ElevenLabs uses 'model_id' instead of 'model'
+  363 |         if (this.provider === 'elevenlabs') {
+  364 |             form.append('model_id', this.config.model);
+  365 |         } else {
+  366 |             form.append('model', this.config.model);
+  367 |         }
+  368 | 
+  369 |         if (this.config.extraFormFields) {
+  370 |             for (const [key, value] of Object.entries(this.config.extraFormFields)) {
+  371 |                 form.append(key, value);
+  372 |             }
+  373 |         }
+  374 | 
+  375 |         // Speechmatics config injection
+  376 |         if (this.config.endpoint.includes('speechmatics.com')) {
+  377 |             const speechmaticsConfig = {
+  378 |                 type: "transcription",
+  379 |                 transcription_config: {
+  380 |                     language: this.config.model || "en",
+  381 |                     operating_point: "standard"
+  382 |                 }
+  383 |             };
+  384 |             form.append("config", JSON.stringify(speechmaticsConfig));
+  385 |         }
+  386 | 
+  387 |         const response = await axios.post(this.config.endpoint, form, {
+  388 |             headers: {
+  389 |                 ...this.config.authHeader,
+  390 |                 ...form.getHeaders(),
+  391 |             },
+  392 |             timeout: 30000,
+  393 |         });
+  394 | 
+  395 |         return this.config.extractTranscript(response.data);
+  396 |     }
+  397 | 
+  398 |     /**
+  399 |      * Upload via raw binary body (Azure, IBM Watson)
+  400 |      */
+  401 |     private async uploadBinary(wavBuffer: Buffer): Promise<string> {
+  402 |         const response = await axios.post(this.config.endpoint, wavBuffer, {
+  403 |             headers: {
+  404 |                 ...this.config.authHeader,
+  405 |                 'Content-Type': 'audio/wav',
+  406 |             },
+  407 |             timeout: 30000,
+  408 |         });
+  409 | 
+  410 |         return this.config.extractTranscript(response.data);
+  411 |     }
+  412 | 
+  413 |     /**
+  414 |      * Resample Int16LE PCM from inputRate/numChannels → 16kHz mono.
+  415 |      * Uses integer decimation (same approach as Rust DSP and OpenAIStreamingSTT).
+  416 |      * Returns a new Buffer containing the resampled 16-bit mono PCM.
+  417 |      */
+  418 |     private resampleTo16kHz(raw: Buffer): Buffer {
+  419 |         const TARGET_RATE = 16_000;
+  420 | 
+  421 |         // Build Int16Array from the raw buffer using safe byte-by-byte reads
+  422 |         // to avoid alignment issues with unaligned ArrayBuffer slices.
+  423 |         const numSamples = Math.floor(raw.length / 2);
+  424 |         const inputS16 = new Int16Array(numSamples);
+  425 |         for (let i = 0; i < numSamples; i++) {
+  426 |             inputS16[i] = raw.readInt16LE(i * 2);
+  427 |         }
+  428 | 
+  429 |         // Already at target rate and mono — return as-is
+  430 |         if (this.sampleRate === TARGET_RATE && this.numChannels === 1) {
+  431 |             return Buffer.from(inputS16.buffer);
+  432 |         }
+  433 | 
+  434 |         // Mix down multi-channel to mono
+  435 |         let monoS16: Int16Array;
+  436 |         if (this.numChannels > 1) {
+  437 |             const monoLen = Math.floor(inputS16.length / this.numChannels);
+  438 |             monoS16 = new Int16Array(monoLen);
+  439 |             for (let i = 0; i < monoLen; i++) {
+  440 |                 let sum = 0;
+  441 |                 for (let c = 0; c < this.numChannels; c++) {
+  442 |                     sum += inputS16[i * this.numChannels + c];
+  443 |                 }
+  444 |                 monoS16[i] = Math.round(sum / this.numChannels);
+  445 |             }
+  446 |         } else {
+  447 |             monoS16 = inputS16;
+  448 |         }
+  449 | 
+  450 |         // Decimate to target rate
+  451 |         if (this.sampleRate === TARGET_RATE) {
+  452 |             return Buffer.from(monoS16.buffer);
+  453 |         }
+  454 | 
+  455 |         const factor = this.sampleRate / TARGET_RATE;
+  456 |         const outLen = Math.floor(monoS16.length / factor);
+  457 |         const outS16 = new Int16Array(outLen);
+  458 |         for (let i = 0; i < outLen; i++) {
+  459 |             outS16[i] = monoS16[Math.floor(i * factor)];
+  460 |         }
+  461 |         return Buffer.from(outS16.buffer);
+  462 |     }
+  463 | 
+  464 |     /**
+  465 |      * Check if audio buffer is essentially silence
+  466 |      */
+  467 |     private isSilent(pcmBuffer: Buffer): boolean {
+  468 |         let sum = 0;
+  469 |         const step = 20; // Sample every 20th sample for speed
+  470 |         let count = 0;
+  471 | 
+  472 |         for (let i = 0; i < pcmBuffer.length - 1; i += 2 * step) {
+  473 |             const sample = pcmBuffer.readInt16LE(i);
+  474 |             sum += sample * sample;
+  475 |             count++;
+  476 |         }
+  477 | 
+  478 |         if (count === 0) return true;
+  479 |         const rms = Math.sqrt(sum / count);
+  480 |         return rms < SILENCE_RMS_THRESHOLD;
+  481 |     }
+  482 | 
+  483 |     /**
+  484 |      * Add a WAV RIFF header to raw PCM data.
+  485 |      * channels defaults to 1 (mono) because callers always resample to mono first.
+  486 |      * Critical: Most REST STT APIs require a valid WAV file, NOT raw PCM.
+  487 |      */
+  488 |     private addWavHeader(samples: Buffer, sampleRate: number = 16_000, channels: number = 1): Buffer {
+  489 |         const buffer = Buffer.alloc(44 + samples.length);
+  490 |         // RIFF chunk descriptor
+  491 |         buffer.write('RIFF', 0);
+  492 |         buffer.writeUInt32LE(36 + samples.length, 4);
+  493 |         buffer.write('WAVE', 8);
+  494 |         // fmt sub-chunk
+  495 |         buffer.write('fmt ', 12);
+  496 |         buffer.writeUInt32LE(16, 16); // Subchunk1Size (16 for PCM)
+  497 |         buffer.writeUInt16LE(1, 20);  // AudioFormat (1 = PCM)
+  498 |         buffer.writeUInt16LE(channels, 22);
+  499 |         buffer.writeUInt32LE(sampleRate, 24);
+  500 |         buffer.writeUInt32LE(sampleRate * channels * (this.bitsPerSample / 8), 28); // ByteRate
+  501 |         buffer.writeUInt16LE(channels * (this.bitsPerSample / 8), 32);              // BlockAlign
+  502 |         buffer.writeUInt16LE(this.bitsPerSample, 34);
+  503 |         // data sub-chunk
+  504 |         buffer.write('data', 36);
+  505 |         buffer.writeUInt32LE(samples.length, 40);
+  506 |         // Copy raw PCM data
+  507 |         samples.copy(buffer, 44);
+  508 | 
+  509 |         return buffer;
+  510 |     }
+  511 | }
+
+===== FILE: electron/audio/SherpaSTT.ts | total lines: 130 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import { resampleToF32 } from './whisper/audioResampler';
+    3 | import { sherpaAutoService } from '../../src/main/services/SherpaAutoService';
+    4 | 
+    5 | interface SherpaTranscript {
+    6 |   text: string;
+    7 |   isFinal: boolean;
+    8 |   confidence: number;
+    9 | }
+   10 | 
+   11 | /**
+   12 |  * Adapter that exposes the shared `SherpaAutoService` singleton through the
+   13 |  * same EventEmitter surface as the other STT providers, so `createSTTProvider`
+   14 |  * can reuse its transcript / error / status wiring unchanged.
+   15 |  *
+   16 |  * Capture chunks arrive as Int16LE PCM at the native device rate. They are
+   17 |  * resampled to 16 kHz Float32 before being handed to the VAD + recognizer.
+   18 |  *
+   19 |  * Each instance owns one VAD channel ('system' for interviewer, 'mic' for the
+   20 |  * user) but all instances share the single Whisper recognizer.
+   21 |  */
+   22 | export class SherpaSTT extends EventEmitter {
+   23 |   private readonly channel: string;
+   24 |   private inputSampleRate = 48000;
+   25 |   private isActive = false;
+   26 |   private lastErrorAt = 0;
+   27 | 
+   28 |   constructor(channel: string = 'default') {
+   29 |     super();
+   30 |     this.channel = channel;
+   31 | 
+   32 |     // Load the model lazily on the first real session, never at app boot.
+   33 |     if (!sherpaAutoService.ensureInitialized()) {
+   34 |       // Throwing lets the existing createSTTProvider() try/catch surface a
+   35 |       // terminal "provider failed to initialize" banner instead of silently
+   36 |       // producing an empty transcript for the whole meeting.
+   37 |       throw new Error(
+   38 |         sherpaAutoService.getInitError() ||
+   39 |         'Sherpa-ONNX STT is not initialized. Check that the sherpa-multilingual-auto model is installed.',
+   40 |       );
+   41 |     }
+   42 |   }
+   43 | 
+   44 |   start(): void {
+   45 |     if (this.isActive) return;
+   46 |     this.isActive = true;
+   47 |     // Fresh meeting → drop any buffered partial speech from a previous run.
+   48 |     sherpaAutoService.reset(this.channel);
+   49 |   }
+   50 | 
+   51 |   stop(): void {
+   52 |     if (this.isActive) {
+   53 |       this.flush();
+   54 |     }
+   55 |     this.isActive = false;
+   56 |     sherpaAutoService.reset(this.channel);
+   57 |   }
+   58 | 
+   59 |   finalize(): void {
+   60 |     this.flush();
+   61 |   }
+   62 | 
+   63 |   notifySpeechEnded(): void {
+   64 |     this.flush();
+   65 |   }
+   66 | 
+   67 |   write(chunk: Buffer): void {
+   68 |     if (!this.isActive || !chunk || chunk.length === 0) return;
+   69 | 
+   70 |     try {
+   71 |       const samples = resampleToF32(chunk, this.inputSampleRate);
+   72 |       const text = sherpaAutoService.processChunk(samples, this.channel);
+   73 |       this.emitTranscript(text);
+   74 |     } catch (err: any) {
+   75 |       this.reportError(err);
+   76 |     }
+   77 |   }
+   78 | 
+   79 |   setSampleRate(rate: number): void {
+   80 |     if (Number.isFinite(rate) && rate > 0) {
+   81 |       this.inputSampleRate = rate;
+   82 |     }
+   83 |   }
+   84 | 
+   85 |   setAudioChannelCount(_count: number): void {
+   86 |     // Capture is mono; nothing to do.
+   87 |   }
+   88 | 
+   89 |   setRecognitionLanguage(_language: string): void {
+   90 |     // Whisper multilingual runs with language: '' (auto-detect).
+   91 |   }
+   92 | 
+   93 |   setCredentials(_path: string): void {
+   94 |     // Local model — no credentials required.
+   95 |   }
+   96 | 
+   97 |   private flush(): void {
+   98 |     try {
+   99 |       const text = sherpaAutoService.flush(this.channel);
+  100 |       this.emitTranscript(text);
+  101 |     } catch (err: any) {
+  102 |       this.reportError(err);
+  103 |     }
+  104 |   }
+  105 | 
+  106 |   private emitTranscript(text: string): void {
+  107 |     const cleaned = (text || '').trim();
+  108 |     if (!cleaned) return;
+  109 | 
+  110 |     const segment: SherpaTranscript = {
+  111 |       text: cleaned,
+  112 |       isFinal: true,
+  113 |       confidence: 0.9,
+  114 |     };
+  115 |     this.emit('transcript', segment);
+  116 |   }
+  117 | 
+  118 |   private reportError(err: any): void {
+  119 |     const now = Date.now();
+  120 |     // Rate-limit: a broken decoder would otherwise emit on every 20ms chunk.
+  121 |     if (now - this.lastErrorAt < 5000) return;
+  122 |     this.lastErrorAt = now;
+  123 | 
+  124 |     const error = err instanceof Error ? err : new Error(String(err));
+  125 |     console.error(`[SherpaSTT:${this.channel}]`, error);
+  126 |     if (this.listenerCount('error') > 0) {
+  127 |       this.emit('error', error);
+  128 |     }
+  129 |   }
+  130 | }
+
+===== FILE: electron/audio/SonioxStreamingSTT.ts | total lines: 409 =====
+    1 | /**
+    2 |  * SonioxStreamingSTT - WebSocket-based streaming Speech-to-Text using Soniox
+    3 |  *
+    4 |  * Implements the same EventEmitter interface as GoogleSTT / DeepgramStreamingSTT:
+    5 |  *   Events: 'transcript' ({ text, isFinal, confidence }), 'error' (Error)
+    6 |  *   Methods: start(), stop(), write(chunk), setSampleRate(), setAudioChannelCount()
+    7 |  *
+    8 |  * Connects to wss://stt-rt.soniox.com/transcribe-websocket
+    9 |  * Sends raw PCM (linear16, 16-bit LE) over WebSocket.
+   10 |  * Receives token-based transcription results with is_final flags.
+   11 |  *
+   12 |  * Key features:
+   13 |  *   - 60+ language auto-detection
+   14 |  *   - Language hints for multilingual accuracy
+   15 |  *   - Endpoint detection for auto-finalization on speech pauses
+   16 |  *   - Up to 8000-token structured context for domain-specific terms
+   17 |  */
+   18 | 
+   19 | import { EventEmitter } from 'events';
+   20 | import WebSocket from 'ws';
+   21 | import { RECOGNITION_LANGUAGES } from '../config/languages';
+   22 | import { streamingStttWsOptions } from './dnsHelpers';
+   23 | 
+   24 | const SONIOX_WEBSOCKET_URL = 'wss://stt-rt.soniox.com/transcribe-websocket';
+   25 | const RECONNECT_BASE_DELAY_MS = 1000;
+   26 | const RECONNECT_MAX_DELAY_MS = 30000;
+   27 | // Cap reconnect attempts so a flapping network can't drive an indefinite WS
+   28 | // open-loop against Soniox (storm risk + per-key rate-limit risk). After the
+   29 | // cap, emit 'error' so the orchestrator can surface a UI prompt; a
+   30 | // user-triggered restart via stop()/start() resets the counter to 0.
+   31 | const RECONNECT_MAX_ATTEMPTS = 10;
+   32 | const KEEPALIVE_INTERVAL_MS = 5000;
+   33 | 
+   34 | export class SonioxStreamingSTT extends EventEmitter {
+   35 |     private apiKey: string;
+   36 |     private ws: WebSocket | null = null;
+   37 |     private isActive = false;
+   38 |     private shouldReconnect = false;
+   39 |     private configSent = false;
+   40 | 
+   41 |     private sampleRate = 16000;
+   42 |     private numChannels = 1;
+   43 | 
+   44 |     private reconnectAttempts = 0;
+   45 |     private reconnectTimer: NodeJS.Timeout | null = null;
+   46 |     private keepAliveTimer: NodeJS.Timeout | null = null;
+   47 | 
+   48 |     private buffer: Buffer[] = [];
+   49 |     private isConnecting = false;
+   50 | 
+   51 |     constructor(apiKey: string) {
+   52 |         super();
+   53 |         this.apiKey = apiKey;
+   54 |     }
+   55 | 
+   56 |     // =========================================================================
+   57 |     // Configuration (match GoogleSTT / DeepgramStreamingSTT interface)
+   58 |     // =========================================================================
+   59 | 
+   60 |     public setSampleRate(rate: number): void {
+   61 |         if (this.sampleRate === rate) return;
+   62 |         this.sampleRate = rate;
+   63 |         console.log(`[SonioxStreaming] Sample rate set to ${rate}`);
+   64 | 
+   65 |         if (this.isActive) {
+   66 |             console.log('[SonioxStreaming] Sample rate changed while active. Restarting...');
+   67 |             // Save in-flight buffer so chunks captured between stop() and the new
+   68 |             // WebSocket connect() are not silently discarded (matches Deepgram pattern)
+   69 |             const savedBuffer = [...this.buffer];
+   70 |             this.stop();
+   71 |             this.start();
+   72 |             if (savedBuffer.length > 0) {
+   73 |                 this.buffer = [...savedBuffer, ...this.buffer];
+   74 |             }
+   75 |         }
+   76 |     }
+   77 | 
+   78 |     public setAudioChannelCount(count: number): void {
+   79 |         this.numChannels = count;
+   80 |         console.log(`[SonioxStreaming] Channel count set to ${count}`);
+   81 |     }
+   82 | 
+   83 |     private languageCode?: string;
+   84 | 
+   85 |     /** Set recognition language hint using ISO-639-1 code */
+   86 |     public setRecognitionLanguage(key: string): void {
+   87 |         const config = RECOGNITION_LANGUAGES[key];
+   88 |         if (config) {
+   89 |             this.languageCode = config.iso639;
+   90 |             console.log(`[SonioxStreaming] Language hint set to ${this.languageCode}`);
+   91 | 
+   92 |             if (this.isActive) {
+   93 |                 console.log('[SonioxStreaming] Language changed while active. Restarting...');
+   94 |                 this.stop();
+   95 |                 this.start();
+   96 |             }
+   97 |         } else if (key === 'auto') {
+   98 |             this.languageCode = undefined;
+   99 |             console.log(`[SonioxStreaming] Language hint set to auto`);
+  100 |         }
+  101 |     }
+  102 | 
+  103 |     /** No-op — no Google credentials needed */
+  104 |     public setCredentials(_path: string): void { }
+  105 | 
+  106 |     /**
+  107 |      * No-op for keywords — Soniox uses structured context instead.
+  108 |      * Context is set via the initial config message.
+  109 |      */
+  110 |     public setKeywords(_keywords: string[]): void { }
+  111 | 
+  112 |     // =========================================================================
+  113 |     // Lifecycle
+  114 |     // =========================================================================
+  115 | 
+  116 |     public start(): void {
+  117 |         if (this.isActive) return;
+  118 |         this.isActive = true;        // Set immediately so write() buffers audio during WS handshake
+  119 |         this.shouldReconnect = true;
+  120 |         this.reconnectAttempts = 0;
+  121 |         this.connect();
+  122 |     }
+  123 | 
+  124 |     public stop(): void {
+  125 |         this.shouldReconnect = false;
+  126 |         this.clearTimers();
+  127 | 
+  128 |         if (this.ws) {
+  129 |             try {
+  130 |                 // Send empty string to signal end-of-audio
+  131 |                 if (this.ws.readyState === WebSocket.OPEN) {
+  132 |                     this.ws.send('');
+  133 |                 }
+  134 |             } catch {
+  135 |                 // Ignore send errors during shutdown
+  136 |             }
+  137 |             this.ws.close();
+  138 |             this.ws = null;
+  139 |         }
+  140 | 
+  141 |         this.isActive = false;
+  142 |         this.isConnecting = false;
+  143 |         this.configSent = false;
+  144 |         this.buffer = [];
+  145 |         console.log('[SonioxStreaming] Stopped');
+  146 |     }
+  147 | 
+  148 |     // =========================================================================
+  149 |     // Audio Data
+  150 |     // =========================================================================
+  151 | 
+  152 |     public write(chunk: Buffer): void {
+  153 |         if (!this.isActive) return;
+  154 | 
+  155 |         if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.configSent) {
+  156 |             this.buffer.push(chunk);
+  157 |             if (this.buffer.length > 500) this.buffer.shift(); // Cap buffer size
+  158 | 
+  159 |             if (!this.isConnecting && this.shouldReconnect && !this.reconnectTimer) {
+  160 |                 console.log('[SonioxStreaming] WS not ready. Lazy connecting on new audio...');
+  161 |                 this.connect();
+  162 |             }
+  163 |             return;
+  164 |         }
+  165 | 
+  166 |         this.ws.send(chunk);
+  167 |     }
+  168 | 
+  169 |     public finalize(): void {
+  170 |         if (!this.isActive || !this.ws || !this.configSent) return;
+  171 | 
+  172 |         if (this.ws.readyState === WebSocket.OPEN) {
+  173 |             try {
+  174 |                 this.ws.send(JSON.stringify({ type: 'finalize' }));
+  175 |                 console.log('[SonioxStreaming] Sent manual finalize message');
+  176 |             } catch (err) {
+  177 |                 console.error('[SonioxStreaming] Failed to send finalize:', err);
+  178 |             }
+  179 |         }
+  180 |     }
+  181 | 
+  182 |     // =========================================================================
+  183 |     // WebSocket Connection
+  184 |     // =========================================================================
+  185 | 
+  186 |     private connect(): void {
+  187 |         if (this.isConnecting) return;
+  188 |         this.isConnecting = true;
+  189 |         
+  190 |         console.log(`[SonioxStreaming] Connecting (rate=${this.sampleRate}, ch=${this.numChannels})...`);
+  191 | 
+  192 |         this.configSent = false;
+  193 |         // streamingStttWsOptions: forces IPv4-only DNS lookup (sidesteps Node's
+  194 |         // macOS dual-stack ENOTFOUND on IPv4-only CNAME chains) and caps the
+  195 |         // TLS+upgrade handshake at 15s. See dnsHelpers.ts.
+  196 |         this.ws = new WebSocket(SONIOX_WEBSOCKET_URL, streamingStttWsOptions() as any);
+  197 | 
+  198 |         this.ws.on('open', () => {
+  199 |             // Guard: stop() may have been called while the WS handshake was in flight.
+  200 |             // shouldReconnect is set to false by stop() before ws is nulled, so it's a
+  201 |             // reliable signal that we should abort here without crashing.
+  202 |             if (!this.shouldReconnect || !this.isActive) {
+  203 |                 this.ws?.close();
+  204 |                 this.ws = null;
+  205 |                 this.isConnecting = false;
+  206 |                 return;
+  207 |             }
+  208 | 
+  209 |             this.reconnectAttempts = 0;
+  210 |             console.log('[SonioxStreaming] Connected, sending config...');
+  211 | 
+  212 |             // Send initial configuration as first message
+  213 |             const config: any = {
+  214 |                 api_key: this.apiKey,
+  215 |                 model: 'stt-rt-v4',
+  216 |                 audio_format: 'pcm_s16le',
+  217 |                 sample_rate: this.sampleRate,
+  218 |                 num_channels: this.numChannels,
+  219 |                 enable_language_identification: true,
+  220 |                 enable_endpoint_detection: true,
+  221 |             };
+  222 | 
+  223 |             if (this.languageCode) {
+  224 |                 config.language_hints = [this.languageCode];
+  225 |             }
+  226 | 
+  227 |             try {
+  228 |                 // Use ?. (not !) — stop() could theoretically null this.ws between the
+  229 |                 // guard above and this send, though the event loop makes it unlikely.
+  230 |                 this.ws?.send(JSON.stringify(config));
+  231 |                 this.configSent = true;
+  232 |                 this.isConnecting = false;
+  233 |                 console.log('[SonioxStreaming] Config sent');
+  234 | 
+  235 |                 // Flush buffer after config is sent
+  236 |                 while (this.buffer.length > 0) {
+  237 |                     const chunk = this.buffer.shift();
+  238 |                     if (chunk && this.ws?.readyState === WebSocket.OPEN) {
+  239 |                         this.ws.send(chunk);
+  240 |                     }
+  241 |                 }
+  242 |             } catch (err) {
+  243 |                 console.error('[SonioxStreaming] Failed to send config:', err);
+  244 |                 this.isConnecting = false;
+  245 |             }
+  246 | 
+  247 |             // Start keep-alive pings
+  248 |             this.startKeepAlive();
+  249 |         });
+  250 | 
+  251 |         this.ws.on('message', (data: WebSocket.Data) => {
+  252 |             try {
+  253 |                 const msg = JSON.parse(data.toString());
+  254 | 
+  255 |                 // Error from server
+  256 |                 if (msg.error_code) {
+  257 |                     console.error(`[SonioxStreaming] Server error: ${msg.error_code} - ${msg.error_message}`);
+  258 |                     this.emit('error', new Error(`Soniox: ${msg.error_code} - ${msg.error_message}`));
+  259 |                     return;
+  260 |                 }
+  261 | 
+  262 |                 // Parse tokens from response
+  263 |                 const tokens = msg.tokens;
+  264 |                 if (!tokens || !Array.isArray(tokens) || tokens.length === 0) return;
+  265 | 
+  266 |                 let currentFinalText = '';
+  267 |                 let nonFinalText = '';
+  268 | 
+  269 |                 for (const token of tokens) {
+  270 |                     if (!token.text) continue;
+  271 | 
+  272 |                     if (token.text === '<fin>') {
+  273 |                         console.log('[SonioxStreaming] Received <fin> manual finalization marker');
+  274 |                         continue;
+  275 |                     }
+  276 | 
+  277 |                     if (token.text === '<end>') {
+  278 |                         console.log('[SonioxStreaming] Received <end> endpoint detection marker');
+  279 |                         continue;
+  280 |                     }
+  281 | 
+  282 |                     if (token.is_final) {
+  283 |                         currentFinalText += token.text;
+  284 |                     } else {
+  285 |                         nonFinalText += token.text;
+  286 |                     }
+  287 |                 }
+  288 | 
+  289 |                 // 1. Emit final tokens immediately
+  290 |                 if (currentFinalText) {
+  291 |                     this.emit('transcript', {
+  292 |                         text: currentFinalText,
+  293 |                         isFinal: true,
+  294 |                         confidence: 1.0,
+  295 |                     });
+  296 |                 }
+  297 | 
+  298 |                 // 2. Emit non-final tokens as interim (live preview)
+  299 |                 if (nonFinalText) {
+  300 |                     this.emit('transcript', {
+  301 |                         text: nonFinalText,
+  302 |                         isFinal: false,
+  303 |                         confidence: 1.0,
+  304 |                     });
+  305 |                 }
+  306 | 
+  307 |                 // Session finished
+  308 |                 if (msg.finished) {
+  309 |                     console.log('[SonioxStreaming] Session finished');
+  310 |                     // We don't stop entirely, just clear WS so it can lazily reconnect on next audio
+  311 |                     if (this.ws) {
+  312 |                         this.ws.close();
+  313 |                         this.ws = null;
+  314 |                         this.configSent = false;
+  315 |                     }
+  316 |                 }
+  317 |             } catch (err) {
+  318 |                 console.error('[SonioxStreaming] Parse error:', err);
+  319 |             }
+  320 |         });
+  321 | 
+  322 |         this.ws.on('error', (err: Error) => {
+  323 |             console.error('[SonioxStreaming] WebSocket error:', err.message);
+  324 |             this.emit('error', err);
+  325 |         });
+  326 | 
+  327 |         this.ws.on('close', (code: number, reason: Buffer) => {
+  328 |             // Null out the ws reference immediately to prevent stale reuse
+  329 |             this.ws = null;
+  330 |             this.isConnecting = false;
+  331 |             this.configSent = false;
+  332 |             this.clearKeepAlive();
+  333 |             console.log(`[SonioxStreaming] Closed (code=${code}, reason=${reason.toString()})`);
+  334 | 
+  335 |             // Auto-reconnect on unexpected close
+  336 |             if (this.shouldReconnect && code !== 1000) {
+  337 |                 this.scheduleReconnect();
+  338 |             } else {
+  339 |                 // If not reconnecting, mark session as truly inactive
+  340 |                 this.isActive = false;
+  341 |             }
+  342 |         });
+  343 |     }
+  344 | 
+  345 |     // =========================================================================
+  346 |     // Reconnection
+  347 |     // =========================================================================
+  348 | 
+  349 |     private scheduleReconnect(): void {
+  350 |         if (!this.shouldReconnect) return;
+  351 | 
+  352 |         if (this.reconnectAttempts >= RECONNECT_MAX_ATTEMPTS) {
+  353 |             console.error(`[SonioxStreaming] Max reconnect attempts (${RECONNECT_MAX_ATTEMPTS}) reached — giving up`);
+  354 |             // Latch off the reconnect path so write()'s lazy-connect (line 159)
+  355 |             // cannot resurrect the storm on the next audio chunk. start() resets
+  356 |             // shouldReconnect=true so a user-triggered restart still works.
+  357 |             this.shouldReconnect = false;
+  358 |             this.emit('error', new Error('SonioxStreamingSTT: max reconnect attempts exceeded'));
+  359 |             return;
+  360 |         }
+  361 | 
+  362 |         const delay = Math.min(
+  363 |             RECONNECT_BASE_DELAY_MS * Math.pow(2, this.reconnectAttempts),
+  364 |             RECONNECT_MAX_DELAY_MS
+  365 |         );
+  366 |         this.reconnectAttempts++;
+  367 | 
+  368 |         console.log(`[SonioxStreaming] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts}/${RECONNECT_MAX_ATTEMPTS})...`);
+  369 | 
+  370 |         this.reconnectTimer = setTimeout(() => {
+  371 |             this.reconnectTimer = null;
+  372 |             if (this.shouldReconnect) {
+  373 |                 this.connect();
+  374 |             }
+  375 |         }, delay);
+  376 |     }
+  377 | 
+  378 |     // =========================================================================
+  379 |     // Keep-alive
+  380 |     // =========================================================================
+  381 | 
+  382 |     private startKeepAlive(): void {
+  383 |         this.clearKeepAlive();
+  384 |         this.keepAliveTimer = setInterval(() => {
+  385 |             if (this.ws?.readyState === WebSocket.OPEN) {
+  386 |                 try {
+  387 |                     this.ws.ping();
+  388 |                 } catch {
+  389 |                     // Ignore errors
+  390 |                 }
+  391 |             }
+  392 |         }, KEEPALIVE_INTERVAL_MS);
+  393 |     }
+  394 | 
+  395 |     private clearKeepAlive(): void {
+  396 |         if (this.keepAliveTimer) {
+  397 |             clearInterval(this.keepAliveTimer);
+  398 |             this.keepAliveTimer = null;
+  399 |         }
+  400 |     }
+  401 | 
+  402 |     private clearTimers(): void {
+  403 |         this.clearKeepAlive();
+  404 |         if (this.reconnectTimer) {
+  405 |             clearTimeout(this.reconnectTimer);
+  406 |             this.reconnectTimer = null;
+  407 |         }
+  408 |     }
+  409 | }
+
+===== FILE: electron/audio/SystemAudioCapture.ts | total lines: 200 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import { loadNativeModule } from './nativeModuleLoader';
+    3 | 
+    4 | // RustAudioCapture is the native Rust class (napi-rs) that captures system audio.
+    5 | // May be null if the .node binary isn't available — constructor logs an error in that case.
+    6 | const NativeModule: any = loadNativeModule();
+    7 | const { SystemAudioCapture: RustAudioCapture } = NativeModule || {};
+    8 | 
+    9 | export class SystemAudioCapture extends EventEmitter {
+   10 |     private isRecording: boolean = false;
+   11 |     private deviceId: string | null = null;
+   12 |     private detectedSampleRate: number = 48000;
+   13 |     private monitor: any = null;
+   14 |     private chunkCount: number = 0;
+   15 |     private sampleRatePollTimers: NodeJS.Timeout[] = [];
+   16 | 
+   17 |     constructor(deviceId?: string | null) {
+   18 |         super();
+   19 |         this.deviceId = deviceId || null;
+   20 |         if (!RustAudioCapture) {
+   21 |             console.error('[SystemAudioCapture] Rust class implementation not found.');
+   22 |         } else {
+   23 |             // LAZY INIT: Don't create native monitor here - it causes 1-second audio mute + quality drop
+   24 |             // The monitor will be created in start() when the meeting actually begins
+   25 |             console.log(`[SystemAudioCapture] Initialized (lazy). Device ID: ${this.deviceId || 'default'}`);
+   26 |         }
+   27 |     }
+   28 | 
+   29 |     public getSampleRate(): number {
+   30 |         if (this.monitor) {
+   31 |             // NAPI-RS V3 auto-converts Rust snake_case to camelCase
+   32 |             if (typeof this.monitor.getSampleRate === 'function') {
+   33 |                 const nativeRate = this.monitor.getSampleRate();
+   34 |                 if (nativeRate !== this.detectedSampleRate) {
+   35 |                     console.log(`[SystemAudioCapture] Real native rate: ${nativeRate}`);
+   36 |                     this.detectedSampleRate = nativeRate;
+   37 |                 }
+   38 |                 return nativeRate;
+   39 |             } else if (typeof this.monitor.get_sample_rate === 'function') {
+   40 |                 const nativeRate = this.monitor.get_sample_rate();
+   41 |                 if (nativeRate !== this.detectedSampleRate) {
+   42 |                     console.log(`[SystemAudioCapture] Real native rate: ${nativeRate}`);
+   43 |                     this.detectedSampleRate = nativeRate;
+   44 |                 }
+   45 |                 return nativeRate;
+   46 |             }
+   47 |         }
+   48 |         return this.detectedSampleRate;
+   49 |     }
+   50 | 
+   51 |     /**
+   52 |      * Start capturing audio
+   53 |      */
+   54 |     public start(): void {
+   55 |         if (this.isRecording) return;
+   56 | 
+   57 |         if (!RustAudioCapture) {
+   58 |             console.error('[SystemAudioCapture] Cannot start: Rust module missing');
+   59 |             return;
+   60 |         }
+   61 | 
+   62 |         // LAZY INIT: Create monitor here when meeting starts (not in constructor)
+   63 |         // This prevents the 1-second audio mute + quality drop at app launch
+   64 |         if (!this.monitor) {
+   65 |             console.log('[SystemAudioCapture] Creating native monitor (lazy init)...');
+   66 |             try {
+   67 |                 this.monitor = new RustAudioCapture(this.deviceId);
+   68 |             } catch (e) {
+   69 |                 console.error('[SystemAudioCapture] Failed to create native monitor:', e);
+   70 |                 this.emit('error', e);
+   71 |                 return;
+   72 |             }
+   73 |         }
+   74 | 
+   75 |         try {
+   76 |             console.log('[SystemAudioCapture] Starting native capture...');
+   77 |             this.chunkCount = 0;
+   78 | 
+   79 |             this.isRecording = true; // Set BEFORE start() to prevent re-entrant calls
+   80 | 
+   81 |             this.monitor.start((err: Error | null, chunk: Buffer) => {
+   82 |                 // napi v3 ThreadsafeFunction passes (err, arg) format
+   83 |                 if (err) {
+   84 |                     console.error('[SystemAudioCapture] Callback error:', err);
+   85 |                     this.isRecording = false; // Allow recovery via restart
+   86 |                     this.emit('error', err);
+   87 |                     return;
+   88 |                 }
+   89 |                 if (chunk && chunk.length > 0) {
+   90 |                     // POST-STOP GUARD: stop() defers the native monitor.stop() to
+   91 |                     // setImmediate, so during that brief window the Rust DSP thread
+   92 |                     // is still running and may invoke this callback. Drop chunks at
+   93 |                     // the JS boundary so STT.finalize() can see "end of audio" and
+   94 |                     // emit trailing finals deterministically.
+   95 |                     if (!this.isRecording) return;
+   96 |                     this.chunkCount++;
+   97 |                     if (this.chunkCount <= 3 || this.chunkCount % 500 === 0) {
+   98 |                         console.log(`[SystemAudioCapture] Chunk #${this.chunkCount}: ${chunk.length} bytes from Rust`);
+   99 |                     }
+  100 |                     // PERF: napi-rs already returns an owned Node Buffer from Rust's
+  101 |                     // Buffer::from(bytes). The previous `Buffer.from(chunk)` was a
+  102 |                     // redundant ~1.9KB copy per chunk × 50/sec = ~95KB/sec of GC pressure.
+  103 |                     // Downstream (googleSTT.write) does not mutate the buffer.
+  104 |                     this.emit('data', chunk);
+  105 |                 }
+  106 |             }, (err: Error | null, _ended: boolean) => {
+  107 |                 // Speech-ended callback from Rust SilenceSuppressor.
+  108 |                 // _ended is always `true` when fired (Rust only invokes on speech→silence transition).
+  109 |                 if (err) {
+  110 |                     console.error('[SystemAudioCapture] Speech ended callback error:', err);
+  111 |                     return;
+  112 |                 }
+  113 |                 this.emit('speech_ended');
+  114 |             });
+  115 | 
+  116 |             // getSampleRate MUST be called AFTER start() — background init updates
+  117 |             // the atomic once SCK/CoreAudio initialises (~5-7s). Reading before start()
+  118 |             // always returns the constructor default (48000), not the real hardware rate.
+  119 |             // Fetch real sample rate as soon as monitor starts
+  120 |             if (typeof this.monitor.getSampleRate === 'function' || typeof this.monitor.get_sample_rate === 'function') {
+  121 |                 const pollRate = () => {
+  122 |                     const rate = typeof this.monitor?.getSampleRate === 'function' 
+  123 |                         ? this.monitor.getSampleRate() 
+  124 |                         : this.monitor?.get_sample_rate?.();
+  125 |                     if (rate && rate !== this.detectedSampleRate) {
+  126 |                         this.detectedSampleRate = rate;
+  127 |                         console.log(`[SystemAudioCapture] Detected sample rate: ${rate}Hz`);
+  128 |                         this.emit('sample_rate_changed', rate);
+  129 |                     }
+  130 |                 };
+  131 |                 
+  132 |                 // Poll quickly initially, then once after SCK is likely fully initialized.
+  133 |                 // Store timer IDs so stop() can cancel them if called before they fire —
+  134 |                 // prevents a stale poll from reading a null or re-created monitor instance.
+  135 |                 this.sampleRatePollTimers.push(setTimeout(pollRate, 1000));
+  136 |                 this.sampleRatePollTimers.push(setTimeout(pollRate, 8000));
+  137 |             }
+  138 | 
+  139 |             this.emit('start');
+  140 |         } catch (error) {
+  141 |             console.error('[SystemAudioCapture] Failed to start:', error);
+  142 |             this.isRecording = false;
+  143 |             this.monitor = null; // Force recreation on next start() — device may have changed
+  144 |             this.emit('error', error);
+  145 |         }
+  146 |     }
+  147 | 
+  148 |     /**
+  149 |      * Stop capturing.
+  150 |      *
+  151 |      * PERF: The native `monitor.stop()` is a synchronous Rust call that waits for
+  152 |      * the DSP thread to join AND tears down platform audio handles (CoreAudio
+  153 |      * Tap / SCK / WASAPI). On Windows this can block 100–300ms. We flip
+  154 |      * `isRecording = false` synchronously so the rest of the JS world sees the
+  155 |      * stopped state immediately, then run the native stop on the next tick of
+  156 |      * the libuv event loop. The Electron main process returns to the IPC caller
+  157 |      * (renderer's "Stop" button) without waiting on the native teardown.
+  158 |      *
+  159 |      * Safety: once `isRecording = false`, no more `'data'` events will be wired
+  160 |      * (the JS-side guard short-circuits) and the native callback is a no-op
+  161 |      * after the Rust side flips its own atomic. So deferring the native stop is
+  162 |      * race-free with respect to this object's external contract.
+  163 |      */
+  164 |     public stop(): void {
+  165 |         if (!this.isRecording) return;
+  166 | 
+  167 |         // Cancel pending sample-rate polls before nulling the monitor to prevent
+  168 |         // stale timers from reading a null or re-created monitor on the next start().
+  169 |         for (const t of this.sampleRatePollTimers) clearTimeout(t);
+  170 |         this.sampleRatePollTimers = [];
+  171 | 
+  172 |         console.log('[SystemAudioCapture] Stopping capture (deferred native teardown)...');
+  173 |         this.isRecording = false;
+  174 |         const monitor = this.monitor;
+  175 |         // Defer the blocking native call. setImmediate runs after the current
+  176 |         // poll iteration completes, which is enough to release the Electron main
+  177 |         // thread back to the IPC caller before the native teardown begins.
+  178 |         setImmediate(() => {
+  179 |             try {
+  180 |                 monitor?.stop();
+  181 |             } catch (e) {
+  182 |                 console.error('[SystemAudioCapture] Error stopping (deferred):', e);
+  183 |             }
+  184 |         });
+  185 |         this.emit('stop');
+  186 |     }
+  187 | 
+  188 |     /**
+  189 |      * Permanently dispose this instance.
+  190 |      * Stops capture, removes all event listeners, and releases the native monitor.
+  191 |      * After destroy(), do not reuse this instance.
+  192 |      */
+  193 |     public destroy(): void {
+  194 |         this.stop();
+  195 |         // Clear listeners BEFORE nulling monitor. In-flight Rust callbacks (e.g., data
+  196 |         // or speech_ended delivered via napi scheduler) must not fire after disposal.
+  197 |         this.removeAllListeners();
+  198 |         this.monitor = null;
+  199 |     }
+  200 | }
+

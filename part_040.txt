@@ -1,0 +1,234 @@
+===== FILE: dist-electron/electron/llm/CodeSanityCheck.js | total lines: 88 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/CodeSanityCheck.ts
+   20 | var CodeSanityCheck_exports = {};
+   21 | __export(CodeSanityCheck_exports, {
+   22 |   checkAnswerForCodeBugs: () => checkAnswerForCodeBugs
+   23 | });
+   24 | module.exports = __toCommonJS(CodeSanityCheck_exports);
+   25 | var MAX_EXCERPT_LENGTH = 200;
+   26 | function truncate(line) {
+   27 |   if (line.length <= MAX_EXCERPT_LENGTH) return line;
+   28 |   return line.slice(0, MAX_EXCERPT_LENGTH - 1) + "\u2026";
+   29 | }
+   30 | function checkAnswerForCodeBugs(answer) {
+   31 |   if (!answer || typeof answer !== "string") return { ok: true, issues: [] };
+   32 |   const issues = [];
+   33 |   const fencedBlocks = extractFencedCodeBlocks(answer);
+   34 |   const tupleBugRe = /^\s*(?:const|let|var)?\s*(?:complement|diff|difference|remainder|needed|missing|gap|delta)\s*(?:=|:=)\s*([A-Za-z_$][\w$]*)\s*,\s*([A-Za-z_$][\w$]*)\s*;?\s*$/m;
+   35 |   for (const block of fencedBlocks) {
+   36 |     const match = block.content.match(tupleBugRe);
+   37 |     if (match) {
+   38 |       issues.push({
+   39 |         code: "subtraction_as_tuple",
+   40 |         label: "code block assigns a tuple where a subtraction is expected",
+   41 |         excerpt: truncate(match[0])
+   42 |       });
+   43 |     }
+   44 |   }
+   45 |   const assignInIfRe = /^\s*if\s*(?:\(\s*)?[A-Za-z_$][\w$.\[\]]*\s*=\s*[^=!<>]/m;
+   46 |   for (const block of fencedBlocks) {
+   47 |     const match = block.content.match(assignInIfRe);
+   48 |     if (match) {
+   49 |       const line = match[0];
+   50 |       if (!/===|!==|==/.test(line)) {
+   51 |         issues.push({
+   52 |           code: "assignment_in_conditional",
+   53 |           label: "conditional uses assignment (`=`) instead of equality (`==`/`===`)",
+   54 |           excerpt: truncate(line)
+   55 |         });
+   56 |       }
+   57 |     }
+   58 |   }
+   59 |   const narrationBugRe = /`?\s*[\w\d-]+\s*,\s*[\w\d-]+\s*=\s*[\w\d-]+\s*`?/;
+   60 |   const proseLines = answer.split(/\n+/);
+   61 |   for (const line of proseLines) {
+   62 |     if (!/calculat|comput|find|gives|see\s/i.test(line)) continue;
+   63 |     if (narrationBugRe.test(line)) {
+   64 |       if (/\s-\s/.test(line)) continue;
+   65 |       issues.push({
+   66 |         code: "narration_subtraction_as_tuple",
+   67 |         label: 'dry-run narration writes "X, Y = Z" where "X - Y = Z" was intended',
+   68 |         excerpt: truncate(line.trim())
+   69 |       });
+   70 |       break;
+   71 |     }
+   72 |   }
+   73 |   return { ok: issues.length === 0, issues };
+   74 | }
+   75 | function extractFencedCodeBlocks(text) {
+   76 |   const blocks = [];
+   77 |   const re = /```([A-Za-z0-9_+-]*)\s*\n([\s\S]*?)\n```/g;
+   78 |   let m;
+   79 |   while (m = re.exec(text)) {
+   80 |     blocks.push({ lang: m[1] || "", content: m[2] });
+   81 |   }
+   82 |   return blocks;
+   83 | }
+   84 | // Annotate the CommonJS export names for ESM import in node:
+   85 | 0 && (module.exports = {
+   86 |   checkAnswerForCodeBugs
+   87 | });
+   88 | //# sourceMappingURL=CodeSanityCheck.js.map
+
+===== FILE: dist-electron/electron/llm/ConversationSummarizer.js | total lines: 142 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/llm/ConversationSummarizer.ts
+   20 | var ConversationSummarizer_exports = {};
+   21 | __export(ConversationSummarizer_exports, {
+   22 |   compressConversation: () => compressConversation,
+   23 |   formatSummaryAsBlock: () => formatSummaryAsBlock
+   24 | });
+   25 | module.exports = __toCommonJS(ConversationSummarizer_exports);
+   26 | function compressConversation(turns, compressCount = 20) {
+   27 |   const toCompress = turns.slice(0, compressCount);
+   28 |   const remaining = turns.slice(compressCount);
+   29 |   if (toCompress.length === 0) {
+   30 |     return {
+   31 |       compressed: { turnsCovered: "0", keyDecisions: [], importantFacts: [], sentimentTone: "unknown", topicsDiscussed: [], actionItems: [], questionsAsked: [], summaryText: "No prior turns." },
+   32 |       remaining
+   33 |     };
+   34 |   }
+   35 |   const firstTurn = toCompress[0];
+   36 |   const lastTurn = toCompress[toCompress.length - 1];
+   37 |   const decisionPatterns = /(?:decided|agreed|will|should|must|going to|we're (?:going to|doing)|let's (?:go with|do|use)|final decision|commit to)/i;
+   38 |   const decisions = toCompress.filter((t) => decisionPatterns.test(t.text)).map((t) => t.text.slice(0, 120));
+   39 |   const factPatterns = /(?:it('s| is) a |the (?:number|total|average|cost|price|size|scale) of|we have|there are|i('ve| have) been|we built|we launched|was (?:built|launched|deployed))/i;
+   40 |   const facts = toCompress.filter((t) => factPatterns.test(t.text)).map((t) => t.text.slice(0, 120));
+   41 |   const topicWords = {};
+   42 |   for (const t of toCompress) {
+   43 |     const words = t.text.match(/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*\b/g) || [];
+   44 |     for (const w of words) {
+   45 |       if (w.length > 3) topicWords[w] = (topicWords[w] || 0) + 1;
+   46 |     }
+   47 |   }
+   48 |   const topics = Object.entries(topicWords).filter(([, count]) => count >= 1).sort((a, b) => b[1] - a[1]).slice(0, 8).map(([word]) => word);
+   49 |   const questionPattern = /\?(?:\s*$|\s+[A-Z])/;
+   50 |   const questions = toCompress.filter((t) => questionPattern.test(t.text)).map((t) => t.text.slice(0, 150));
+   51 |   const toneWords = {
+   52 |     positive: /\b(great|excellent|good|love|perfect|awesome|amazing|fantastic)\b/i,
+   53 |     negative: /\b(bad|wrong|broken|failed|issue|problem|blocker|concern|risk)\b/i,
+   54 |     tense: /\b(disagree|conflict|pushback|hesitate|reluctant|worried|concerned)\b/i,
+   55 |     collaborative: /\b(agree|let('s| us)|sounds good|sounds great|perfect|on the same|consensus)\b/i,
+   56 |     informative: /\b(explained|described|showed|demonstrated|shared|presented|walked through)\b/i
+   57 |   };
+   58 |   const toneCounts = { positive: 0, negative: 0, tense: 0, collaborative: 0, informative: 0 };
+   59 |   for (const t of toCompress) {
+   60 |     for (const [tone, re] of Object.entries(toneWords)) {
+   61 |       if (re.test(t.text)) toneCounts[tone]++;
+   62 |     }
+   63 |   }
+   64 |   const dominantTone = Object.entries(toneCounts).sort((a, b) => b[1] - a[1])[0]?.[0] ?? "neutral";
+   65 |   const totalText = toCompress.map((t) => t.text).join(" ");
+   66 |   const summaryText = summarizeNarrative(toCompress.map((t) => t.text));
+   67 |   return {
+   68 |     compressed: {
+   69 |       turnsCovered: `1-${toCompress.length}`,
+   70 |       keyDecisions: [...new Set(decisions)].slice(0, 6),
+   71 |       importantFacts: [...new Set(facts)].slice(0, 8),
+   72 |       sentimentTone: dominantTone,
+   73 |       topicsDiscussed: topics,
+   74 |       actionItems: extractActionItems(toCompress),
+   75 |       questionsAsked: [...new Set(questions)].slice(0, 5),
+   76 |       summaryText
+   77 |     },
+   78 |     remaining
+   79 |   };
+   80 | }
+   81 | function summarizeNarrative(turnTexts) {
+   82 |   if (turnTexts.length === 0) return "No prior conversation.";
+   83 |   const first = turnTexts[0]?.slice(0, 200) || "";
+   84 |   const last = turnTexts[turnTexts.length - 1]?.slice(0, 200) || "";
+   85 |   const mid = turnTexts.slice(1, -1);
+   86 |   const topicCount = new Set(turnTexts.map((t) => t.match(/\b\w+\b/g)?.[0]).filter(Boolean)).size;
+   87 |   const tone = topicCount > 10 ? "comprehensive" : topicCount > 5 ? "focused" : "brief";
+   88 |   return `${tone.charAt(0).toUpperCase() + tone.slice(1)} discussion covering ${topicCount} topics. Started with: ${first.slice(0, 100)}\u2026 Ended with: ${last.slice(0, 100)}\u2026`;
+   89 | }
+   90 | function escapeXmlText(value) {
+   91 |   return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
+   92 | }
+   93 | function extractActionItems(turns) {
+   94 |   const patterns = [
+   95 |     /\b(\w+(?:\s+\w+){0,3})\s+(?:to|will|should|must)\s+(.+?)(?:\s+(?:by|before|after)\s+(.+?))?[.!?]?$/im,
+   96 |     /📋\s*(.+)/,
+   97 |     /ACTION:\s*(.+)/
+   98 |   ];
+   99 |   const items = [];
+  100 |   for (const t of turns) {
+  101 |     for (const p of patterns) {
+  102 |       const m = t.text.match(p);
+  103 |       if (m) items.push(m[1] || m[0]);
+  104 |     }
+  105 |   }
+  106 |   return [...new Set(items)].slice(0, 5);
+  107 | }
+  108 | function formatSummaryAsBlock(summary) {
+  109 |   const lines = ["<conversation_history_summary>"];
+  110 |   lines.push(`  <turns>${escapeXmlText(summary.turnsCovered)}</turns>`);
+  111 |   lines.push(`  <tone>${escapeXmlText(summary.sentimentTone)}</tone>`);
+  112 |   lines.push(`  <topics>${escapeXmlText(summary.topicsDiscussed.join(", "))}</topics>`);
+  113 |   if (summary.keyDecisions.length > 0) {
+  114 |     lines.push("  <decisions>");
+  115 |     for (const d of summary.keyDecisions) lines.push(`    <decision>${escapeXmlText(d)}</decision>`);
+  116 |     lines.push("  </decisions>");
+  117 |   }
+  118 |   if (summary.importantFacts.length > 0) {
+  119 |     lines.push("  <key_facts>");
+  120 |     for (const f of summary.importantFacts) lines.push(`    <fact>${escapeXmlText(f)}</fact>`);
+  121 |     lines.push("  </key_facts>");
+  122 |   }
+  123 |   if (summary.actionItems.length > 0) {
+  124 |     lines.push("  <action_items>");
+  125 |     for (const a of summary.actionItems) lines.push(`    <item>${escapeXmlText(a)}</item>`);
+  126 |     lines.push("  </action_items>");
+  127 |   }
+  128 |   if (summary.questionsAsked.length > 0) {
+  129 |     lines.push("  <open_questions>");
+  130 |     for (const q of summary.questionsAsked) lines.push(`    <question>${escapeXmlText(q)}</question>`);
+  131 |     lines.push("  </open_questions>");
+  132 |   }
+  133 |   lines.push(`  <narrative>${escapeXmlText(summary.summaryText)}</narrative>`);
+  134 |   lines.push("</conversation_history_summary>");
+  135 |   return lines.join("\n");
+  136 | }
+  137 | // Annotate the CommonJS export names for ESM import in node:
+  138 | 0 && (module.exports = {
+  139 |   compressConversation,
+  140 |   formatSummaryAsBlock
+  141 | });
+  142 | //# sourceMappingURL=ConversationSummarizer.js.map
+

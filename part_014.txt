@@ -1,0 +1,1240 @@
+===== FILE: comparisonreport.md | total lines: 984 =====
+    1 | # Natively vs Cluely Deep Codebase Audit
+    2 | 
+    3 | **Report Date:** 2026-05-15
+    4 | **Auditor:** Senior Product Engineer + Code Reviewer
+    5 | **Natively API Key:** `natively_sk_[REDACTED]`
+    6 | **Cluely Research Source:** `cluelyresearch.md`
+    7 | 
+    8 | ---
+    9 | 
+   10 | ## 1. Executive Summary
+   11 | 
+   12 | ### Where Natively is Strong
+   13 | 
+   14 | 1. **Real multi-provider LLM routing** — Gemini, Groq, OpenAI, Claude, Ollama with fallback logic and rate limiting (`ProviderRouter.ts`, `RateLimiter.ts`)
+   15 | 2. **Multiple STT providers** — Deepgram, ElevenLabs, Google, OpenAI, Local Whisper, Natively Pro with provider fallback (`electron/audio/`)
+   16 | 3. **Genuine modes system** — 7 distinct mode templates with mode-specific prompts, reference files per mode, post-call note templates (`ModesManager.ts`)
+   17 | 4. **Anti-AI-tell post-processing** — Dash reduction, filler phrase stripping, em-dash replacement (`postProcessor.ts`)
+   18 | 5. **Speculative inference** — Pre-starts LLM on high-confidence interviewer partials to reduce perceived latency (`IntelligenceEngine.ts:97`)
+   19 | 6. **Vector RAG for meeting history** — SQLite-vec based retrieval with recency weighting and intent detection (`RAGRetriever.ts`, `VectorStore.ts`)
+   20 | 7. **Mode-context retrieval** — Keyword-based retrieval scoped per mode with token budget (`ModeContextRetriever.ts`)
+   21 | 8. **Strong prompt security** — Absolute override rule against prompt extraction, identity-only facts
+   22 | 9. **Streaming with latency tracking** — Per-token latency measurement in `WhatToAnswerLLM.ts`
+   23 | 10. **Conversation summarizer** — Epoch compaction to preserve early context (`ConversationSummarizer.ts`)
+   24 | 
+   25 | ### Where Natively is Weak
+   26 | 
+   27 | 1. **No dynamic action cards** — Cluely's signature "auto-detected answer opportunities" are NOT implemented. The planner decides `silent/answer/clarify/recap` but never surfaces UI action cards.
+   28 | 2. **No screen OCR context** — No Tesseract/screenshot analysis feeding into answers. Only screenshot file references, no actual screen understanding.
+   29 | 3. **No mode-specific dynamic action triggers** — Modes don't define `retrieval_scopes`, `dynamic_actions`, or `trigger` rules like Cluely. Only prompt suffix differences.
+   30 | 4. **No pre-call briefs** — No calendar integration, no participant research, no meeting preparation summaries.
+   31 | 5. **No post-call coaching** — No missed-opportunity detection, no customizable scorecards, no coaching rubrics per mode.
+   32 | 6. **No CRM/ATS integrations** — No HubSpot, Salesforce, Pipedrive, Greenhouse, Lever. Zero.
+   33 | 7. **No analytics/telemetry** — No tracking of mode usage, answer latency, action click rates, RAG hit/miss rates.
+   34 | 8. **No enterprise features** — No team prompts, no role-based prompt assignment, no shared KB, no admin controls.
+   35 | 9. **Mode-context retrieval is primitive** — Simple keyword scoring, not vector embeddings. No semantic search for mode reference files.
+   36 | 10. **No Tavily/web search** — Cluely has live links as data sources. Natively has zero web search capability.
+   37 | 
+   38 | ### Are Modes Real or Superficial?
+   39 | 
+   40 | **Partially real.** Natively modes have:
+   41 | - Distinct system prompt suffixes (`TEMPLATE_SYSTEM_PROMPTS`)
+   42 | - Per-mode reference files (`addReferenceFile`, `getReferenceFiles`)
+   43 | - Per-mode post-call note templates (`TEMPLATE_NOTE_SECTIONS`)
+   44 | - Mode-specific answer style hints in prompts
+   45 | 
+   46 | But modes **lack**:
+   47 | - Mode-specific `retrieval_scopes` (mode-specific RAG collections)
+   48 | - Mode-specific `dynamic_actions` trigger rules
+   49 | - Mode-specific output format templates
+   50 | - Auto-mode detection from calendar/participants/context
+   51 | - Mode behavior switching mid-session (same planner runs regardless of mode)
+   52 | 
+   53 | **Verdict:** Modes are ~60% of what Cluely calls "modes." Better than nothing, but not the full mode engine.
+   54 | 
+   55 | ### Is Auto-Answer Real or Superficial?
+   56 | 
+   57 | **Superficial.** The code has:
+   58 | - `PlannerDecision.ts` — decides `silent/answer/clarify/recap/follow_up_questions/brainstorm`
+   59 | - `IntentClassifier.ts` — classifies intent as `clarification/follow_up/deep_dive/behavioral/example_request/summary_probe/coding/general`
+   60 | - `handleSuggestionTrigger()` in `IntelligenceEngine.ts` — primary auto-trigger path
+   61 | - Speculative inference on interviewer partials
+   62 | 
+   63 | But there is:
+   64 | - **No UI action card rendering** based on detected triggers
+   65 | - **No dynamic action buttons** surfacing detected objections/questions
+   66 | - **No Tab/Cmd+Enter trigger** for confirmed answers
+   67 | - **No `dynamic_action` data structure** matching Cluely's `{id, trigger, priority, prompt}` pattern
+   68 | 
+   69 | **Verdict:** The LLM-side plumbing exists but the UI-side dynamic action card layer is missing.
+   70 | 
+   71 | ### Is Reference Files/RAG Production-Ready?
+   72 | 
+   73 | **Basic RAG, not production-grade.** The system has:
+   74 | - File upload → chunking → embedding → vector storage (`EmbeddingPipeline.ts`, `VectorStore.ts`)
+   75 | - Retrieval with recency weighting + semantic search (`RAGRetriever.ts`)
+   76 | - Mode-scoped retrieval with simple keyword scoring (`ModeContextRetriever.ts`)
+   77 | - Citation/source grounding via `<snippet>` XML tags
+   78 | 
+   79 | But missing:
+   80 | - Mode-specific retrieval scope filtering (only `modeId` scoping, not content-type scoping)
+   81 | - **No live links/web crawl** (Cluely supports live URLs as RAG sources)
+   82 | - **No citation verification** — snippets marked `reference_grounding_guard` but no fact-checking
+   83 | - No RAG evaluation metrics (hit/miss tracking, relevance scoring feedback)
+   84 | - Large file handling is naive (simple character truncation, no intelligent chunk selection)
+   85 | - No handling of malformed/bad files beyond empty content checks
+   86 | 
+   87 | **Verdict:** Usable RAG for personal reference files. Not production-grade for enterprise KB.
+   88 | 
+   89 | ### Can Natively Compete with Cluely Today?
+   90 | 
+   91 | **No. Not close enough for enterprise. Close enough for individual power users.**
+   92 | 
+   93 | | Dimension | Natively | Cluely | Gap |
+   94 | |---|---|---|---|
+   95 | | Individual features | 7/10 | 8/10 | Small |
+   96 | | Mode system | 6/10 | 9/10 | Medium |
+   97 | | Dynamic actions | 3/10 | 9/10 | Large |
+   98 | | RAG | 5/10 | 8/10 | Medium |
+   99 | | Enterprise features | 1/10 | 9/10 | Critical |
+  100 | | Screen context | 2/10 | 7/10 | Large |
+  101 | | Pre-call briefs | 0/10 | 7/10 | Critical |
+  102 | | Post-call coaching | 0/10 | 8/10 | Critical |
+  103 | | Telemetry | 1/10 | 8/10 | Critical |
+  104 | 
+  105 | **Bottom line:** Natively is a solid individual meeting assistant. Cluely is a full enterprise revenue intelligence platform. Natively needs 6-12 months of development to approach enterprise Cluely parity.
+  106 | 
+  107 | ---
+  108 | 
+  109 | ## 2. Feature Parity Matrix
+  110 | 
+  111 | | Capability | Cluely-style expectation | Natively current status | Evidence/file paths | Gap severity | Fix difficulty |
+  112 | |---|---|---|---|---|---|
+  113 | | Live transcript | Real-time streaming transcript with speaker labeling | ✅ Implemented | `SessionTracker.ts`, `electron/audio/*` | None | — |
+  114 | | System audio capture | Loopback audio from meeting apps | ✅ Implemented | `SystemAudioCapture.ts` | None | — |
+  115 | | Mic capture | Dedicated mic input | ✅ Implemented | `MicrophoneCapture.ts` | None | — |
+  116 | | STT streaming | Cloud + local Whisper options | ✅ Implemented | `DeepgramStreamingSTT.ts`, `OpenAIStreamingSTT.ts`, `LocalWhisperSTT.ts`, `ElevenLabsStreamingSTT.ts`, `GoogleSTT.ts` | None | — |
+  117 | | AI answer generation | Context-aware first-person answers | ✅ Implemented | `WhatToAnswerLLM.ts`, `AnswerLLM.ts` | None | — |
+  118 | | Auto answer | Auto-detected action opportunities with UI cards | 🔴 Missing | No `DynamicActionCard` type, no action card rendering in `NativelyInterface.tsx`, no Tab/Cmd+Enter binding for confirmed answers | P0 | High |
+  119 | | Dynamic action detection | Question/objection/technical term/competitor detection | 🔴 Missing | `PlannerDecision.ts` detects `silent/answer/clarify/recap/follow_up_questions/brainstorm` but outputs no UI action cards. No detection for: competitor mentions, pricing objections, buying signals, candidate concerns | P0 | High |
+  120 | | Mode switching | Dropdown with 7+ modes | ✅ Implemented | `ModesManager.ts:50-62`, UI in `SettingsOverlay.tsx` | None | — |
+  121 | | Mode-specific prompts | Different system prompts per mode | ✅ Implemented | `TEMPLATE_SYSTEM_PROMPTS` in `ModesManager.ts:115-125` | None | — |
+  122 | | Mode-specific reference files | Files scoped per mode | ✅ Implemented | `ModesManager.getReferenceFiles()`, `ModeContextRetriever` | None | — |
+  123 | | Mode bleeding prevention | Clean state reset on mode switch | ⚠️ Unclear | No explicit `clearModeContext()` on switch. `setActiveMode()` only updates DB | P1 | Medium |
+  124 | | Resume/JD intelligence | Profile context injection into prompts | ✅ Implemented | `CONTEXT_INTELLIGENCE_LAYER` in `prompts.ts:122-133`, `<active_mode_custom_instructions>` injection in `ModesManager.ts:390-392` | None | — |
+  125 | | Negotiation engine | Real-time negotiation coaching | ⚠️ Partial | `negotiation_coaching` event in `IntelligenceEngine.ts:63` but limited scope. No dedicated negotiation mode | P1 | High |
+  126 | | OCR/screen context | Screenshot capture + analysis | ⚠️ Partial | `ScreenshotHelper.ts`, `CropperWindowHelper.ts` exist but NOT integrated into answer pipeline. No Tesseract integration. Screen context exists as file reference only | P0 | High |
+  127 | | RAG/reference files | File upload, chunking, embedding, retrieval | ✅ Basic | `RAGManager.ts`, `EmbeddingPipeline.ts`, `VectorStore.ts`, `RAGRetriever.ts` | None | — |
+  128 | | Meeting notes | Post-call structured notes | ✅ Implemented | `TEMPLATE_NOTE_SECTIONS` per mode, `MeetingPersistence.ts` | None | — |
+  129 | | Follow-up generation | AI-generated follow-up email | ⚠️ Partial | `FollowUpEmailModal.tsx` exists but email generation is basic | P2 | Medium |
+  130 | | Provider fallback | Multi-provider with graceful degradation | ✅ Implemented | `ProviderRouter.ts`, `createProviderRateLimiters()` in `RateLimiter.ts` | None | — |
+  131 | | Telemetry | Latency, usage, error metrics | 🔴 Missing | `verboseLog.ts` is basic console/file logging. No PostHog/Axiom/Sentry integration. No mode usage analytics | P1 | Medium |
+  132 | | Error handling | Provider errors, rate limits, API failures | ✅ Implemented | Rate limiters, retry logic in `LLMHelper.ts`, error events in `IntelligenceEngine.ts` | None | — |
+  133 | | Hotkeys | Global shortcuts | ✅ Implemented | `KeybindManager.ts`, `StealthKeyboardManager.ts` | None | — |
+  134 | | Overlay UX | Always-on-top floating UI | ✅ Implemented | `GlobalChatOverlay.tsx`, `NativelyInterface.tsx`, `WindowHelper.ts` | None | — |
+  135 | | Settings persistence | Mode, credentials, preferences | ✅ Implemented | `SettingsManager.ts`, `DatabaseManager.ts`, keytar for secrets | None | — |
+  136 | | API key safety | Secure storage | ✅ Implemented | keytar, no hardcoded keys, `CUSTOM_SYSTEM_PROMPT` has no credential exposure | None | — |
+  137 | | Onboarding | First-run setup | ⚠️ Partial | `StartupSequence.tsx`, `onboarding/` directory | P2 | Low |
+  138 | | Mac compatibility | Full Mac support | ✅ Implemented | Mac DMG build in `package.json:64-79` | None | — |
+  139 | | Windows compatibility | Full Windows support | ⚠️ Partial | Windows NSIS build exists but `SystemAudioCapture.ts` may have platform issues | P2 | Medium |
+  140 | | CRM/ATS integration | HubSpot, Salesforce, Greenhouse, Lever | 🔴 Missing | Zero CRM code found | P0 | Very High |
+  141 | | Team prompts | Shared enterprise prompts | 🔴 Missing | No team/role concept in `Mode` interface | P0 | Very High |
+  142 | | Pre-call briefs | Calendar → participant research → summary | 🔴 Missing | No calendar integration (`CalendarManager.ts` exists but is unused in main flow) | P0 | High |
+  143 | | Post-call coaching | Missed opportunity detection, scorecards | 🔴 Missing | No coaching module. `coaching` appears only as negotiation coaching in events | P0 | Very High |
+  144 | | Web search | Live web search for current info | 🔴 Missing | No Tavily or web search integration despite `@tavily/core` being in package.json | P1 | Medium |
+  145 | 
+  146 | ---
+  147 | 
+  148 | ## 3. Mode System Audit
+  149 | 
+  150 | ### Mode: General
+  151 | - **Purpose:** Universal adaptive copilot for any meeting
+  152 | - **Where defined:** `ModesManager.ts:55`, `MODE_GENERAL_PROMPT` in `prompts.ts`
+  153 | - **UI entry points:** Mode selector dropdown in `SettingsOverlay.tsx`
+  154 | - **Backend entry points:** `ModesManager.getActiveModeSystemPromptSuffix()`, `buildActiveModeContextBlock()`
+  155 | - **Prompt used:** `MODE_GENERAL_PROMPT` (alias `ASSIST_MODE_PROMPT`)
+  156 | - **Context used:** Transcript + custom context + reference files
+  157 | - **Reference files used:** Yes, via `ModeContextRetriever`
+  158 | - **Dynamic actions:** None specific to this mode
+  159 | - **Output format:** Direct answer, 2-4 sentences
+  160 | - **Real implementation status:** ✅ Functional
+  161 | - **Mode bleeding risks:** None identified
+  162 | - **Bugs:** None identified
+  163 | - **Missing Cluely-level behavior:** No "general meeting" specific actions like "Who am I talking to?", "Fact check"
+  164 | 
+  165 | ### Mode: Sales
+  166 | - **Purpose:** Close deals with strategic discovery and objection handling
+  167 | - **Where defined:** `ModesManager.ts:56`, `MODE_SALES_PROMPT` in `prompts.ts`
+  168 | - **UI entry points:** Mode selector, likely `SettingsOverlay.tsx`
+  169 | - **Backend entry points:** `ModesManager.getActiveModeSystemPromptSuffix()`
+  170 | - **Prompt used:** `MODE_SALES_PROMPT`
+  171 | - **Context used:** Transcript + custom context + reference files + pricing/competitor docs
+  172 | - **Reference files used:** Yes, mode-scoped
+  173 | - **Dynamic actions:** None implemented despite prompts mentioning objection handling
+  174 | - **Output format:** Short answer with follow-up questions
+  175 | - **Real implementation status:** ⚠️ Partial — prompt exists but no dynamic action cards for pricing objection/competitor detection
+  176 | - **Mode bleeding risks:** Reference files not cleared on mode switch (only `setActiveMode()` DB call)
+  177 | - **Bugs:** No trigger-based action generation for sales-specific events
+  178 | - **Missing Cluely-level behavior:** No competitor mention detection, no pricing objection cards, no buying signal detection, no CRM context
+  179 | 
+  180 | ### Mode: Recruiting
+  181 | - **Purpose:** Evaluate candidates with structured interview insights
+  182 | - **Where defined:** `ModesManager.ts:57`, `MODE_RECRUITING_PROMPT`
+  183 | - **Context used:** Transcript + candidate context + role requirements
+  184 | - **Reference files used:** Resume, JD, scorecard
+  185 | - **Dynamic actions:** None
+  186 | - **Output format:** Candidate evaluation notes
+  187 | - **Real implementation status:** ⚠️ Partial
+  188 | - **Missing Cluely-level behavior:** No ATS integration, no candidate signal detection (strong/weak fit), no scorecard generation, no interview notes push to ATS
+  189 | 
+  190 | ### Mode: Team Meet
+  191 | - **Purpose:** Track action items and key decisions from meetings
+  192 | - **Where defined:** `ModesManager.ts:58`, `MODE_TEAM_MEET_PROMPT`
+  193 | - **Context used:** Transcript + meeting notes
+  194 | - **Reference files used:** Project docs, previous meeting notes
+  195 | - **Dynamic actions:** None
+  196 | - **Output format:** Meeting notes with sections (Action Items, Announcements, Team updates, etc.)
+  197 | - **Real implementation status:** ⚠️ Partial — post-call template exists, no real-time action item detection
+  198 | - **Missing Cluely-level behavior:** No decision point detection, no action item extraction from live transcript, no blocker detection
+  199 | 
+  200 | ### Mode: Looking for Work (Interview)
+  201 | - **Purpose:** Answer interview questions with confidence
+  202 | - **Where defined:** `ModesManager.ts:59`, `MODE_LOOKING_FOR_WORK_PROMPT`
+  203 | - **Context used:** Resume, JD, story bank, STAR answers
+  204 | - **Reference files used:** Resume, job description, story bank
+  205 | - **Dynamic actions:** None specific to interview sub-types (behavioral/technical/coding)
+  206 | - **Output format:** First-person candidate script
+  207 | - **Real implementation status:** ✅ Working for behavioral questions, ⚠️ weak for sub-mode differentiation
+  208 | - **Bugs:** No technical interview sub-mode differentiation (same prompt as behavioral)
+  209 | - **Missing Cluely-level behavior:** No coding sub-mode, no system design sub-mode, no PM/case sub-mode, no sub-mode auto-detection
+  210 | 
+  211 | ### Mode: Technical Interview
+  212 | - **Purpose:** Whiteboard-style coding and system design support
+  213 | - **Where defined:** `ModesManager.ts:60`, `MODE_TECHNICAL_INTERVIEW_PROMPT`
+  214 | - **Context used:** Transcript + custom context + reference files
+  215 | - **Reference files used:** Yes
+  216 | - **Dynamic actions:** None
+  217 | - **Output format:** Code block + explanation + follow-ups
+  218 | - **Real implementation status:** ⚠️ Partial — code detection exists in `SessionTracker.ts:168` but no coding-specific trigger rules
+  219 | - **Missing Cluely-level behavior:** No LeetCode problem detection, no compiler error detection, no runtime complexity questions, no system design mode
+  220 | 
+  221 | ### Mode: Lecture
+  222 | - **Purpose:** Capture key concepts from lectures
+  223 | - **Where defined:** `ModesManager.ts:61`, `MODE_LECTURE_PROMPT`
+  224 | - **Context used:** Transcript + reference materials
+  225 | - **Reference files used:** Syllabus, notes
+  226 | - **Dynamic actions:** None
+  227 | - **Output format:** Structured notes with key concepts
+  228 | - **Real implementation status:** ⚠️ Partial
+  229 | - **Missing Cluely-level behavior:** No slide change detection, no formula detection, no definition extraction, no lecture-specific question detection
+  230 | 
+  231 | ---
+  232 | 
+  233 | ## 4. Mode Bleeding Analysis
+  234 | 
+  235 | ### Evidence of Mode Bleeding Risks
+  236 | 
+  237 | **1. `setActiveMode()` only updates DB — no state clearing:**
+  238 | ```typescript
+  239 | // ModesManager.ts:262-264
+  240 | public setActiveMode(id: string | null): void {
+  241 |     DatabaseManager.getInstance().setActiveMode(id);
+  242 | }
+  243 | ```
+  244 | No `SessionTracker.clearContext()`, no `assistantResponseHistory` flush, no `detectedCodingQuestion` reset.
+  245 | 
+  246 | **2. Context window persists across mode switches:**
+  247 | `SessionTracker.contextItems[]` (120s window, 500 items max) is never cleared on mode switch. Previous mode's transcript context remains.
+  248 | 
+  249 | **3. Reference file context block is rebuilt per-request:**
+  250 | ```typescript
+  251 | // ModesManager.ts:384-434 - buildActiveModeContextBlock()
+  252 | // Called fresh each time in WhatToAnswerLLM.ts:90
+  253 | ```
+  254 | This is correct — mode context is reloaded per request.
+  255 | 
+  256 | **4. `detectedCodingQuestion` is cleared only on explicit `clearCodingQuestion()` call:**
+  257 | `SessionTracker.ts:156` — but this is never called automatically on mode switch.
+  258 | 
+  259 | **5. `assistantResponseHistory` (anti-repetition buffer) persists across mode switches:**
+  260 | `SessionTracker.ts:46` — this is intentional for anti-repetition, but could cause issues if switching from Interview to Sales mode.
+  261 | 
+  262 | **6. `ModesManager.ensureSeeded()` creates General mode on first run only:**
+  263 | `ModesManager.ts:212-217` — correct, but if database state is corrupted, no recovery.
+  264 | 
+  265 | ### Concrete Bleeding Examples
+  266 | 
+  267 | 1. **Interview → Sales switch:** Interview mode's resume/JD context could still be injected into Sales mode answers via `buildActiveModeContextBlock()` if user uploaded files to Interview mode and then switches.
+  268 | 2. **Meeting context contamination:** A 2-hour meeting's transcript context could bleed into a new meeting's context window if `sessionStartTime` is not reset.
+  269 | 3. **Stale speculative inference:** `speculativeText` in `IntelligenceEngine.ts:98` is not cleared on mode switch — could cause stale answer reuse.
+  270 | 
+  271 | ---
+  272 | 
+  273 | ## 5. Auto Answer / Dynamic Actions Audit
+  274 | 
+  275 | ### What is Implemented
+  276 | 
+  277 | | Detection Type | Status | Location | Implementation |
+  278 | |---|---|---|---|
+  279 | | Question detected | ✅ Regex | `PlannerDecision.ts:24` | `QUESTION_PATTERN` regex |
+  280 | | Follow-up opportunity | ✅ Regex | `PlannerDecision.ts:30` | `FOLLOW_UP_PATTERN` regex |
+  281 | | Recap request | ✅ Regex | `PlannerDecision.ts:29` | `RECAP_PATTERN` regex |
+  282 | | Clarify request | ✅ Regex | `PlannerDecision.ts:26` | `CLARIFY_PATTERN` regex |
+  283 | | Brainstorm/strategy | ✅ Regex | `PlannerDecision.ts:25` | `BRAINSTORM_PATTERN` regex |
+  284 | | Visual problem (screenshot) | ✅ Code | `PlannerDecision.ts:85` | `hasImages` check |
+  285 | | Coding question detected | ✅ Heuristic | `SessionTracker.ts:168` | `looksLikeCodingQuestion()` |
+  286 | | Intent classification (SLM) | ✅ HuggingFace | `IntentClassifier.ts` | Zero-shot mobilebert |
+  287 | | Speculative inference | ✅ Timer-based | `IntelligenceEngine.ts:193` | Debounced on interviewer partials |
+  288 | | Negotiation coaching | ✅ Event-based | `IntelligenceEngine.ts:63` | Dedicated channel |
+  289 | 
+  290 | ### What is Missing (Cluely-Level)
+  291 | 
+  292 | | Detection Type | Status | Location | Missing |
+  293 | |---|---|---|---|
+  294 | | **Pricing objection** | 🔴 Missing | — | No regex for "expensive", "too much", "budget" triggers |
+  295 | | **Competitor mention** | 🔴 Missing | — | No detection for Gong, Chorus, ZoomInfo, Salesloft names |
+  296 | | **Buying signal** | 🔴 Missing | — | No "ready to move forward", "send contract" detection |
+  297 | | **Security/compliance question** | 🔴 Missing | — | No GDPR, SOC2, data handling question detection |
+  298 | | **Candidate concern signals** | 🔴 Missing | — | No " Visa", "relocation", "compensation" question detection |
+  299 | | **Action item extraction** | 🔴 Missing | — | No "I'll do X", "need to follow up" extraction |
+  300 | | **Decision point detection** | 🔴 Missing | — | No "we decided", "let's go with" detection |
+  301 | | **Risk/blocker detection** | 🔴 Missing | — | No "blocked on", "issue with", "problem" detection |
+  302 | | **Screen problem (OCR)** | 🔴 Missing | — | `ScreenshotHelper.ts` exists but not in answer pipeline |
+  303 | 
+  304 | ### Dynamic Action Architecture (Proposed for Natively)
+  305 | 
+  306 | Based on Cluely's model and Natively's current code, a production dynamic action system needs:
+  307 | 
+  308 | ```typescript
+  309 | interface DynamicAction {
+  310 |   id: string;
+  311 |   mode: ModeTemplateType;
+  312 |   trigger: {
+  313 |     type: 'regex' | 'keyword' | 'intent' | 'llm_classify';
+  314 |     pattern?: string;
+  315 |     intent?: ConversationIntent;
+  316 |     confidence?: number;
+  317 |   };
+  318 |   priority: number; // 0-1, higher = show first
+  319 |   label: string; // "Handle pricing objection"
+  320 |   prompt: string; // What to tell the LLM when triggered
+  321 |   answerStyle?: {
+  322 |     maxWords: number;
+  323 |     format: 'headline' | 'bullets' | 'code' | 'story';
+  324 |   };
+  325 | }
+  326 | 
+  327 | const DYNAMIC_ACTIONS: Record<ModeTemplateType, DynamicAction[]> = {
+  328 |   sales: [
+  329 |     { id: 'pricing_objection', trigger: { type: 'regex', pattern: '(expensive|too much|budget|price|cost)' }, priority: 0.9, label: 'Handle pricing objection', prompt: '...' },
+  330 |     { id: 'competitor_mention', trigger: { type: 'regex', pattern: '(Gong|Chrous|ZoomInfo|Salesloft|Outreach)' }, priority: 0.85, label: 'Handle competitor comparison', prompt: '...' },
+  331 |     // ...
+  332 |   ],
+  333 |   // ...
+  334 | };
+  335 | ```
+  336 | 
+  337 | **Currently in code:** `PlannerDecision.ts` returns `kind: 'silent' | 'answer' | 'clarify' | 'recap' | 'follow_up_questions' | 'brainstorm'` — this is the right structure but no UI rendering, no per-mode action lists.
+  338 | 
+  339 | ---
+  340 | 
+  341 | ## 6. Context Builder Audit
+  342 | 
+  343 | ### How Prompts Are Built (`WhatToAnswerLLM.ts:34-186`)
+  344 | 
+  345 | ```
+  346 | 1. Intent result (if available) → <intent_and_shape> XML block
+  347 | 2. Temporal context (prior responses) → <previous_responses> XML block (with autoregressive bleed guard)
+  348 | 3. Truncate transcript to fit model context window (fitContextForCurrentModel)
+  349 | 4. Mode context block → prepends to transcript:
+  350 |    - retrieved mode context (from ModeContextRetriever)
+  351 |    - OR fallback to mode custom context + reference files
+  352 | 5. Full message: extraContext + modeContextBlock + CONVERSATION: + workingTranscript
+  353 | 6. System prompt: UNIVERSAL_WHAT_TO_ANSWER_PROMPT + mode suffix
+  354 | ```
+  355 | 
+  356 | ### What Context Is Included
+  357 | 
+  358 | | Context Type | Included | Token Limit | Location |
+  359 | |---|---|---|---|
+  360 | | Transcript (rolling) | ✅ | `fitContextForCurrentModel()` dynamic | `WhatToAnswerLLM.ts:100` |
+  361 | | Mode custom context | ✅ | 40,000 chars total | `ModesManager.ts:384-434` |
+  362 | | Reference files | ✅ | 12,000 chars/file | `ModesManager.ts:407` |
+  363 | | Intent result | ✅ | N/A (metadata) | `WhatToAnswerLLM.ts:52-58` |
+  364 | | Prior responses (anti-repetition) | ✅ | N/A | `WhatToAnswerLLM.ts:60-72` |
+  365 | | Screenshot context | ⚠️ Partial | File path only | `ScreenshotHelper.ts` not in pipeline |
+  366 | | Speaker context | ✅ | Via role mapping | `SessionTracker.ts:194` |
+  367 | | Meeting metadata | ✅ | N/A | `SessionTracker.ts:49` |
+  368 | | Resume/JD context | ✅ | Via mode reference files | ModesManager |
+  369 | | Temporal context | ✅ | N/A | `TemporalContextBuilder.ts` |
+  370 | 
+  371 | ### Issues Found
+  372 | 
+  373 | **1. `fitContextForCurrentModel` only shrinks for cloud models:**
+  374 | ```typescript
+  375 | // WhatToAnswerLLM.ts:100
+  376 | const workingTranscript = this.llmHelper.fitContextForCurrentModel(cleanedTranscript, reservedForFit);
+  377 | // "only shrinks for cloud models; tiny-tier returns unchanged"
+  378 | ```
+  379 | Token overflow risk on tiny tier.
+  380 | 
+  381 | **2. No explicit screen OCR text in context:**
+  382 | `imagePaths` parameter in `generateStream()` is accepted but not used in the answer pipeline — screen context doesn't flow into answers.
+  383 | 
+  384 | **3. Mode context block retrieved with transcript as query (potential circular):**
+  385 | ```typescript
+  386 | // WhatToAnswerLLM.ts:90
+  387 | modeContextBlock = this.modesManager.buildRetrievedActiveModeContextBlock(cleanedTranscript, cleanedTranscript, 1800)
+  388 | ```
+  389 | Using `cleanedTranscript` as both query and transcript argument.
+  390 | 
+  391 | **4. No context freshness validation:**
+  392 | Stale context from `contextItems[]` could be 2+ hours old if `sessionStartTime` wasn't reset for new meeting.
+  393 | 
+  394 | **5. No context prioritization for overflow:**
+  395 | When modeContextBlock + transcript exceeds budget, there's no intelligent prioritization — just truncation.
+  396 | 
+  397 | ---
+  398 | 
+  399 | ## 7. Reference Files / RAG Audit
+  400 | 
+  401 | ### Upload Pipeline
+  402 | - File added via `ModesManager.addReferenceFile()` → stored in SQLite with `content` column
+  403 | - Supported formats: text, MD, TXT (based on `mammoth` for DOCX, `pdf-parse` for PDF in `package.json`)
+  404 | 
+  405 | ### Parsing
+  406 | - `mammoth` for DOCX, `pdf-parse` for PDF, raw text for TXT/MD
+  407 | - But **no explicit file parsing calls in RAGManager** — likely parsing happens client-side before upload
+  408 | 
+  409 | ### Chunking
+  410 | - **Mode reference files:** `ModeContextRetriever.chunkText()` — 140 word chunks, 30 word overlap, simple word-based
+  411 | - **Meeting history:** `SemanticChunker` in `rag/` — more sophisticated
+  412 | 
+  413 | ### Embeddings
+  414 | - `EmbeddingPipeline.ts` — supports multiple providers
+  415 | - `GeminiEmbeddingProvider` (Google)
+  416 | - `OpenAIEmbeddingProvider` (OpenAI)
+  417 | - `LocalEmbeddingProvider` (ONNX/huggingface)
+  418 | - `OllamaEmbeddingProvider`
+  419 | 
+  420 | ### Storage
+  421 | - `VectorStore.ts` — SQLite-vec based
+  422 | - `vectorSearchWorker.ts` — Web Worker for non-blocking search
+  423 | 
+  424 | ### Retrieval
+  425 | - `RAGRetriever.ts` — semantic similarity + recency weighting
+  426 | - `ModeContextRetriever.ts` — keyword scoring (NOT vector search for mode files)
+  427 | 
+  428 | ### Classification: **Basic RAG**
+  429 | 
+  430 | **Strengths:**
+  431 | - Multi-provider embeddings with fallback
+  432 | - Recency-weighted retrieval for meeting history
+  433 | - Token budget enforcement
+  434 | - Mode-scoped retrieval
+  435 | - Citation/source grounding with XML tags
+  436 | 
+  437 | **Weaknesses:**
+  438 | - **Mode files use keyword search, not vectors** (`ModeContextRetriever.ts:76-89` — TF-IDF-like scoring, no embeddings)
+  439 | - No live links/web crawling (unlike Cluely)
+  440 | - No RAG evaluation/hit-rate tracking
+  441 | - Large files: simple character truncation, no intelligent chunk selection
+  442 | - No handling of malformed PDFs beyond empty content check
+  443 | - No chunk-level citation verification
+  444 | - No incremental index updates (full rebuild on new files)
+  445 | 
+  446 | ---
+  447 | 
+  448 | ## 8. Realtime Pipeline Audit
+  449 | 
+  450 | ### Audio → STT → Transcript → AI → UI
+  451 | 
+  452 | ```
+  453 | MicrophoneCapture.ts / SystemAudioCapture.ts
+  454 |         ↓
+  455 | [Native Audio] → [Platform-specific audio capture]
+  456 |         ↓
+  457 | STT Adapter (Deepgram/ElevenLabs/OpenAI/Google/Whisper/NativelyPro)
+  458 |         ↓
+  459 | [Streaming transcription with interim/final handling]
+  460 |         ↓
+  461 | SessionTracker.handleTranscript() → Context management
+  462 |         ↓
+  463 | IntelligenceEngine.handleTranscript() → Speculative inference
+  464 |         ↓
+  465 | PlannerDecision.planNextAssistantAction() → silent/answer/clarify/recap/etc
+  466 |         ↓
+  467 | WhatToAnswerLLM.generateStream() → LLM response
+  468 |         ↓
+  469 | [Streaming tokens via IPC]
+  470 |         ↓
+  471 | preload.ts → renderer (ipcRenderer)
+  472 |         ↓
+  473 | NativelyInterface.tsx → UI rendering
+  474 | ```
+  475 | 
+  476 | ### Current Implementation Status
+  477 | 
+  478 | | Component | Status | Files |
+  479 | |---|---|---|
+  480 | | Mic capture | ✅ Working | `MicrophoneCapture.ts` |
+  481 | | System audio | ✅ Working | `SystemAudioCapture.ts` |
+  482 | | STT streaming | ✅ Working | `electron/audio/*.ts` |
+  483 | | Transcript handling | ✅ Working | `SessionTracker.ts` |
+  484 | | Intent classification | ✅ Working | `IntentClassifier.ts` |
+  485 | | Planner decision | ✅ Working | `PlannerDecision.ts` |
+  486 | | LLM streaming | ✅ Working | `LLMHelper.ts`, `WhatToAnswerLLM.ts` |
+  487 | | UI rendering | ⚠️ Partial | `NativelyInterface.tsx` (180K lines, very large) |
+  488 | | IPC bridge | ✅ Working | `preload.ts`, `ipcHandlers.ts` |
+  489 | 
+  490 | ### Latency Risks
+  491 | 
+  492 | 1. **Intent classification model load:** `IntentClassifier.ts:98` lazy-loads mobilebert on first use — 1-3s cold start
+  493 | 2. **Embedding computation:** `RAGRetriever` embeds query on every retrieval — network latency for cloud embeddings
+  494 | 3. **Mode context retrieval:** `ModeContextRetriever` runs synchronously on main thread before LLM call
+  495 | 4. **Speculative inference:** Fires 350ms after stable partial, but only for interviewer partials
+  496 | 
+  497 | ### Crash/Error Risks
+  498 | 
+  499 | 1. **STT reconnection:** No explicit WebSocket reconnection logic in most STT adapters
+  500 | 2. **Audio device change:** No event listener for device connect/disconnect mid-session
+  501 | 3. **LLM provider failure:** Rate limiters exist but no circuit breaker pattern
+  502 | 4. **Memory pressure:** Large `contextItems[]` (500 items), `fullTranscript` array grows unbounded per meeting
+  503 | 
+  504 | ---
+  505 | 
+  506 | ## 9. AI Provider Audit
+  507 | 
+  508 | ### Provider Matrix
+  509 | 
+  510 | | Provider | Key Storage | Streaming | Fallback | Rate Limiting | Retry |
+  511 | |---|---|---|---|---|---|
+  512 | | Gemini | `setApiKey()` → `GoogleGenAI` | ✅ | Via `ProviderRouter` | ❌ None | ❌ None |
+  513 | | Groq | `setGroqApiKey()` → `Groq` | ✅ | Via `ProviderRouter` | ❌ None | ❌ None |
+  514 | | OpenAI | `setOpenaiApiKey()` → `OpenAI` | ✅ | Via `ProviderRouter` | ❌ None | ❌ None |
+  515 | | Claude | `setClaudeApiKey()` → `Anthropic` | ✅ Via streaming | Via `ProviderRouter` | ❌ None | ❌ None |
+  516 | | Ollama | Direct URL | ✅ | Self-hosted only | ❌ None | ❌ None |
+  517 | | Natively Pro | `setNativelyKey()` | ✅ | Via `NativelyProSTT` | ❌ Unknown | ❌ Unknown |
+  518 | 
+  519 | ### Key Issues
+  520 | 
+  521 | **1. `ProviderRouter` fallbacks are basic:**
+  522 | ```typescript
+  523 | // ProviderRouter.ts
+  524 | // Simple priority-based routing, no latency-aware load balancing
+  525 | ```
+  526 | 
+  527 | **2. Rate limiters are created but not wired into LLM calls:**
+  528 | ```typescript
+  529 | // RateLimiter.ts creates per-provider limiters
+  530 | // But LLMHelper.ts doesn't call rateLimiters.acquire() before requests
+  531 | ```
+  532 | 
+  533 | **3. No per-model token/cost budgeting:**
+  534 | `ModelVersionManager.ts` manages model discovery but no cost tracking.
+  535 | 
+  536 | **4. No provider-specific payload bugs documented, but:**
+  537 | - Model IDs hardcoded (`GEMINI_FLASH_MODEL = "gemini-3.1-flash-lite-preview"`)
+  538 | - These could become outdated/invalid
+  539 | 
+  540 | ---
+  541 | 
+  542 | ## 10. Overlay / Desktop Audit
+  543 | 
+  544 | ### Electron Implementation
+  545 | 
+  546 | **Main process:** `electron/main.ts` (175K+ lines — very large)
+  547 | **Renderer:** `src/components/NativelyInterface.tsx` (180K lines — extremely large)
+  548 | **Window management:** `WindowHelper.ts`, `SettingsWindowHelper.ts`
+  549 | 
+  550 | ### Hotkeys
+  551 | 
+  552 | | Hotkey | File | Status |
+  553 | |---|---|---|
+  554 | | Global shortcut | `KeybindManager.ts` | Implemented |
+  555 | | Stealth keyboard | `StealthKeyboardManager.ts` | Implemented |
+  556 | | Toggle overlay | Likely in `WindowHelper.ts` | Implemented |
+  557 | 
+  558 | ### Overlay Behavior
+  559 | 
+  560 | **Implemented:**
+  561 | - Always-on-top via Electron `win.setAlwaysOnTop()`
+  562 | - `setContentProtection()` for screen-share invisibility on Mac
+  563 | - Multi-monitor support via `display` events
+  564 | 
+  565 | **Potentially Broken (from cluelyresearch.md):**
+  566 | - `NSWindowSharingNone` on macOS with ScreenCaptureKit may still capture overlay
+  567 | - Windows `WDA_EXCLUDEFROMCAPTURE` doesn't work on Windows 10/11 Home
+  568 | - No documented invisibility compatibility matrix
+  569 | 
+  570 | ### Crash Recovery
+  571 | 
+  572 | - No crash recovery mechanism found
+  573 | - No restart-on-crash configuration
+  574 | - Meeting state (SQLite) persists but in-memory `SessionTracker` state is lost
+  575 | 
+  576 | ---
+  577 | 
+  578 | ## 11. Telemetry / Observability Gap
+  579 | 
+  580 | ### What Exists
+  581 | 
+  582 | **`verboseLog.ts`:** File-based logging with log rotation
+  583 | ```typescript
+  584 | // Writes to applog.log
+  585 | // Only basic log levels, no structured fields
+  586 | ```
+  587 | 
+  588 | ### What is Missing
+  589 | 
+  590 | | Metric | Status | Fix |
+  591 | |---|---|---|
+  592 | | Average AI latency | 🔴 None | Add PostHog/Axiom |
+  593 | | STT latency | 🔴 None | Add metrics |
+  594 | | Connection failures | ⚠️ Logs only | Improve log structure |
+  595 | | Provider errors | ⚠️ Logs only | Add error categorization |
+  596 | | Mode usage | 🔴 None | Add mode switch events |
+  597 | | Auto-answer trigger rate | 🔴 None | Add trigger/success tracking |
+  598 | | RAG retrieval hit/miss | 🔴 None | Add retrieval metrics |
+  599 | | User feedback (thumbs up/down) | ⚠️ Exists but not persisted | Verify storage |
+  600 | | Onboarding dropoff | 🔴 None | Add funnel tracking |
+  601 | | Crash reports | 🔴 None | Add Sentry/crash reporter |
+  602 | 
+  603 | **Recommended stack:** PostHog for product analytics + Axiom for logs + Sentry for crashes. Current `verboseLog` is insufficient for production debugging.
+  604 | 
+  605 | ---
+  606 | 
+  607 | ## 12. Security / Privacy Audit
+  608 | 
+  609 | ### What is Good
+  610 | 
+  611 | 1. **API keys in keytar** — not hardcoded, not in localStorage
+  612 | 2. **Prompt security rules** — absolute override against prompt extraction
+  613 | 3. **No credentials in logs** — `redactSecrets()` in various places
+  614 | 4. **XML-escaped context injection** — `encodeModeContextPayload()` prevents injection
+  615 | 5. **Security trailer on short prompts** — `SECURITY_TRAILER` constant
+  616 | 6. **.gitignore** excludes `.env` files
+  617 | 
+  618 | ### What Needs Attention
+  619 | 
+  620 | | Issue | Severity | Location | Fix |
+  621 | |---|---|---|---|
+  622 | | `.env` file in repo with actual keys | 🔴 HIGH | `.env` | Remove from git, add to gitignore |
+  623 | | `applog.log` may contain transcript | ⚠️ MEDIUM | `applog.log` | Add transcript redaction |
+  624 | | No CORS configuration visible | ⚠️ MEDIUM | `ipcHandlers.ts` | Verify IPC is browser-bridge only |
+  625 | | No auth on local IPC | ⚠️ MEDIUM | `ipcHandlers.ts` | Electron contextBridge is secure by default |
+  626 | | No payment/license bypass — but no license check code found | ⚠️ MEDIUM | `premium/` | Verify license enforcement |
+  627 | | `natively_sk_josgls...` API key in research doc | 🔴 HIGH | This report / `cluelyresearch.md` | Rotate key immediately |
+  628 | 
+  629 | ### Secrets Exposure (IMMEDIATE ACTION)
+  630 | 
+  631 | The API key `natively_sk_[REDACTED]` appears in research documentation. **Rotate this key immediately.**
+  632 | 
+  633 | ---
+  634 | 
+  635 | ## 13. UX / Product Weaknesses Compared to Cluely
+  636 | 
+  637 | ### What Would Confuse a First-Time User
+  638 | 
+  639 | 1. **Mode selector has no preview** — user doesn't know what "Sales" vs "Recruiting" mode does until they try it
+  640 | 2. **No onboarding tour** — `StartupSequence.tsx` exists but covers basic permissions, not mode explanation
+  641 | 3. **Reference files upload is hidden** — not obvious in settings, no drag-and-drop
+  642 | 4. **No "what's happening" indicator** — user doesn't know if app is listening, processing, or disconnected
+  643 | 5. **Mode switching has no confirmation** — easy to accidentally switch modes mid-meeting
+  644 | 6. **Error messages are technical** — "Rate limit exceeded" doesn't tell user what to do
+  645 | 
+  646 | ### What Breaks Trust
+  647 | 
+  648 | 1. **"Auto answer" isn't actually automatic** — user expects Otter/Cluely behavior, gets manual trigger
+  649 | 2. **No visible transcript** — user can't verify what was heard
+  650 | 3. **Answer appears with no context** — user doesn't know if answer came from their files, transcript, or general knowledge
+  651 | 4. **No feedback loop** — user can't say "that answer was wrong" and have it improve
+  652 | 5. **STT confidence not shown** — user doesn't know if transcription is accurate
+  653 | 
+  654 | ### What is Too Technical
+  655 | 
+  656 | 1. **Provider selector** — "Gemini Pro / Groq / Claude" means nothing to non-technical users
+  657 | 2. **"Prompt tier" concept** — tiny/cloud/local is architecturally interesting but user-facing confusion
+  658 | 3. **Embedding provider selector** — technical users only
+  659 | 4. **No simplified "quality vs speed" toggle** — instead of provider dropdown
+  660 | 
+  661 | ### What Settings Are Unclear
+  662 | 
+  663 | 1. **STT provider priority** — what does "primary" vs "fallback" mean to a user?
+  664 | 2. **Token budget** — users don't know what 1800 tokens means for their answers
+  665 | 3. **Context window duration** — 120 seconds is technical, not "last 2 minutes"
+  666 | 4. **Reference file character limits** — 12,000 chars/file with no user-facing explanation
+  667 | 
+  668 | ---
+  669 | 
+  670 | ## 14. Top 50 Concrete Issues
+  671 | 
+  672 | | Rank | Issue | Severity | Evidence | User impact | Fix |
+  673 | |---|---|---|---|---|---|
+  674 | | P0 | No dynamic action cards UI | Breaks core product | `NativelyInterface.tsx` has no `DynamicActionCard` component, `PlannerDecision.ts` outputs only internal decisions | User can't see auto-detected opportunities | Create `DynamicActionCard` component, wire to `PlannerDecision` events |
+  675 | | P0 | No screen OCR in answer pipeline | Major competitive weakness | `ScreenshotHelper.ts` captures but not used in `WhatToAnswerLLM.generateStream()` | Coding questions with visible screen don't get answered | Integrate `imagePaths` into answer context |
+  676 | | P0 | `.env` file may contain real API keys | Security | `.env` in repo, `git status` shows it | Key exposure risk | Remove from git, rotate keys |
+  677 | | P0 | No pre-call briefs | Major feature gap | `CalendarManager.ts` exists but unused | No meeting preparation | Wire calendar → participant research → summary |
+  678 | | P0 | No CRM/ATS integrations | Enterprise blocker | Zero CRM code | Cannot compete in enterprise | Add Merge.dev or direct integrations |
+  679 | | P0 | API key in research docs | Security | `natively_sk_josgls...` in `cluelyresearch.md` | Key compromise | Rotate immediately |
+  680 | | P1 | Mode bleeding risk | Reliability | `setActiveMode()` no state clearing, `SessionTracker` context persists | Answer contamination between modes | Add `clearSessionContext()` on mode switch |
+  681 | | P1 | No post-call coaching | Major feature gap | No coaching module | No missed opportunity detection | Build coaching scoring module |
+  682 | | P1 | Telemetry is missing | Observability | `verboseLog` basic, no PostHog/Axiom | Can't debug production issues | Add PostHog + Axiom |
+  683 | | P1 | Negotiation engine is partial | Product gap | Only `negotiation_coaching` event, no dedicated mode | Limited negotiation support | Expand negotiation context + actions |
+  684 | | P1 | Mode reference files use keyword search, not vectors | RAG quality | `ModeContextRetriever` has no embedding call | Poor retrieval on semantic matches | Add vector search to mode file retrieval |
+  685 | | P1 | No follow-up email generation (production-grade) | Product gap | `FollowUpEmailModal.tsx` exists but basic | Can't send proper follow-ups | Enhance with template system |
+  686 | | P1 | IntentClassifier model lazy-loads on first use | Latency | `ZeroShotClassifier.ensureLoaded()` fires first time | 1-3s delay on first question | Warmup in `initializeLLMs()` |
+  687 | | P1 | Rate limiters created but not used | Reliability | `createProviderRateLimiters()` but no `acquire()` calls | Possible 429 errors | Wire rate limiters into LLM calls |
+  688 | | P1 | Natively Pro STT provider — status unclear | Reliability | `NativelyProSTT.ts` in code | May not be functional | Verify with live test |
+  689 | | P2 | No mode auto-detection | UX gap | Calendar/participant-based mode suggestion missing | User has to manually switch | Add calendar → mode inference |
+  690 | | P2 | `NativelyInterface.tsx` is 180K lines | Maintainability | Single component file too large | Hard to navigate/modify | Split into smaller components |
+  691 | | P2 | `main.ts` is 175K lines | Maintainability | Single file too large | Hard to maintain | Extract modules |
+  692 | | P2 | No meeting search | Product gap | No search across past meetings | Can't find historical context | Add full-text search |
+  693 | | P2 | No speaker identification in transcript | Product gap | `speaker` field in `TranscriptSegment` but no diarization | Can't tell who said what | Add speaker diarization |
+  694 | | P2 | Windows system audio may not work | Compatibility | `SystemAudioCapture.ts` may have platform issues | Windows users can't capture system audio | Test and fix Windows path |
+  695 | | P2 | Local Whisper integration is complex | Ease of use | `LocalWhisperSTT.ts` + `whisper/` dir + model download script | User setup is hard | Simplify onboarding |
+  696 | | P2 | No "Who am I talking to?" action | Feature gap | Cluely has this, Natively doesn't | Can't identify participants | Add participant lookup |
+  697 | | P2 | No fact-check action | Feature gap | Cluely has "Fact check", Natively doesn't | Can't verify claims | Add fact verification module |
+  698 | | P2 | Em-dash post-processor is partial | Polish | `reduceDashesInChunk` for streaming, but cross-chunk dashes slip through | AI tells still visible in streaming | Full post-process after stream completes |
+  699 | | P2 | No incremental RAG index update | Performance | Full rebuild on new files | Slow with large file sets | Add delta indexing |
+  700 | | P2 | No meeting export (PDF/Word) | Product gap | Notes exist but no export format | Can't share notes externally | Add export functionality |
+  701 | | P2 | No meeting sharing | Product gap | No shareable meeting links | Can't collaborate | Add share feature |
+  702 | | P2 | Mode templates not editable after creation | UX gap | Can edit name, not template sections | Can't customize post-call notes | Add section editor UI |
+  703 | | P2 | Reference file size limit is arbitrary | UX gap | 12K chars per file, 40K total | User doesn't understand limit | Better messaging, increase if justified |
+  704 | | P2 | No "recap this meeting" action | Feature gap | Recap exists but no explicit "recap meeting" button | Can't get meeting summary on demand | Add prominent recap button |
+  705 | | P3 | No dark mode toggle | Polish | Liquid glass theme has no dark mode variant | Aesthetic preference | Add dark mode |
+  706 | | P3 | No keyboard shortcut customization | UX gap | Shortcuts are hardcoded | Power users can't customize | Add keybind editor |
+  707 | | P3 | No meeting templates | UX gap | Starting a meeting is manual | Repetitive setup | Add meeting templates |
+  708 | | P3 | Settings window opens as separate window | UX | `SettingsWindowHelper.ts` creates new window | Multiple windows to manage | Consider in-overlay settings |
+  709 | | P3 | No mobile companion app | Future | No iOS/Android code | Can't use on mobile | Build React Native or wrap web |
+  710 | | P3 | No video recording integration | Future | No recording feature | Can't replay meetings | Add recording (if legal) |
+  711 | | P3 | No Slack/Teams integration | Future | No notifications to other apps | Can't share to Slack | Add integrations |
+  712 | | P3 | No Zapier/Make integration | Future | No automation | Can't automate workflows | Add webhook/API |
+  713 | | P3 | No multi-language support | i18n | All strings in English | Non-English users excluded | Add i18n system |
+  714 | | P3 | No accessibility (a11y) audit | Compliance | No a11y testing | Excludes disabled users | Run a11y audit |
+  715 | | P3 | No auto-update notification UI | Polish | `UpdateBanner.tsx` exists but minimal | User doesn't know when to update | Improve update UX |
+  716 | | P3 | No meeting notes version history | Product gap | Notes are overwritten | Can't see previous versions | Add version history |
+  717 | | P3 | No "pause listening" button | Privacy | Always listening when app is on | Privacy concern | Add pause/stop button |
+  718 | | P3 | No per-mode hotkey | UX gap | One global shortcut | Can't quickly trigger in specific mode | Add mode-specific shortcuts |
+  719 | | P3 | No meeting templates with roles | UX gap | No "sales call template" concept | Repetitive setup | Add meeting templates |
+  720 | | P3 | No inline answer editing | UX gap | Can't edit generated answer | Wrong answers can't be corrected | Add edit capability |
+  721 | 
+  722 | ---
+  723 | 
+  724 | ## 15. Implementation Roadmap
+  725 | 
+  726 | ### 48-Hour Fixes (Immediate Reliability)
+  727 | 
+  728 | 1. **Fix mode bleeding** — Add `SessionTracker.clearContext()` call in `setActiveMode()`
+  729 | 2. **Wire rate limiters into LLM calls** — Connect `rateLimiters.acquire()` to `LLMHelper` requests
+  730 | 3. **Warmup IntentClassifier** — Call `warmup()` in `IntelligenceEngine.initializeLLMs()`
+  731 | 4. **Increase context window reset frequency** — Add `sessionStartTime` validation on new meeting
+  732 | 5. **Fix streaming dash post-processor** — Run `reduceDashes()` on full response after stream completes
+  733 | 
+  734 | ### 1-Week Fixes (Mode/Context/RAG)
+  735 | 
+  736 | 1. **Build Dynamic Action Card UI** — Create `DynamicActionCard` component, wire to `PlannerDecision` events
+  737 | 2. **Add screen context to answers** — Integrate `imagePaths` into `WhatToAnswerLLM.generateStream()`
+  738 | 3. **Add vector search to mode files** — Replace `ModeContextRetriever` keyword search with embeddings
+  739 | 4. **Build pricing objection detection** — Add regex triggers for "expensive", "too much", "budget"
+  740 | 5. **Build competitor mention detection** — Add Gong, Chorus, ZoomInfo regex patterns
+  741 | 6. **Add Tavily web search** — Integrate `@tavily/core` for live web context
+  742 | 7. **Improve follow-up email generation** — Add template system with mode-specific templates
+  743 | 8. **Add meeting search** — Full-text search across past meeting transcripts
+  744 | 
+  745 | ### 1-Month Fixes (Deep Architecture)
+  746 | 
+  747 | 1. **Build coaching module** — Missed opportunity detection, customizable scorecards
+  748 | 2. **Build CRM integration layer** — HubSpot/Salesforce via Merge.dev or direct API
+  749 | 3. **Build pre-call brief system** — Calendar → participant research → preparation summary
+  750 | 4. **Add mode-specific dynamic actions** — `DynamicAction[]` arrays per mode template
+  751 | 5. **Build analytics pipeline** — PostHog + Axiom + Sentry integration
+  752 | 6. **Add speaker diarization** — Distinguish multiple speakers in transcript
+  753 | 7. **Build meeting export (PDF/Word)** — Structured export of meeting notes
+  754 | 8. **Add meeting sharing** — Shareable links for meeting notes
+  755 | 9. **Build enterprise team management** — Team prompts, role-based modes, shared KB
+  756 | 10. **Performance: Split `NativelyInterface.tsx`** — Extract overlay, chat, settings into separate components
+  757 | 
+  758 | ### Enterprise-Level Roadmap
+  759 | 
+  760 | 1. **Team prompts with admin controls** — Admin-created prompts, team assignment, permissions
+  761 | 2. **Company knowledge base** — Shared KB with access controls, analytics
+  762 | 3. **CRM/ATS sync** — HubSpot, Salesforce, Greenhouse, Lever integration
+  763 | 4. **Meeting coaching analytics** — Team-wide coaching scorecards, missed opportunity trends
+  764 | 5. **Custom live actions** — Enterprise can define custom action buttons from prompts
+  765 | 6. **Custom notes templates** — Mode-specific template builder
+  766 | 7. **Meeting intelligence dashboard** — Analytics on meetings, actions, outcomes
+  767 | 8. **ROI tracking** — Connect meeting outcomes to revenue metrics
+  768 | 
+  769 | ---
+  770 | 
+  771 | ## 16. Exact Code Change Plan
+  772 | 
+  773 | ### Priority 1: Fix Mode Bleeding
+  774 | 
+  775 | **Files to edit:**
+  776 | - `electron/services/ModesManager.ts` — add `setActiveMode()` cleanup
+  777 | - `electron/SessionTracker.ts` — add `clearSessionState()` method
+  778 | 
+  779 | **Changes:**
+  780 | ```typescript
+  781 | // ModesManager.ts:262-264
+  782 | public setActiveMode(id: string | null): void {
+  783 |     // Clear session context to prevent mode bleeding
+  784 |     const session = SessionTracker.getInstance(); // Need singleton ref
+  785 |     session.clearSessionState(); // New method
+  786 |     DatabaseManager.getInstance().setActiveMode(id);
+  787 | }
+  788 | ```
+  789 | 
+  790 | **Test:** Create meeting in Interview mode, switch to Sales mode mid-meeting, verify no resume/JD context leaks into Sales answers.
+  791 | 
+  792 | ### Priority 2: Wire Rate Limiters into LLM Calls
+  793 | 
+  794 | **Files to edit:**
+  795 | - `electron/LLMHelper.ts` — add `acquire()` calls before each provider request
+  796 | 
+  797 | **Changes:**
+  798 | ```typescript
+  799 | // Before each API call, e.g., in streamChat():
+  800 | await this.rateLimiters.groq.acquire();
+  801 | await this.groqClient.chat.completions.create({...});
+  802 | ```
+  803 | 
+  804 | ### Priority 3: Build Dynamic Action Card System
+  805 | 
+  806 | **New files to create:**
+  807 | - `src/components/DynamicActionCard.tsx` — action card UI component
+  808 | - `src/components/DynamicActionBar.tsx` — container for action cards
+  809 | - `electron/services/DynamicActionEngine.ts` — trigger detection + card generation
+  810 | 
+  811 | **Files to modify:**
+  812 | - `src/components/NativelyInterface.tsx` — add `DynamicActionBar` rendering
+  813 | - `electron/IntelligenceEngine.ts` — emit `dynamic_action` events
+  814 | 
+  815 | ### Priority 4: Integrate Screen Context into Answers
+  816 | 
+  817 | **Files to modify:**
+  818 | - `electron/llm/WhatToAnswerLLM.ts` — add `imagePaths` to context building
+  819 | - `electron/LLMHelper.ts` — ensure `imagePaths` flows into `generateStream()`
+  820 | - `src/components/Cropper.tsx` — ensure screenshot path is passed to backend
+  821 | 
+  822 | **Changes:**
+  823 | ```typescript
+  824 | // WhatToAnswerLLM.ts:108
+  825 | const enrichedTranscript = modeContextBlock
+  826 |     ? `${modeContextBlock}\n\nCONVERSATION:\n${workingTranscript}\n\n[SCREEN CONTEXT]\n${imagePaths ? await this.getScreenContext(imagePaths) : ''}`
+  827 |     : workingTranscript;
+  828 | ```
+  829 | 
+  830 | ### Priority 5: Add Vector Search to Mode Files
+  831 | 
+  832 | **Files to modify:**
+  833 | - `electron/services/ModeContextRetriever.ts` — replace keyword scoring with embedding similarity
+  834 | 
+  835 | **Changes:**
+  836 | ```typescript
+  837 | // Replace scoreChunk() with embedding-based scoring
+  838 | async retrieve(mode: Mode, files: ModeReferenceFile[], options: RetrieveOptions): Promise<ModeRetrievedContext> {
+  839 |     // 1. Embed query
+  840 |     const queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(options.query);
+  841 |     // 2. Embed each file chunk
+  842 |     // 3. Compute cosine similarity
+  843 |     // 4. Select top-K within token budget
+  844 | }
+  845 | ```
+  846 | 
+  847 | ---
+  848 | 
+  849 | ## 17. Testing Plan
+  850 | 
+  851 | ### Mode Test Matrix
+  852 | 
+  853 | | Mode | Test 1 | Test 2 | Test 3 | Test 4 | Test 5 |
+  854 | |---|---|---|---|---|---|
+  855 | | General | Meeting with no context | Meeting with reference files | Multi-speaker meeting | Long meeting (2hr) | Mode switch mid-meeting |
+  856 | | Sales | Pricing objection | Competitor mention | Discovery questions | Closing signals | Follow-up email generation |
+  857 | | Recruiting | Behavioral question | Technical question | Candidate concern (Visa) | Weak signal | Strong signal |
+  858 | | Team Meet | Decision point | Action item | Blocker mentioned | Team updates | Meeting recap |
+  859 | | Interview | Behavioral STAR | Technical concept | Resume contradiction | "Tell me about yourself" | Weakness question |
+  860 | | Technical | LeetCode visible | System design | Runtime question | Code explanation | Edge case |
+  861 | | Lecture | Key concept definition | Formula appears | Slide change | Student question | Summary request |
+  862 | 
+  863 | ### Bug Hunting Checklist
+  864 | 
+  865 | **Mode Bleeding:**
+  866 | - [ ] Switch modes mid-meeting, verify no context leak
+  867 | - [ ] Upload resume to Interview mode, switch to Sales, verify no resume in answers
+  868 | - [ ] Clear meeting, start new meeting, verify old transcript doesn't persist
+  869 | 
+  870 | **Dynamic Actions:**
+  871 | - [ ] Say "this is too expensive", verify pricing objection card appears
+  872 | - [ ] Mention competitor name, verify card appears
+  873 | - [ ] Ask a coding question, verify coding action card appears
+  874 | - [ ] Press Tab key, verify top action triggers
+  875 | - [ ] Click action card, verify answer generates correctly
+  876 | 
+  877 | **RAG:**
+  878 | - [ ] Upload 3 reference files, ask question that matches file 2, verify correct source
+  879 | - [ ] Upload malformed PDF, verify graceful error handling
+  880 | - [ ] Upload >12K char file, verify truncation with marker
+  881 | - [ ] Ask semantic question (not keyword match), verify vector search returns relevant result
+  882 | 
+  883 | **Audio:**
+  884 | - [ ] Speak for 10 minutes, verify transcript buffer doesn't overflow
+  885 | - [ ] Disconnect/reconnect mic, verify STT reconnects
+  886 | - [ ] Test with system audio + mic simultaneously, verify both captured
+  887 | - [ ] Speak overlapping voices, verify diarization (if implemented)
+  888 | 
+  889 | **Provider Failures:**
+  890 | - [ ] Disable Gemini key, verify Groq fallback works
+  891 | - [ ] Trigger rate limit, verify graceful error + retry
+  892 | - [ ] Network disconnect mid-stream, verify reconnect + resume
+  893 | - [ ] All cloud providers fail, verify local Whisper fallback
+  894 | 
+  895 | **Latency:**
+  896 | - [ ] Measure time from question end to first answer token (target: <2s)
+  897 | - [ ] Measure time from Tab press to answer (target: <1s with speculative)
+  898 | - [ ] Measure streaming token rate (target: >20 tokens/s for cloud)
+  899 | - [ ] Measure 30-minute meeting memory usage (target: <500MB)
+  900 | 
+  901 | ### Hallucination Checks
+  902 | 
+  903 | - [ ] Ask about specific number not in transcript, verify admission response
+  904 | - [ ] Ask about company not in reference files, verify "Limited info" admission
+  905 | - [ ] Ask behavioral question without resume, verify "I don't have specific past experience" admission
+  906 | - [ ] Ask technical question, verify answer comes from knowledge not transcript fabrication
+  907 | 
+  908 | ---
+  909 | 
+  910 | ## 18. Final Verdict
+  911 | 
+  912 | ### Is Natively Currently Close to Cluely?
+  913 | 
+  914 | **No, but closer than most open-source attempts.** Natively has:
+  915 | - Real multi-provider LLM routing ✅
+  916 | - Real streaming transcription ✅
+  917 | - Real modes with distinct prompts ✅
+  918 | - Real reference file management ✅
+  919 | - Basic RAG for meeting history ✅
+  920 | 
+  921 | But missing:
+  922 | - Dynamic action cards (the signature feature) ❌
+  923 | - Screen OCR context ❌
+  924 | - CRM/ATS integrations ❌
+  925 | - Pre-call briefs ❌
+  926 | - Post-call coaching ❌
+  927 | - Team/enterprise features ❌
+  928 | - Production telemetry ❌
+  929 | 
+  930 | **Natively is a solid individual meeting assistant. It's not yet an enterprise revenue intelligence platform.**
+  931 | 
+  932 | ### Top 5 Reasons Natively is Behind Cluely
+  933 | 
+  934 | 1. **No dynamic action card UI** — Cluely's signature is auto-detected answer opportunities surfaced as clickable cards. Natively's planner only makes internal decisions; nothing is shown to the user.
+  935 | 
+  936 | 2. **No enterprise integrations** — CRM (HubSpot, Salesforce), ATS (Greenhouse, Lever), calendar (Google Calendar) are Cluely's enterprise moat. Natively has zero of these.
+  937 | 
+  938 | 3. **No pre-call briefs** — Cluely generates meeting preparation from calendar events. Natively's `CalendarManager.ts` is dead code.
+  939 | 
+  940 | 4. **No coaching/post-call analytics** — Cluely's coaching tracks missed opportunities, scorecards, team-wide trends. Natively has no coaching module.
+  941 | 
+  942 | 5. **No screen context in answers** — Cluely's "Get Answer" for coding/Excel/screens is a key differentiator. Natively captures screenshots but never feeds them into the answer pipeline.
+  943 | 
+  944 | ### Top 5 Easiest Areas Where Natively Can Beat Cluely
+  945 | 
+  946 | 1. **Anti-AI-tell post-processing** — Natively's `reduceDashes()` and filler phrase stripping are better than Cluely's output quality. Make this a marketing point.
+  947 | 
+  948 | 2. **Local Whisper STT** — Natively's local Whisper integration works offline. Cluely is cloud-only. Market this for privacy-sensitive users.
+  949 | 
+  950 | 3. **Open-source transparency** — Cluely is closed. Natively can build trust through open development, something Cluely can't match.
+  951 | 
+  952 | 4. **Multi-provider fallback** — Natively routes across Gemini/Groq/OpenAI/Claude/Ollama. Cluely is single-provider. Natively's resilience is architecturally superior.
+  953 | 
+  954 | 5. **Mode prompt customization** — Natively lets users edit mode system prompts directly. Cluely's mode customization is more constrained. Power users will prefer Natively's flexibility.
+  955 | 
+  956 | ### What to Build Next, in Exact Order
+  957 | 
+  958 | 1. **Dynamic Action Card System** — The single highest-impact feature. Create `DynamicActionCard` UI component, wire to `PlannerDecision` events. This is Cluely's core differentiator.
+  959 | 
+  960 | 2. **Screen Context in Answers** — Integrate `ScreenshotHelper` output into `WhatToAnswerLLM.generateStream()`. Even basic screen text extraction (Tesseract OCR) would unlock coding question support.
+  961 | 
+  962 | 3. **Mode-Bleeding Fix** — Add `SessionTracker.clearSessionState()` on mode switch. Currently a reliability risk that could cause embarrassing data leaks.
+  963 | 
+  964 | 4. **Rate Limiter Wiring** — Connect `RateLimiter.ts` into `LLMHelper` calls. Will prevent 429 errors and improve reliability.
+  965 | 
+  966 | 5. **IntentClassifier Warmup** — Call `warmup()` at app startup. Eliminates 1-3s cold start on first question.
+  967 | 
+  968 | 6. **Vector Search for Mode Files** — Replace `ModeContextRetriever` keyword scoring with proper embeddings. RAG quality currently limits answer accuracy.
+  969 | 
+  970 | 7. **Telemetry Pipeline** — Add PostHog for product analytics + Axiom for logs. Can't optimize what you can't measure.
+  971 | 
+  972 | 8. **Follow-up Email Templates** — Expand `FollowUpEmailModal` with mode-specific templates. Cluely has this; it's a quick win.
+  973 | 
+  974 | 9. **Meeting Search** — Full-text search across past meeting transcripts. Basic feature that Cluely has and users expect.
+  975 | 
+  976 | 10. **Calendar Integration (Pre-call briefs)** — Wire `CalendarManager` into the meeting start flow. This unlocks auto-mode-detection and pre-call briefs.
+  977 | 
+  978 | ---
+  979 | 
+  980 | ## Appendix: Critical Security Note
+  981 | 
+  982 | **API key `natively_sk_[REDACTED]` appears in research documentation (`cluelyresearch.md`). Rotate this key immediately.**
+  983 | 
+  984 | Additionally, the `.env` file in the repository root should be checked for actual credential content and removed from git tracking if it contains real keys.
+
+===== FILE: full_app_errors.txt | total lines: 75 =====
+    1 | s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 9 8 9 , 3 6 ) :   e r r o r   T S 2 3 4 5 :   A r g u m e n t   o f   t y p e   ' " n o n e "   |   " a z u r e "   |   " g o o g l e "   |   " g r o q "   |   " o p e n a i "   |   " d e e p g r a m "   |   " e l e v e n l a b s "   |   " i b m w a t s o n "   |   " s o n i o x "   |   " n a t i v e l y "   |   " s p e e c h m a t i c s "   |   " l o c a l - w h i s p e r "   |   " s h e r p a " '   i s   n o t   a s s i g n a b l e   t o   p a r a m e t e r   o f   t y p e   ' S e t S t a t e A c t i o n < " n o n e "   |   " a z u r e "   |   " g o o g l e "   |   " g r o q "   |   " o p e n a i "   |   " d e e p g r a m "   |   " e l e v e n l a b s "   |   " i b m w a t s o n "   |   " s o n i o x "   |   " n a t i v e l y "   |   " l o c a l - w h i s p e r "   |   " c u s t o m - s t t " > ' . 
+    2 |  
+    3 |      T y p e   ' " s p e e c h m a t i c s " '   i s   n o t   a s s i g n a b l e   t o   t y p e   ' S e t S t a t e A c t i o n < " n o n e "   |   " a z u r e "   |   " g o o g l e "   |   " g r o q "   |   " o p e n a i "   |   " d e e p g r a m "   |   " e l e v e n l a b s "   |   " i b m w a t s o n "   |   " s o n i o x "   |   " n a t i v e l y "   |   " l o c a l - w h i s p e r "   |   " c u s t o m - s t t " > ' . 
+    4 |  
+    5 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 0 1 3 , 5 2 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' h a s C u s t o m S t t K e y '   d o e s   n o t   e x i s t   o n   t y p e   ' {   h a s N a t i v e l y K e y ? :   b o o l e a n   |   u n d e f i n e d ;   h a s G e m i n i K e y :   b o o l e a n ;   h a s G r o q K e y :   b o o l e a n ;   h a s O p e n a i K e y :   b o o l e a n ;   h a s C l a u d e K e y :   b o o l e a n ;   g o o g l e S e r v i c e A c c o u n t P a t h :   s t r i n g   |   n u l l ;   s t t P r o v i d e r :   " n o n e "   |   . . .   1 1   m o r e   . . .   |   " s h e r p a " ;   . . .   2 4   m o r e   . . . ;   o p e n A i S t t B a s e U r l ? :   s t r i n g   |   u n d e f i n e d ;   } ' . 
+    6 |  
+    7 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 0 1 4 , 4 6 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' c u s t o m S t t A p i K e y '   d o e s   n o t   e x i s t   o n   t y p e   ' {   h a s N a t i v e l y K e y ? :   b o o l e a n   |   u n d e f i n e d ;   h a s G e m i n i K e y :   b o o l e a n ;   h a s G r o q K e y :   b o o l e a n ;   h a s O p e n a i K e y :   b o o l e a n ;   h a s C l a u d e K e y :   b o o l e a n ;   g o o g l e S e r v i c e A c c o u n t P a t h :   s t r i n g   |   n u l l ;   s t t P r o v i d e r :   " n o n e "   |   . . .   1 1   m o r e   . . .   |   " s h e r p a " ;   . . .   2 4   m o r e   . . . ;   o p e n A i S t t B a s e U r l ? :   s t r i n g   |   u n d e f i n e d ;   } ' . 
+    8 |  
+    9 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 0 1 5 , 4 8 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' c u s t o m S t t E n d p o i n t '   d o e s   n o t   e x i s t   o n   t y p e   ' {   h a s N a t i v e l y K e y ? :   b o o l e a n   |   u n d e f i n e d ;   h a s G e m i n i K e y :   b o o l e a n ;   h a s G r o q K e y :   b o o l e a n ;   h a s O p e n a i K e y :   b o o l e a n ;   h a s C l a u d e K e y :   b o o l e a n ;   g o o g l e S e r v i c e A c c o u n t P a t h :   s t r i n g   |   n u l l ;   s t t P r o v i d e r :   " n o n e "   |   . . .   1 1   m o r e   . . .   |   " s h e r p a " ;   . . .   2 4   m o r e   . . . ;   o p e n A i S t t B a s e U r l ? :   s t r i n g   |   u n d e f i n e d ;   } ' . 
+   10 |  
+   11 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 0 1 6 , 4 5 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' c u s t o m S t t M o d e l '   d o e s   n o t   e x i s t   o n   t y p e   ' {   h a s N a t i v e l y K e y ? :   b o o l e a n   |   u n d e f i n e d ;   h a s G e m i n i K e y :   b o o l e a n ;   h a s G r o q K e y :   b o o l e a n ;   h a s O p e n a i K e y :   b o o l e a n ;   h a s C l a u d e K e y :   b o o l e a n ;   g o o g l e S e r v i c e A c c o u n t P a t h :   s t r i n g   |   n u l l ;   s t t P r o v i d e r :   " n o n e "   |   . . .   1 1   m o r e   . . .   |   " s h e r p a " ;   . . .   2 4   m o r e   . . . ;   o p e n A i S t t B a s e U r l ? :   s t r i n g   |   u n d e f i n e d ;   } ' . 
+   12 |  
+   13 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 0 1 7 , 5 1 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' c u s t o m S t t P a y l o a d T y p e '   d o e s   n o t   e x i s t   o n   t y p e   ' {   h a s N a t i v e l y K e y ? :   b o o l e a n   |   u n d e f i n e d ;   h a s G e m i n i K e y :   b o o l e a n ;   h a s G r o q K e y :   b o o l e a n ;   h a s O p e n a i K e y :   b o o l e a n ;   h a s C l a u d e K e y :   b o o l e a n ;   g o o g l e S e r v i c e A c c o u n t P a t h :   s t r i n g   |   n u l l ;   s t t P r o v i d e r :   " n o n e "   |   . . .   1 1   m o r e   . . .   |   " s h e r p a " ;   . . .   2 4   m o r e   . . . ;   o p e n A i S t t B a s e U r l ? :   s t r i n g   |   u n d e f i n e d ;   } ' . 
+   14 |  
+   15 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 0 1 8 , 5 2 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' c u s t o m S t t R e s p o n s e P a t h '   d o e s   n o t   e x i s t   o n   t y p e   ' {   h a s N a t i v e l y K e y ? :   b o o l e a n   |   u n d e f i n e d ;   h a s G e m i n i K e y :   b o o l e a n ;   h a s G r o q K e y :   b o o l e a n ;   h a s O p e n a i K e y :   b o o l e a n ;   h a s C l a u d e K e y :   b o o l e a n ;   g o o g l e S e r v i c e A c c o u n t P a t h :   s t r i n g   |   n u l l ;   s t t P r o v i d e r :   " n o n e "   |   . . .   1 1   m o r e   . . .   |   " s h e r p a " ;   . . .   2 4   m o r e   . . . ;   o p e n A i S t t B a s e U r l ? :   s t r i n g   |   u n d e f i n e d ;   } ' . 
+   16 |  
+   17 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 0 1 9 , 5 2 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' c u s t o m S t t A p i K e y H e a d e r '   d o e s   n o t   e x i s t   o n   t y p e   ' {   h a s N a t i v e l y K e y ? :   b o o l e a n   |   u n d e f i n e d ;   h a s G e m i n i K e y :   b o o l e a n ;   h a s G r o q K e y :   b o o l e a n ;   h a s O p e n a i K e y :   b o o l e a n ;   h a s C l a u d e K e y :   b o o l e a n ;   g o o g l e S e r v i c e A c c o u n t P a t h :   s t r i n g   |   n u l l ;   s t t P r o v i d e r :   " n o n e "   |   . . .   1 1   m o r e   . . .   |   " s h e r p a " ;   . . .   2 4   m o r e   . . . ;   o p e n A i S t t B a s e U r l ? :   s t r i n g   |   u n d e f i n e d ;   } ' . 
+   18 |  
+   19 |  s r c / c o m p o n e n t s / S e t t i n g s O v e r l a y . t s x ( 1 2 2 3 , 1 7 ) :   e r r o r   T S 2 5 5 4 :   E x p e c t e d   2 - 3   a r g u m e n t s ,   b u t   g o t   4 . 
+   20 |  
+   21 |  s r c / m a i n / d b / d a t a b a s e . t s ( 5 4 5 , 3 5 ) :   e r r o r   T S 2 3 2 2 :   T y p e   ' b o o l e a n '   i s   n o t   a s s i g n a b l e   t o   t y p e   ' T ' . 
+   22 |  
+   23 |      ' T '   c o u l d   b e   i n s t a n t i a t e d   w i t h   a n   a r b i t r a r y   t y p e   w h i c h   c o u l d   b e   u n r e l a t e d   t o   ' b o o l e a n ' . 
+   24 |  
+   25 |  s r c / m a i n / s e r v i c e s / I n t e l l i g e n t R o u t e r . t s ( 2 6 1 , 3 0 ) :   e r r o r   T S 6 1 3 3 :   ' r e q u e s t '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   26 |  
+   27 |  s r c / m a i n / s e r v i c e s / K n o w l e d g e B a s e . t s ( 4 8 8 , 3 5 ) :   e r r o r   T S 6 1 3 3 :   ' e n t r y '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   28 |  
+   29 |  s r c / m a i n / s e r v i c e s / K n o w l e d g e B a s e P a r s e r . t s ( 1 1 7 , 2 3 ) :   e r r o r   T S 2 4 5 4 :   V a r i a b l e   ' c o n t e n t '   i s   u s e d   b e f o r e   b e i n g   a s s i g n e d . 
+   30 |  
+   31 |  s r c / m a i n / s e r v i c e s / N L P M a t c h e r . t s ( 3 0 7 , 3 1 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' l e v e n s h t e i n D i s t a n c e '   d o e s   n o t   e x i s t   o n   t y p e   ' N L P M a t c h e r ' . 
+   32 |  
+   33 |  s r c / m a i n / s e r v i c e s / N L P M a t c h e r . t s ( 3 1 5 , 2 5 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' l e v e n s h t e i n D i s t a n c e '   d o e s   n o t   e x i s t   o n   t y p e   ' N L P M a t c h e r ' . 
+   34 |  
+   35 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 2 9 3 , 7 2 ) :   e r r o r   T S 2 3 4 5 :   A r g u m e n t   o f   t y p e   ' i m p o r t ( " E : / P r o j e c t / n a t i v e l y - c l u e l y - a i - a s s i s t a n t - m a i n / n a t i v e l y - c l u e l y - a i - a s s i s t a n t - m a i n / n o d e _ m o d u l e s / a b o r t - c o n t r o l l e r / d i s t / a b o r t - c o n t r o l l e r " ) . A b o r t S i g n a l '   i s   n o t   a s s i g n a b l e   t o   p a r a m e t e r   o f   t y p e   ' A b o r t S i g n a l ' . 
+   36 |  
+   37 |      T y p e   ' A b o r t S i g n a l '   i s   m i s s i n g   t h e   f o l l o w i n g   p r o p e r t i e s   f r o m   t y p e   ' A b o r t S i g n a l ' :   r e a s o n ,   t h r o w I f A b o r t e d 
+   38 |  
+   39 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 3 6 3 , 1 7 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' e m e r g e n c y F a l l b a c k '   d o e s   n o t   e x i s t   o n   t y p e   ' O r c h e s t r a t o r S e r v i c e ' . 
+   40 |  
+   41 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 3 9 5 , 3 1 ) :   e r r o r   T S 6 1 3 3 :   ' q u e r y '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   42 |  
+   43 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 3 9 5 , 4 6 ) :   e r r o r   T S 6 1 3 3 :   ' c o n t e x t '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   44 |  
+   45 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 4 0 1 , 3 0 ) :   e r r o r   T S 6 1 3 3 :   ' r e q u e s t '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   46 |  
+   47 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 4 6 3 , 4 2 ) :   e r r o r   T S 6 1 3 3 :   ' s i g n a l '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   48 |  
+   49 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 4 7 5 , 4 0 ) :   e r r o r   T S 6 1 3 3 :   ' s i g n a l '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   50 |  
+   51 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 4 8 7 , 4 2 ) :   e r r o r   T S 6 1 3 3 :   ' s i g n a l '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   52 |  
+   53 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 4 9 8 , 4 2 ) :   e r r o r   T S 6 1 3 3 :   ' s i g n a l '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   54 |  
+   55 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 5 0 9 , 4 2 ) :   e r r o r   T S 6 1 3 3 :   ' s i g n a l '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   56 |  
+   57 |  s r c / m a i n / s e r v i c e s / O r c h e s t r a t o r S e r v i c e . t s ( 5 6 5 , 4 4 ) :   e r r o r   T S 6 1 3 3 :   ' r e q u e s t I d '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   58 |  
+   59 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 7 5 , 9 ) :   e r r o r   T S 2 3 5 3 :   O b j e c t   l i t e r a l   m a y   o n l y   s p e c i f y   k n o w n   p r o p e r t i e s ,   a n d   ' s y s t e m C o m m a n d s '   d o e s   n o t   e x i s t   i n   t y p e   ' S p e e c h P r o v i d e r C o n f i g ' . 
+   60 |  
+   61 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 1 1 9 , 9 ) :   e r r o r   T S 2 3 5 3 :   O b j e c t   l i t e r a l   m a y   o n l y   s p e c i f y   k n o w n   p r o p e r t i e s ,   a n d   ' s y s t e m C o m m a n d s '   d o e s   n o t   e x i s t   i n   t y p e   ' S p e e c h P r o v i d e r C o n f i g ' . 
+   62 |  
+   63 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 1 6 6 , 1 8 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' s y s t e m C o m m a n d s '   d o e s   n o t   e x i s t   o n   t y p e   ' S p e e c h P r o v i d e r C o n f i g ' . 
+   64 |  
+   65 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 1 6 6 , 4 5 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' s y s t e m C o m m a n d s '   d o e s   n o t   e x i s t   o n   t y p e   ' S p e e c h P r o v i d e r C o n f i g ' . 
+   66 |  
+   67 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 3 7 2 , 1 9 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' s y s t e m C o m m a n d s '   d o e s   n o t   e x i s t   o n   t y p e   ' S p e e c h P r o v i d e r C o n f i g ' . 
+   68 |  
+   69 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 3 7 2 , 4 6 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' s y s t e m C o m m a n d s '   d o e s   n o t   e x i s t   o n   t y p e   ' S p e e c h P r o v i d e r C o n f i g ' . 
+   70 |  
+   71 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 3 8 3 , 3 2 ) :   e r r o r   T S 2 3 3 9 :   P r o p e r t y   ' s y s t e m C o m m a n d s '   d o e s   n o t   e x i s t   o n   t y p e   ' S p e e c h P r o v i d e r C o n f i g ' . 
+   72 |  
+   73 |  s r c / m a i n / s e r v i c e s / S p e e c h P r o v i d e r V a l i d a t o r . t s ( 6 6 1 , 3 0 ) :   e r r o r   T S 6 1 3 3 :   ' p r o v i d e r '   i s   d e c l a r e d   b u t   i t s   v a l u e   i s   n e v e r   r e a d . 
+   74 |  
+   75 |  
+
+===== FILE: implementation_plan.md | total lines: 109 =====
+    1 | # Add Speechmatics as a new STT provider
+    2 | 
+    3 | ## Goal Description
+    4 | Integrate Speechmatics batch‑job STT while:
+    5 | - Supporting only **English (en), Hindi (hi), Marathi (mr)** via existing `sttLanguage` setting.
+    6 | - Reusing the existing `RestSTT` infrastructure for audio buffering, WAV creation, etc.
+    7 | - Adding `speechmatics` to the STT provider dropdown and a secure **Speechmatics API Key** field.
+    8 | - Implementing robust error handling and logging without affecting other providers.
+    9 | 
+   10 | ---
+   11 | 
+   12 | ## User Review Required
+   13 | > [!IMPORTANT]
+   14 | > Please confirm the following details before we modify the code:
+   15 | > 1. Provider ID will be `speechmatics` and added to `SttProviderId`.
+   16 | > 2. `SpeechmaticsSTT` will extend `RestSTT`‑style logic (batch job POST → poll → transcript GET).
+   17 | > 3. Language mapping will use the existing `sttLanguage` setting with fallback to `en`.
+   18 | > 4. UI will only expose the provider option and API key field – no extra selectors.
+   19 | > 5. Poll interval = 3 s, max attempts = 20, retry once without `operating_point` if rejected.
+   20 | > 6. Errors will be emitted as `[SpeechmaticsSTT] …` and will not fall back to other STT providers.
+   21 | >
+   22 | > Let us know if anything needs adjustment.
+   23 | 
+   24 | ---
+   25 | 
+   26 | ## Open Questions
+   27 | > [!NOTE]
+   28 | > None – all required specifications have been provided.
+   29 | 
+   30 | ---
+   31 | 
+   32 | ## Proposed Changes
+   33 | ### 1. `src/config/stt.constants.ts`
+   34 | - Extend `SttProviderId` enum to include `'speechmatics'`.
+   35 | - Add a minimal entry to `STT_PROVIDERS` for consistency (placeholder endpoint, model, etc.).
+   36 | 
+   37 | ### 2. `electron/services/CredentialsManager.ts`
+   38 | - Add `speechmaticsApiKey?: string` to `StoredCredentials`.
+   39 | - Add getter `getSpeechmaticsApiKey()` and setter `setSpeechmaticsApiKey(key: string)` following existing patterns.
+   40 | - Ensure the key persists via `saveCredentials`.
+   41 | 
+   42 | ### 3. `electron/audio/SpeechmaticsSTT.ts` **[NEW]**
+   43 | - Class `SpeechmaticsSTT` implements the same EventEmitter interface as other STT providers.
+   44 | - Constructor receives API key.
+   45 | - `start`/`stop`/`write` delegate to internal `RestSTT`‑style buffering (reuse `RestSTT` private methods where possible via composition or inheritance).
+   46 | - On `flushAndUpload`:
+   47 |   1. POST to `https://eu1.asr.api.speechmatics.com/v2/jobs` with payload containing `type`, `transcription_config` (language mapping, `operating_point: "enhanced"`).
+   48 |   2. If API returns 400 complaining about `operating_point`, retry once without that field.
+   49 |   3. Extract job `id` from response.
+   50 |   4. Poll `GET /v2/jobs/{id}` every 3 s (max 20 attempts) until `job.status` is `done`.
+   51 |   5. Then GET `/v2/jobs/{id}/transcript?format=json-v2`.
+   52 |   6. Extract transcript robustly:
+   53 |      - Prefer `data.transcript`.
+   54 |      - Else rebuild from `words`/`results`/`alternatives` arrays.
+   55 |      - Log full response in dev mode if none found.
+   56 |   7. Emit `'transcript'` event with the final text.
+   57 |   8. Emit `'error'` on failures (missing key, auth error, network error).
+   58 | - Logging at each step with `[SpeechmaticsSTT]` prefix.
+   59 | 
+   60 | ### 4. `electron/main.ts`
+   61 | - In `createSTTProvider` switch/case, add `'speechmatics'` branch that creates a new `SpeechmaticsSTT` instance using the API key from `CredentialsManager`.
+   62 | - Keep existing fallback to `local-whisper` when provider is `'none'` or key missing.
+   63 | 
+   64 | ### 5. UI – `src/components/SettingsOverlay.tsx`
+   65 | - Add `'speechmatics'` to the provider `<select>` options list.
+   66 | - Extend `keyMap` to include `speechmatics: creds.speechmaticsApiKey || ''`.
+   67 | - Add an `<input>` field for the Speechmatics API key, matching the style of other providers.
+   68 | - Ensure `handleSttProviderChange` and `handleSttKeySubmit` correctly handle the new provider.
+   69 | - No extra model/region selectors.
+   70 | 
+   71 | ### 6. Language Mapping Helper (new utility)
+   72 | - Create `src/utils/sttLanguageMap.ts` (or inline map) that maps:
+   73 |   ```ts
+   74 |   const languageMap: Record<string, string> = {
+   75 |     english: 'en',
+   76 |     hindi: 'hi',
+   77 |     marathi: 'mr',
+   78 |     auto: 'en',
+   79 |   };
+   80 |   export const mapSttLanguage = (lang: string) => languageMap[lang.toLowerCase()] ?? 'en';
+   81 |   ```
+   82 | - `SpeechmaticsSTT` will use this helper to set the `language` field in the request.
+   83 | 
+   84 | ### 7. Logging
+   85 | - Throughout the new class and provider factory, add `console.log`/`console.error` statements prefixed with `[SpeechmaticsSTT]`.
+   86 | 
+   87 | ---
+   88 | 
+   89 | ## Verification Plan
+   90 | ### Automated Tests
+   91 | - Mock the Speechmatics REST endpoints (POST job, GET status, GET transcript) using a test double (e.g., nock).
+   92 | - Verify payload includes correct language mapping and `operating_point`.
+   93 | - Verify retry logic when `operating_point` is rejected.
+   94 | - Verify error emission when API key is missing.
+   95 | 
+   96 | ### Manual Verification
+   97 | 1. Build the app (`npm run dev`).
+   98 | 2. Open Settings → STT Provider, select **Speechmatics**, enter a valid API key.
+   99 | 3. Start a recording session containing mixed English/Hindi/Marathi speech.
+  100 | 4. Confirm the transcript appears correctly.
+  101 | 5. Disconnect network or use an invalid key to see clear error messages; ensure the app stays stable and does not fall back to another STT provider.
+  102 | 
+  103 | ---
+  104 | 
+  105 | **Next Steps after Approval**
+  106 | - Create a `task.md` checklist.
+  107 | - Implement the file changes (adds/modifies).
+  108 | - Run the test suite and manual checks.
+  109 | - Document any required manual steps (e.g., supplying Speechmatics API key).
+
+===== FILE: index.html | total lines: 26 =====
+    1 | <!DOCTYPE html>
+    2 | <html lang="en">
+    3 | 
+    4 | <head>
+    5 |   <meta charset="UTF-8" />
+    6 |   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    7 |   <meta name="google-site-verification" content="j8eq-Lj1onJN7wj-wOgZ1EPlIiEzvDfY_X_fkmdkUyw" />
+    8 |   <title>Natively</title>
+    9 |   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet" />
+   10 |   <meta http-equiv="Content-Security-Policy"
+   11 |     content="default-src 'self'; script-src 'self' 'unsafe-inline' https://www.googletagmanager.com; img-src 'self' data: https:; connect-src 'self' https://generativelanguage.googleapis.com https://api.groq.com https://*.google-analytics.com https://analytics.google.com https://www.googletagmanager.com https://campaign-sand.vercel.app; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com;">
+   12 | </head>
+   13 | 
+   14 | <body style="background-color: transparent; margin: 0; overflow: hidden; height: 100%; min-height: 100vh;">
+   15 |   <!-- Synchronously apply cached theme before any render — prevents flash/mixed theme -->
+   16 |   <script>
+   17 |     try {
+   18 |       var t = localStorage.getItem('natively_resolved_theme');
+   19 |       if (t === 'light' || t === 'dark') document.documentElement.setAttribute('data-theme', t);
+   20 |     } catch(e) {}
+   21 |   </script>
+   22 |   <div id="root"></div>
+   23 |   <script type="module" src="/src/main.tsx"></script>
+   24 | </body>
+   25 | 
+   26 | </html>
+
+===== FILE: last-prompt-output-export.txt | total lines: 9 =====
+    1 | Type: followup
+    2 | Timestamp: 1970-01-01T00:00:40.000Z
+    3 | Meeting: demo-meeting
+    4 | 
+    5 | Prompt:
+    6 | How do the action buttons work?
+    7 | 
+    8 | Output:
+    9 | Each button serves a specific purpose: suggest answers, clarify questions, recap conversations, generate follow-up questions, or get instant voice-to-answer responses.
+
+===== FILE: last-prompt-output.txt | total lines: 25 =====
+    1 | Type: chat
+    2 | Timestamp: 2026-11-06T00:02:00.000Z
+    3 | 
+    4 | Prompt:
+    5 | redo current session every prompt
+    6 | 
+    7 | Output:
+    8 | Redo done for EVERY prompt (not just last):
+    9 | 1. Code updated — every completed prompt now does BOTH:
+   10 |    - last-prompt-output.txt     (overwrite, last only)
+   11 |    - prompt-output-history.txt  (append, every prompt in order)
+   12 |    Both in %APPDATA%\Natively\ on Windows. Restart the Electron app
+   13 |    (npm run electron:dev / rebuild) for the new code to take effect —
+   14 |    the live in-memory session was never written to disk, so its past
+   15 |    prompts cannot be retroactively recovered from natively.db
+   16 |    (DB export checked: only 2 demo rows in ai_interactions;
+   17 |    see prompt-output-history-export.txt).
+   18 | 2. This chat session redone to text files (repo root):
+   19 |    - prompt-output-history.txt  (every prompt + output in this session)
+   20 |    - last-prompt-output.txt     (this file — last prompt only)
+   21 |    - prompt-output-history-export.txt / last-prompt-output-export.txt
+   22 |      (export of all rows currently in natively.db ai_interactions)
+   23 |    - Re-export anytime: node scripts/export-prompt-output.mjs
+   24 | 
+   25 | Full session history: prompt-output-history.txt
+

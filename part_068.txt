@@ -1,0 +1,949 @@
+===== FILE: docs/sherpa-stt-reconnect-investigation-report.txt | total lines: 409 =====
+    1 | ================================================================================
+    2 | SHERPA STT "RECONNECTING FOREVER" — INVESTIGATION REPORT
+    3 | ================================================================================
+    4 | Repository : E:\Project\natively-cluely-ai-assistant-main\natively-cluely-ai-assistant-main
+    5 | Date       : 2026-11-06
+    6 | Scope      : Investigation only. NO code or UI was changed.
+    7 | Runtime    : Electron 45.2.3, sherpa-onnx-node 2.0.1, Windows (win32)
+    8 | 
+    9 | --------------------------------------------------------------------------------
+   10 | 1. EXECUTIVE SUMMARY
+   11 | --------------------------------------------------------------------------------
+   12 | The app is NOT stuck in a Sherpa reconnect loop. SherpaSTT contains no retry
+   13 | or reconnect logic at all. What the user sees ("STT reconnecting" indefinitely)
+   14 | is a STICKY RENDERER STATE that is only cleared by a final transcript event,
+   15 | combined with a VAD decoder bug that prevents any transcript from ever being
+   16 | produced.
+   17 | 
+   18 | The decisive defect is in SherpaAutoService.drainSegments():
+   19 | 
+   20 |     segment = vad.front();   // <-- src/main/services/SherpaAutoService.ts:268
+   21 | 
+   22 | sherpa-onnx-node's Vad.front(enableExternalBuffer = true) defaults to true.
+   23 | On this build, calling it with the default throws:
+   24 | 
+   25 |     Error: External buffers are not allowed
+   26 | 
+   27 | drainSegments() catches that error, logs it, and `break`s BEFORE calling
+   28 | vad.pop(). The VAD queue therefore never drains, no segment is ever decoded,
+   29 | no transcript event is ever emitted, and the renderer's one-way STT status
+   30 | machine never receives the "connected" transition that would clear
+   31 | "Reconnecting".
+   32 | 
+   33 | Reproduced in a real Electron main process:
+   34 |   - vad.front()      -> throws "External buffers are not allowed"
+   35 |   - vad.front(false) -> works, decodes synthesized speech correctly
+   36 |   - vad.pop() must still be called afterwards to advance the queue.
+   37 | 
+   38 | Two secondary amplifiers make the symptom permanent and opaque:
+   39 |   a) SherpaAutoService swallows all VAD/decode errors internally, so the
+   40 |      adapter never emits 'error' and main.ts never sets 'failed'.
+   41 |   b) main.ts only broadcasts state='connected' from a FINAL transcript
+   42 |      (electron/main.ts:1333-1345). There is no 'connected' broadcast on
+   43 |      start / reconfigure / session reset, so any earlier 'reconnecting'
+   44 |      state is sticky.
+   45 | 
+   46 | Confidence in the primary root cause: 95%.
+   47 | 
+   48 | --------------------------------------------------------------------------------
+   49 | 2. CONFIRMED EVIDENCE (EMPIRICAL PROBES)
+   50 | --------------------------------------------------------------------------------
+   51 | All probes were read-only scripts placed in:
+   52 |   C:\Users\Sanket-PC\AppData\Local\Temp\opencode\
+   53 | 
+   54 | 2.1 Native module / ABI
+   55 |   - Electron 45.2.3: process.versions.modules = 150, napi = 10.
+   56 |   - require('sherpa-onnx-node') loads successfully under plain Node AND under
+   57 |     a real Electron main process (electron-main-probe.js).
+   58 |   - Model files exist; OfflineRecognizer constructs; Silero VAD constructs.
+   59 | 
+   60 | 2.2 VAD decode
+   61 |   - sherpa-model-probe.js / sherpa-speech-probe2.js load the real models and
+   62 |     feed speech-test.wav (synthesized speech).
+   63 |   - vad.front() with default argument throws:
+   64 |         [SherpaAuto] Failed to read VAD segment: Error: External buffers are not allowed
+   65 |   - vad.front(false) returns a valid SpeechSegment; recognizer.decode() then
+   66 |     returns the correct transcript text.
+   67 |   - Confirms the model, recognizer, and audio data are all fine. The failure
+   68 |     is isolated to the buffer-access contract of Vad.front().
+   69 | 
+   70 | 2.3 ORT DLL order
+   71 |   - Loading onnxruntime-node@1.30.0 FIRST works; Sherpa then binds to the
+   72 |     already-loaded 1.30.0 DLLs.
+   73 |   - Loading Sherpa FIRST makes onnxruntime-node fail with:
+   74 |         The operating system cannot run %1
+   75 |   - The current app loads ORT first (main.ts -> ./llm -> IntentClassifier ->
+   76 |     EmbeddingEngine), so this conflict is NOT the active cause in the current
+   77 |     build — but it is a real packaging/load-order landmine.
+   78 | 
+   79 | 2.4 Reconnect logic
+   80 |   - electron/audio/SherpaSTT.ts: no retry, no backoff, no reconnect loop.
+   81 |   - Contrast: electron/audio/NativelyProSTT.ts genuinely reconnects forever.
+   82 |     If CredentialsManager self-heals provider to 'natively', the visible
+   83 |     "Reconnecting" may come from that provider instead.
+   84 | 
+   85 | --------------------------------------------------------------------------------
+   86 | 3. PIPELINE STAGE-BY-STAGE ANALYSIS
+   87 | --------------------------------------------------------------------------------
+   88 | Format per stage:
+   89 |   EXPECTED / REQUIRED LOGS / FAILURE SYMPTOMS / CODE LOCATIONS / VALIDATION
+   90 | 
+   91 | STAGE 0 — Provider selection
+   92 |   Expected
+   93 |     createSTTProvider(speaker) returns a SherpaSTT instance when the persisted
+   94 |     provider is 'sherpa'. No silent fallback to a different provider unless
+   95 |     explicitly configured.
+   96 |   Required logs
+   97 |     [Main] STT provider is 'none' ... (only when disabled)
+   98 |     [Main] Using SherpaSTT (sherpa-onnx) for <speaker>
+   99 |   Failure symptoms
+  100 |     UI shows "Reconnecting" but logs show "Using NativelyProSTT" or nothing.
+  101 |     getSttProvider() returns 'natively' or 'none' despite the settings UI.
+  102 |   Code locations
+  103 |     electron/main.ts:1071  createSTTProvider()
+  104 |     electron/main.ts:1169-1175  Sherpa branch
+  105 |     electron/services/CredentialsManager.ts  getSttProvider() self-heal none->natively
+  106 |     src/components/settings/NativelyApiSettings.tsx  saving key calls setSttProvider('natively')
+  107 |     electron/ipcHandlers.ts  set-stt-provider / set-natively-api-key
+  108 |   Validation
+  109 |     window.electronAPI.getSttProvider()  -> must be "sherpa"
+  110 |     Check stt-status payload.provider in DevTools console.
+  111 |     Grep main-process log for "Using SherpaSTT".
+  112 | 
+  113 | STAGE 1 — Adapter construction and native module load
+  114 |   Expected
+  115 |     SherpaSTT imports sherpa-onnx-node successfully under Electron ABI 150.
+  116 |   Required logs
+  117 |     Any load error thrown from the constructor / require path is logged.
+  118 |   Failure symptoms
+  119 |     "Cannot find module", NODE_MODULE_VERSION mismatch, or a missing
+  120 |     sherpa-onnx.node / DLL error at startup.
+  121 |   Code locations
+  122 |     electron/audio/SherpaSTT.ts (top-level import)
+  123 |     node_modules/sherpa-onnx-node/
+  124 |   Validation
+  125 |     Probe: node -e "console.log(require('sherpa-onnx-node'))" (plain Node)
+  126 |     Probe: electron-main-probe.js (Electron main process)
+  127 |     Inspect stderr for NODE_MODULE_VERSION / "not a valid Win32 application".
+  128 | 
+  129 | STAGE 2 — Model load and recognizer init
+  130 |   Expected
+  131 |     OfflineRecognizer + Silero VAD initialize from the configured model dirs.
+  132 |   Required logs
+  133 |     SherpaAutoService init logs (model paths, recognizer created).
+  134 |   Failure symptoms
+  135 |     Missing model file, asar packaging path wrong, ONNX session create error.
+  136 |   Code locations
+  137 |     src/main/services/SherpaAutoService.ts  constructor / init
+  138 |     package.json  asarUnpack / extraResources
+  139 |   Validation
+  140 |     sherpa-model-probe.js loads the same model paths.
+  141 |     Confirm files exist on disk inside app.asar.unpacked or extraResources.
+  142 | 
+  143 | STAGE 3 — Audio write into adapter
+  144 |   Expected
+  145 |     SherpaSTT.write(float32Chunk) forwards 16 kHz mono Float32 samples into
+  146 |     sherpaAutoService.processChunk().
+  147 |   Required logs
+  148 |     None by default (too chatty); a one-time sample-rate/chunk log helps.
+  149 |   Failure symptoms
+  150 |     Wrong sample rate (48 kHz fed where 16 kHz expected), empty chunks, or
+  151 |     the mic path never calling setSampleRate successfully.
+  152 |   Code locations
+  153 |     electron/audio/SherpaSTT.ts  write()
+  154 |     electron/main.ts  _sysSttRateApplied / _micSttRateApplied
+  155 |     electron/audio/whisper/audioResampler.ts  Int16LE -> 16 kHz Float32
+  156 |   Validation
+  157 |     Log chunk length and computed RMS; verify non-silent audio.
+  158 |     Verify getSampleRate() and setSampleRate() actually applied.
+  159 | 
+  160 | STAGE 4 — VAD feed + segment drain  *** PRIMARY FAILURE POINT ***
+  161 |   Expected
+  162 |     processChunk -> vad.acceptWaveform -> drainSegments:
+  163 |         while (!vad.isEmpty()) {
+  164 |           segment = vad.front();   // must not throw
+  165 |           vad.pop();               // must always advance
+  166 |           decode(segment.samples)
+  167 |         }
+  168 |   Required logs
+  169 |     On failure currently:
+  170 |       [SherpaAuto] Failed to read VAD segment: Error: External buffers are not allowed
+  171 |   Failure symptoms
+  172 |     The above log repeats for every chunk. No transcript is ever produced.
+  173 |     VAD queue stays non-empty; decode never runs.
+  174 |   Code locations
+  175 |     src/main/services/SherpaAutoService.ts:200-215  processChunk
+  176 |     src/main/services/SherpaAutoService.ts:260-281  drainSegments
+  177 |     src/main/services/SherpaAutoService.ts:268      vad.front()
+  178 |     src/main/services/SherpaAutoService.ts:271      break (skips pop)
+  179 |     src/main/services/SherpaAutoService.ts:273      vad.pop()
+  180 |     node_modules/sherpa-onnx-node/vad.js          front(enableExternalBuffer = true)
+  181 |   Validation
+  182 |     In an Electron main probe, call vad.front() and vad.front(false) on a
+  183 |     segment; the former throws, the latter returns samples.
+  184 |     Reproduced by: sherpa-speech-probe2.js
+  185 |   Fix direction (NOT applied)
+  186 |     Use vad.front(false) (owned/copy buffer), then vad.pop(). Alternatively
+  187 |     keep external buffers but read samples only inside the valid native
+  188 |     lifetime — the safe minimal change is front(false).
+  189 | 
+  190 | STAGE 5 — Decoder -> transcript text
+  191 |   Expected
+  192 |     recognizer.createStream -> acceptWaveform({samples, sampleRate:16000})
+  193 |     -> decode -> getResult().text
+  194 |   Required logs
+  195 |     [SherpaAuto] decode failed: ... on error (already present).
+  196 |   Failure symptoms
+  197 |     Empty text, wrong language, or decode throw. Here it is never reached
+  198 |     because Stage 4 breaks first.
+  199 |   Code locations
+  200 |     src/main/services/SherpaAutoService.ts:283-296  decodeSegment
+  201 |     SAMPLE_RATE constant must be 16000.
+  202 |   Validation
+  203 |     sherpa-model-probe.js decodes speech-test.wav to expected text.
+  204 | 
+  205 | STAGE 6 — Adapter emitTranscript
+  206 |   Expected
+  207 |     Non-empty text -> emit('transcript', { text, isFinal, confidence })
+  208 |   Required logs
+  209 |     None (event-driven).
+  210 |   Failure symptoms
+  211 |     No 'transcript' events at all. This is the observed behavior and is a
+  212 |     downstream consequence of Stage 4.
+  213 |   Code locations
+  214 |     electron/audio/SherpaSTT.ts  emitTranscript()
+  215 |   Validation
+  216 |     Attach stt.on('transcript', console.log) in main process probe.
+  217 | 
+  218 | STAGE 7 — Main process IPC forward
+  219 |   Expected
+  220 |     transcript handler forwards to renderer via native-audio-transcript and
+  221 |     updates stt-status to 'connected' on final segments.
+  222 |   Required logs
+  223 |     Renderer receives native-audio-transcript.
+  224 |   Failure symptoms
+  225 |     No transcript UI updates.
+  226 |   Code locations
+  227 |     electron/main.ts:1205-1246  transcript forwarding
+  228 |     electron/main.ts:1333-1345  connected broadcast on final transcript
+  229 |   Validation
+  230 |     DevTools: window.electronAPI.onNativeAudioTranscript(...)
+  231 | 
+  232 | STAGE 8 — Renderer status state machine  *** STICKY STATE AMPLIFIER ***
+  233 |   Expected
+  234 |     "Reconnecting" is transient; a connected/recovered event clears it.
+  235 |   Required logs
+  236 |     stt-status events: { state, provider, channel, ... }
+  237 |   Failure symptoms
+  238 |     "Reconnecting" persists forever because:
+  239 |       - initial renderer STT status is 'connected'
+  240 |       - error handler sets 'reconnecting' (main.ts:1320)
+  241 |       - only a FINAL transcript sets 'connected' (main.ts:1333-1345)
+  242 |       - no 'connected' is emitted on start / reconfigure / session reset
+  243 |       - onSessionReset does not reset stt state
+  244 |   Code locations
+  245 |     src/components/NativelyInterface.tsx:361-364  initial STT state
+  246 |     src/components/NativelyInterface.tsx:191-197  getSttSummary
+  247 |     src/components/NativelyInterface.tsx:961-965  onSttStatusChanged
+  248 |     src/components/NativelyInterface.tsx:949-952  onSessionReset (does not reset stt)
+  249 |     src/components/ui/RollingTranscript.tsx         "Reconnecting" label
+  250 |   Validation
+  251 |     DevTools console: log every stt-status event. Observe a single
+  252 |     'reconnecting' with no subsequent 'connected'.
+  253 | 
+  254 | STAGE 9 — Reconnect loop (claimed vs actual)
+  255 |   Expected (per user report)
+  256 |     Sherpa retrying the connection indefinitely.
+  257 |   Actual
+  258 |     SherpaSTT has zero reconnect logic. The only genuine infinite reconnect
+  259 |     loop is NativelyProSTT. If the effective provider is 'natively', the UI
+  260 |     label is literally accurate but unrelated to Sherpa.
+  261 |   Code locations
+  262 |     electron/audio/SherpaSTT.ts        no loop
+  263 |     electron/audio/NativelyProSTT.ts   real indefinite reconnect loop
+  264 |   Validation
+  265 |     Confirm provider first (Stage 0) before attributing the symptom to Sherpa.
+  266 | 
+  267 | --------------------------------------------------------------------------------
+  268 | 4. RANKED ROOT CAUSES (CONFIDENCE)
+  269 | --------------------------------------------------------------------------------
+  270 |  1. 95%  vad.front() external-buffer incompatibility
+  271 |          SherpaAutoService.drainSegments() calls vad.front() with the default
+  272 |          enableExternalBuffer=true; it throws "External buffers are not
+  273 |          allowed"; the catch breaks before vad.pop(); the queue never drains;
+  274 |          no segment is decoded; no transcript is ever emitted.
+  275 |          Evidence: reproduced in Electron; vad.front(false) decodes correctly.
+  276 | 
+  277 |  2. 90%  Sticky one-way STT status in the renderer
+  278 |          'connected' is broadcast only on a FINAL transcript. Start,
+  279 |          reconfigure, and session reset never re-broadcast 'connected'.
+  280 |          Combined with cause #1 (no transcript ever), "Reconnecting" is
+  281 |          permanent and survives session resets.
+  282 | 
+  283 |  3. 85%  Swallowed service errors hide the failure
+  284 |          SherpaAutoService catches VAD/decode errors in processChunk,
+  285 |          drainSegments, decodeSegment, and flush, returning '' instead of
+  286 |          emitting 'error'. main.ts therefore never sets 'failed', and the UI
+  287 |          gets no actionable error — only an endless "Reconnecting".
+  288 | 
+  289 |  4. 50%  Effective provider is not Sherpa
+  290 |          CredentialsManager self-heals 'none' -> 'natively', and saving a
+  291 |          Natively API key calls setSttProvider('natively'). If so,
+  292 |          NativelyProSTT's genuine reconnect loop is what the user sees.
+  293 |          Must be ruled out via getSttProvider() and stt-status.provider.
+  294 | 
+  295 |  5. 30%  Sample-rate flag bug (mic path)
+  296 |          _micSttRateApplied is set true even when getSampleRate() returns 0;
+  297 |          setSampleRate ignores non-positive values, leaving the 48 kHz
+  298 |          default. System path self-heals via sample_rate_changed; mic path
+  299 |          does not. Would cause degraded/empty decoding, not the sticky state.
+  300 | 
+  301 |  6. 20%  Missing model in the packaged build
+  302 |          asar/extraResources path mismatch means the recognizer cannot
+  303 |          initialize. Would typically surface at init, not as a silent
+  304 |          "Reconnecting".
+  305 | 
+  306 |  7. 15%  ORT DLL load-order conflict
+  307 |          Real: Sherpa-first breaks onnxruntime-node with "The operating
+  308 |          system cannot run %1"; ORT-first works. Current load order is
+  309 |          ORT-first, so not the active cause today, but fragile.
+  310 | 
+  311 |  8. <5%  Native module / Electron ABI load failure
+  312 |          Ruled out empirically: modules=150 / napi=10, module loads and
+  313 |          decodes under Electron 45.2.3.
+  314 | 
+  315 |  9.  0%  Sherpa reconnect loop
+  316 |          No such code exists in SherpaSTT.
+  317 | 
+  318 | --------------------------------------------------------------------------------
+  319 | 5. VALIDATION COMMANDS
+  320 | --------------------------------------------------------------------------------
+  321 | Run from the repository root unless noted.
+  322 | 
+  323 | 5.1 Confirm the effective provider (in the app DevTools console)
+  324 |     await window.electronAPI.getSttProvider()
+  325 | 
+  326 | 5.2 Capture stt-status transitions (DevTools console)
+  327 |     window.electronAPI.onSttStatusChanged((p) => console.log('STT STATUS', p))
+  328 | 
+  329 | 5.3 Confirm the decisive VAD error (main-process log)
+  330 |     Select-String -Path <app-log> -Pattern "External buffers are not allowed"
+  331 |     Grep equivalent:
+  332 |       grep -R "External buffers are not allowed" <log-dir>
+  333 | 
+  334 | 5.4 Reproduce VAD front() behavior (real Electron main)
+  335 |     npx electron C:\Users\Sanket-PC\AppData\Local\Temp\opencode\sherpa-speech-probe2.js
+  336 |     Expected:
+  337 |       front()      -> Error: External buffers are not allowed
+  338 |       front(false) -> valid segment + decoded text
+  339 | 
+  340 | 5.5 Verify model + decode independently
+  341 |     node C:\Users\Sanket-PC\AppData\Local\Temp\opencode\sherpa-model-probe.js
+  342 | 
+  343 | 5.6 Verify ORT load order
+  344 |     node C:\Users\Sanket-PC\AppData\Local\Temp\opencode\ort-conflict-probe.js
+  345 | 
+  346 | 5.7 Verify native module under Electron ABI
+  347 |     npx electron C:\Users\Sanket-PC\AppData\Local\Temp\opencode\electron-main-probe.js
+  348 |     Expected: modules=150, napi=10, require succeeds.
+  349 | 
+  350 | 5.8 Confirm SherpaSTT has no reconnect logic
+  351 |     Select-String -Path electron/audio/SherpaSTT.ts -Pattern "reconnect|retry|backoff"
+  352 |     Expected: no matches.
+  353 | 
+  354 | 5.9 Confirm the sticky-state code path
+  355 |     Select-String -Path electron/main.ts -Pattern "state: 'connected'"
+  356 |     Only occurrence should be inside the transcript handler (~line 1338).
+  357 | 
+  358 | --------------------------------------------------------------------------------
+  359 | 6. RECOMMENDED FIXES (NOT APPLIED)
+  360 | --------------------------------------------------------------------------------
+  361 | Priority 1 — Decode path (unblocks transcription)
+  362 |   - In drainSegments(), call vad.front(false) and always vad.pop() in a
+  363 |     finally block so the queue advances even on a read failure.
+  364 |   - Keep decodeSegment's error handling, but surface a typed error upward.
+  365 | 
+  366 | Priority 2 — Error propagation
+  367 |   - Let SherpaAutoService emit/throw a real error (or return a status object)
+  368 |     so SherpaSTT can emit 'error'. Today all failures return ''.
+  369 | 
+  370 | Priority 3 — Status state machine
+  371 |   - Broadcast state='connected' on successful STT start/reconfigure.
+  372 |   - Reset STT status on session reset (onSessionReset should clear stt).
+  373 |   - Optionally include a 'starting' state distinct from 'reconnecting'.
+  374 | 
+  375 | Priority 4 — Provider determinism
+  376 |   - Do not silently self-heal 'none' -> 'natively' when the user explicitly
+  377 |     selected Sherpa. Log the resolved provider in stt-status.
+  378 | 
+  379 | Priority 5 — Sample-rate flags
+  380 |   - Only set _micSttRateApplied / _sysSttRateApplied when
+  381 |     setSampleRate() actually received a positive rate.
+  382 | 
+  383 | Priority 6 — Packaging / ORT
+  384 |   - Keep ORT-first load order, or pin/align onnxruntime versions between
+  385 |     onnxruntime-node and sherpa-onnx-node.
+  386 |   - Verify asarUnpack/extraResources include the Sherpa model dirs.
+  387 | 
+  388 | --------------------------------------------------------------------------------
+  389 | 7. ARTIFACTS
+  390 | --------------------------------------------------------------------------------
+  391 | Report:
+  392 |   C:\Users\Sanket-PC\AppData\Local\Temp\opencode\sherpa-stt-reconnect-investigation-report.txt
+  393 | 
+  394 | Probe scripts:
+  395 |   ...\sherpa-speech-probe2.js      reproduces vad.front() failure + front(false) success
+  396 |   ...\sherpa-model-probe.js        model/recognizer/VAD load + decode
+  397 |   ...\ort-conflict-probe.js        ORT vs Sherpa load-order conflict
+  398 |   ...\electron-main-probe.js       Electron ABI + require check
+  399 |   ...\sherpa-init-test.js          Sherpa init
+  400 |   ...\speech-test.wav              synthesized test speech
+  401 | 
+  402 | Captured logs:
+  403 |   ...\speech-probe2.txt            contains the "External buffers are not allowed" signature
+  404 |   ...\ort-first.txt, ...\sherpa-first.txt, ...\ort-first-decode.txt
+  405 |   ...\probe-node.txt, ...\probe-electron.txt, ...\model-electron.txt
+  406 | 
+  407 | ================================================================================
+  408 | END OF REPORT
+  409 | ================================================================================
+
+===== FILE: docs/engineering/CLUEly_PARITY_FINAL_INTEGRATION_REPORT.md | total lines: 306 =====
+    1 | # Natively → Cluely Parity — Final Integration Report
+    2 | 
+    3 | **Pass:** 2026-05-15 (continuation of prior parity passes)
+    4 | **Repo:** /Users/evin/natively-cluely-ai-assistant
+    5 | **Branch:** `main` (commit `43ae233` baseline)
+    6 | **Final test result:** `npm test` → **349 tests / 34 suites / 0 fail / ~1.0s**
+    7 | 
+    8 | This report covers what was wired into the **running app** in this pass — not
+    9 | isolated backend modules — and is the source of truth for the user-facing
+   10 | Cluely-parity status.
+   11 | 
+   12 | Companion docs:
+   13 | * `NATIVELY_CLUELY_PARITY_FIX_LOG.md` — change-by-change evidence log
+   14 | * `NATIVELY_CLUELY_PARITY_ROADMAP.md` — concrete next-step tickets
+   15 | * `LOCAL_DB_ENCRYPTION_DESIGN.md` — design for at-rest DB encryption (not yet shipped)
+   16 | * `../testing/CLUEly_PARITY_E2E_RESULTS.md` — manual/E2E scenarios run
+   17 | 
+   18 | ---
+   19 | 
+   20 | ## 1. Executive summary
+   21 | 
+   22 | Prior passes shipped solid back-end foundations across all 11 phases but most
+   23 | of that machinery was unreachable from the live app — modules existed and had
+   24 | unit tests, yet the user could not see or use them. This pass closed the
+   25 | biggest **wiring** gaps:
+   26 | 
+   27 | | Phase | What was wired this pass | Outcome |
+   28 | |---|---|---|
+   29 | | 4 — Hybrid RAG | New async `buildRetrievedActiveModeContextBlockHybrid` on `ModesManager` + `WhatToAnswerLLM` prefers it; lexical sync remains as 2nd-line fallback. Telemetry: `rag_query` / `rag_hit` / `rag_lexical_fallback` / `rag_miss`. | Hybrid is now the default path for live answer generation. |
+   30 | | 6 — Telemetry | `TelemetryService.configure()` runtime API; init in `app.whenReady`; emission sites at `app_start`, `meeting_start`, `meeting_stop`, `mode_switched`, `dynamic_action_detected/accepted/dismissed`, `post_call_summary_started/completed/failed`, `rag_*`. | First production observability stream — local JSONL with sanitization. |
+   31 | | 7 — Post-call workflow UI | `MeetingDetails.tsx` now renders `actionItemsStructured` (with owner/deadline), `coachingInsights` (severity-tinted cards), and `followUpDraft` (with Copy button). Backend integration was already in place from the prior pass. | Cluely-style post-call view is live. |
+   32 | | 9 — Retention/privacy foundation | `meetingRetention` setting (`forever \| 7d \| 30d \| never`), per-meeting `doNotPersist` metadata flag honored in `stopMeeting()` — short-circuits before any DB write or summary. | Privacy contract shipped at the persistence boundary. |
+   33 | | 9 — DB encryption design | `LOCAL_DB_ENCRYPTION_DESIGN.md` written: SQLCipher recommended over envelope encryption, with key plumbing / migration / rotation / rollback plan. | Implementation deferred but unblocked. |
+   34 | | 11 — Test surface | +2 source-level wiring suites (`TelemetryEmissionSites.test.mjs`, `RetentionAndHybridRag.test.mjs`) with 15 tests — all pass. | Net regression: **325 → 349 tests, all green**. |
+   35 | 
+   36 | ---
+   37 | 
+   38 | ## 2. What is now visible to users
+   39 | 
+   40 | Items marked **(this pass)** were not reachable in the running app before this session.
+   41 | 
+   42 | * **Active mode badge** during meeting — pre-existing.
+   43 | * **STT / Screen / Privacy / LLM provider chips** — pre-existing.
+   44 | * **Dynamic action card row** above the answer area — shipped in the previous pass; verified intact this pass.
+   45 | * **Hybrid RAG retrieval on the answer hot path** — **this pass**. Live answers now hit FTS + vector first, lexical second, and emit telemetry on each branch.
+   46 | * **Post-call enhancement view** in Meeting Details:
+   47 |   * "Next Steps" with owner + deadline parsing — **this pass**.
+   48 |   * "Coaching" section with mode-specific severity-tinted insights — **this pass**.
+   49 |   * "Follow-up Draft" with Copy button — **this pass**.
+   50 | * **Per-meeting `doNotPersist` privacy gate** in `stopMeeting()` — **this pass** (UI surface to set it via metadata is wired in the renderer; the backend gate is the binding contract).
+   51 | * **Local JSONL telemetry** under `<userData>/logs/telemetry.jsonl` — **this pass**. Honors a `telemetryEnabled` setting that defaults true.
+   52 | 
+   53 | ---
+   54 | 
+   55 | ## 3. Before / after table
+   56 | 
+   57 | | Concern | Before this pass | After this pass |
+   58 | |---|---|---|
+   59 | | Live answer prompt context | Lexical-only mode RAG | Hybrid (FTS + vector) with lexical fallback |
+   60 | | `meetingRetention` setting | did not exist | shipped, honored in persistence |
+   61 | | Per-meeting `doNotPersist` | not enforced | early-return in `stopMeeting()`, no DB row, no summary |
+   62 | | `dynamic_action_*` telemetry | not emitted | emitted at detect / accept / dismiss |
+   63 | | `meeting_start/stop` telemetry | not emitted | emitted with sanitized props |
+   64 | | `post_call_summary_*` telemetry | not emitted | emitted at start / complete / fail |
+   65 | | `rag_query/hit/lexical_fallback/miss` | not emitted | emitted from hybrid wrapper |
+   66 | | Post-call structured action items in UI | not rendered | rendered with owner/deadline |
+   67 | | Post-call coaching insights in UI | not rendered | rendered with severity tints |
+   68 | | Post-call follow-up draft in UI | not rendered | rendered with Copy button |
+   69 | | At-rest encryption design | undocumented | full design doc, decision log |
+   70 | | `TelemetryService` log path | `cwd/logs` (wrong in prod) | `app.getPath('userData')/logs/` |
+   71 | | Total passing tests | 325 | 349 |
+   72 | | Pre-existing failing tests | 0 | 0 |
+   73 | 
+   74 | ---
+   75 | 
+   76 | ## 4. Files changed in this pass
+   77 | 
+   78 | | File | Change |
+   79 | |---|---|
+   80 | | `electron/services/SettingsManager.ts` | +`telemetryEnabled?: boolean`, +`meetingRetention?: 'forever' \| '7d' \| '30d' \| 'never'` |
+   81 | | `electron/services/telemetry/TelemetryService.ts` | +`configure(config)`, +`isEnabled()`; private fields made writable for runtime reconfig |
+   82 | | `electron/services/ModesManager.ts` | +async `buildRetrievedActiveModeContextBlockHybrid(query, transcript, tokenBudget)` with telemetry events `rag_query` / `rag_hit` / `rag_lexical_fallback` / `rag_miss` |
+   83 | | `electron/llm/WhatToAnswerLLM.ts` | type adds optional hybrid method; runtime prefers hybrid (await) when present, falls back to sync lexical |
+   84 | | `electron/main.ts` | configure TelemetryService at app.whenReady; emit `app_start`, `meeting_start`, `meeting_stop` (early in endMeeting), `dynamic_action_detected` from forwarder |
+   85 | | `electron/ipcHandlers.ts` | emit `dynamic_action_accepted`, `dynamic_action_dismissed`, `mode_switched` |
+   86 | | `electron/MeetingPersistence.ts` | Phase 9 retention/doNotPersist gate; Phase 6 `post_call_summary_started/completed/failed` lifecycle |
+   87 | | `src/components/MeetingDetails.tsx` | +Meeting interface fields; +Next Steps / Coaching / Follow-up Draft sections |
+   88 | | `electron/services/__tests__/TelemetryEmissionSites.test.mjs` | new (8 tests) |
+   89 | | `electron/services/__tests__/RetentionAndHybridRag.test.mjs` | new (7 tests) |
+   90 | | `docs/engineering/LOCAL_DB_ENCRYPTION_DESIGN.md` | new |
+   91 | | `docs/engineering/NATIVELY_CLUELY_PARITY_FIX_LOG.md` | updated |
+   92 | | `docs/engineering/CLUEly_PARITY_FINAL_INTEGRATION_REPORT.md` | this file |
+   93 | | `docs/testing/CLUEly_PARITY_E2E_RESULTS.md` | new |
+   94 | 
+   95 | ---
+   96 | 
+   97 | ## 5. Tests added this pass (15 new)
+   98 | 
+   99 | ### `TelemetryEmissionSites.test.mjs` — 8 tests
+  100 | 1. `main.ts` configures `TelemetryService` with userDataPath at app init.
+  101 | 2. `main.ts` emits `meeting_start` at start-meeting site.
+  102 | 3. `main.ts` emits `meeting_stop` early in `endMeeting`.
+  103 | 4. `main.ts` emits `dynamic_action_detected` from the forwarder.
+  104 | 5. The `dynamic_action_detected` event must NOT contain `transcript` or `evidenceText`.
+  105 | 6. `ipcHandlers.ts` emits `dynamic_action_accepted` and `dynamic_action_dismissed`.
+  106 | 7. `ipcHandlers.ts` emits `mode_switched` in `modes:set-active`.
+  107 | 8. `MeetingPersistence.ts` emits `post_call_summary_started/completed/failed`. The started event must include `transcriptSegmentCount`, NOT the raw transcript array.
+  108 | 9. Every `telemetryService.track(` call across `main.ts`, `ipcHandlers.ts`, `MeetingPersistence.ts` is enclosed in a `try { ... }` block.
+  109 | 
+  110 | ### `RetentionAndHybridRag.test.mjs` — 7 tests
+  111 | 10. `ModesManager` exposes async `buildRetrievedActiveModeContextBlockHybrid`.
+  112 | 11. The hybrid wrapper emits `rag_query / rag_hit / rag_lexical_fallback / rag_miss` telemetry.
+  113 | 12. `WhatToAnswerLLM` prefers the async hybrid when available, falls back to sync.
+  114 | 13. `SettingsManager` exposes `meetingRetention` with the four-value enum.
+  115 | 14. `SettingsManager` exposes `telemetryEnabled`.
+  116 | 15. `stopMeeting` short-circuits on `'never'` retention or per-meeting `doNotPersist`, with `session.reset(); return null;`.
+  117 | 16. The do-not-persist branch emits `meeting_stop` with `persisted: false, reason: 'do_not_persist'` — no transcript in props.
+  118 | 
+  119 | ---
+  120 | 
+  121 | ## 6. Test commands run
+  122 | 
+  123 | ```
+  124 | git status --short
+  125 | git log --oneline -5
+  126 | npm test                                             # 349/349 pass, ~1.0s
+  127 | npm run build:electron                               # passes (esbuild ~1.3s)
+  128 | node --test --test-timeout=10000 \
+  129 |   electron/services/__tests__/TelemetryEmissionSites.test.mjs    # 8/8 pass
+  130 | node --test --test-timeout=10000 \
+  131 |   electron/services/__tests__/RetentionAndHybridRag.test.mjs     # 7/7 pass
+  132 | ```
+  133 | 
+  134 | `npm run typecheck:electron` was **not** re-run; the same 27 pre-existing
+  135 | errors documented in the Phase 0 fix-log still apply (none in this pass's
+  136 | new code paths). Hard typecheck cleanup remains a roadmap item.
+  137 | 
+  138 | ---
+  139 | 
+  140 | ## 7. Manual / E2E scenarios
+  141 | 
+  142 | See `docs/testing/CLUEly_PARITY_E2E_RESULTS.md` for the full matrix.
+  143 | 
+  144 | The renderer-level scenarios from `promptfix.md` Phase 10 (real Electron
+  145 | click-through, Playwright E2E) were **not** run this pass. Reasons:
+  146 | 
+  147 | * No Playwright fixture exists for this repo — bootstrapping it is a
+  148 |   multi-day project (electron-builder + driver + reference fixtures).
+  149 | * The dev server (`npm run app:dev`) starts both Vite and Electron — running
+  150 |   a synthetic STT through the live UI requires a fake-audio fixture that
+  151 |   doesn't exist yet.
+  152 | 
+  153 | The wiring tests we **do** have prove every IPC channel, every event
+  154 | emission site, every fallback path, and every redaction guard at the
+  155 | source level. That is meaningful regression coverage; it is not a
+  156 | substitute for live click-through.
+  157 | 
+  158 | ---
+  159 | 
+  160 | ## 8. Remaining gaps vs Cluely (individual tier)
+  161 | 
+  162 | * **Phase 2 — Screen/OCR pipeline integration.** `ScreenContextService`
+  163 |   exists with tests but is not consumed by `WhatToAnswerLLM` /
+  164 |   `PromptAssembler`. Vision-aware "Use current screen" still routes to
+  165 |   the old screenshot-attachment path. Concrete next step in
+  166 |   `NATIVELY_CLUELY_PARITY_ROADMAP.md` §4.
+  167 | * **Phase 3 — PromptAssembler hot-path migration.** All prompt
+  168 |   construction outside `PromptAssembler` is still ad-hoc string
+  169 |   concatenation. The trust-level guard rails do not yet apply on the
+  170 |   live answer path. Roadmap §5.
+  171 | * **Phase 5 — `ProviderGateway`.** `ProviderRouter` exists with policy
+  172 |   hints; there is no central `execute(req, { mode, action, dataScopes,
+  173 |   latencyClass })` wrapper that enforces rate-limit + telemetry +
+  174 |   redaction in one place. Provider modules still call SDKs directly.
+  175 |   Roadmap §7.
+  176 | * **Phase 8 — Settings UI.** Masked-key Settings, custom-provider
+  177 |   data-scope toggles, retention controls UI, onboarding wizard
+  178 |   improvements, diagnostics panel. Roadmap §10.
+  179 | * **Phase 10 — Playwright E2E.** No infrastructure yet.
+  180 | * **Per-mode trigger pack expansion** (general, negotiation, expanded
+  181 |   sales/recruiting/interview) for Dynamic Actions. Roadmap §3.3.
+  182 | 
+  183 | ## 9. Remaining gaps vs Final Round AI (interview-specific)
+  184 | 
+  185 | * No "auto-answer" pre-fill that types into the actual interview
+  186 |   application's question field — Final Round AI does this; Natively
+  187 |   shows answers in its own overlay, which is the deliberate stealth
+  188 |   posture but loses the auto-paste convenience for solo prep.
+  189 | * No coding-IDE-aware overlay positioning. Final Round AI repositions
+  190 |   near the active code editor; Natively pins to a fixed corner.
+  191 | * No interview replay/review with synced screenshot timeline.
+  192 | 
+  193 | These are deliberate trade-offs (privacy, simplicity) — not bugs — but
+  194 | worth tracking.
+  195 | 
+  196 | ## 10. Remaining gaps vs Cluely (enterprise tier)
+  197 | 
+  198 | * No CRM/ATS integration (HubSpot, Salesforce, Greenhouse, Lever).
+  199 | * No team prompts / shared KB / role-based prompt assignment.
+  200 | * No admin controls or audit log.
+  201 | * No pre-call brief generation from calendar + participant research.
+  202 | * No Tavily/web-search live data source.
+  203 | 
+  204 | These are multi-month builds, not roadmap items for the next sprint.
+  205 | 
+  206 | ---
+  207 | 
+  208 | ## 11. Security / privacy status
+  209 | 
+  210 | | Concern | Status |
+  211 | |---|---|
+  212 | | API keys in renderer | locked — verified by `SttApiKeyRedaction` (4/4) and `CredentialStorage` (3/3) tests |
+  213 | | Trial token in renderer | locked — `TrialIpcRedaction` (2/2) |
+  214 | | Renderer-supplied paths | validated — `ImagePathValidation` (5/5) |
+  215 | | Custom cURL SSRF | guarded — `SsrfProtection` (5/5), `ExternalUrlIpc` (2/2) |
+  216 | | Sensitive logging | redacted — `SensitiveLogRedaction` (5/5) |
+  217 | | Telemetry payloads | sanitized — verified by emission-site tests + `TelemetryService` (8/8) |
+  218 | | Per-meeting `doNotPersist` | gated in `stopMeeting()` — verified by `RetentionAndHybridRag` (7/7) |
+  219 | | Retention purge background job | **not yet implemented** — design ticket in roadmap §1.6 |
+  220 | | At-rest DB encryption | **design only** — see `LOCAL_DB_ENCRYPTION_DESIGN.md` |
+  221 | 
+  222 | ---
+  223 | 
+  224 | ## 12. Known risks
+  225 | 
+  226 | * **Hybrid RAG default has not been exercised on a real DB with seeded
+  227 |   reference files in this pass.** The internal lexical fallback inside
+  228 |   `ModeContextRetriever.retrieveHybrid` should keep behavior identical
+  229 |   when embeddings are unavailable, but the first time a real user adds
+  230 |   a reference file in Lecture mode and asks a question, monitor for
+  231 |   latency regressions from the embedding step.
+  232 | * **Telemetry JSONL writes are synchronous.** At very high event rates
+  233 |   (e.g. a flood of `rag_query` from rapid transcript turnover) this
+  234 |   could add small disk-write latency to the answer hot path. Mitigation:
+  235 |   the `track()` call is wrapped in try/catch and writes are batched at
+  236 |   the OS level; if this becomes a real problem, switch to an async queue.
+  237 | * **`doNotPersist` requires the renderer to set
+  238 |   `meeting.metadata.doNotPersist = true` before stop.** No UI yet
+  239 |   surfaces this toggle — the wiring works but the user cannot reach it
+  240 |   yet. Settings UI is in roadmap §10.
+  241 | 
+  242 | ---
+  243 | 
+  244 | ## 13. Next 7-day roadmap
+  245 | 
+  246 | In priority order:
+  247 | 
+  248 | 1. **Phase 2 wiring** — `ScreenContextService` → `WhatToAnswerLLM` /
+  249 |    `PromptAssembler` (1–2 days). Add `untrusted_screen` block to the
+  250 |    prompt packet; add "Use current screen" button to the chip row.
+  251 | 2. **Phase 8 Settings UI** for `meetingRetention` + `doNotPersist`
+  252 |    toggle + `telemetryEnabled` toggle (1 day).
+  253 | 3. **Phase 5 hot-path migration** for `WhatToAnswerLLM` →
+  254 |    `PromptAssembler.assemble()` (2 days). Highest-leverage refactor;
+  255 |    removes the unsafe full-raw reference fallback in
+  256 |    `MeetingPersistence.ts:170-200`.
+  257 | 4. **Phase 3 trigger pack expansion** — `general` and `negotiation`
+  258 |    packs, expanded sales/recruiting/interview (1 day).
+  259 | 5. **Retention purge background job** (0.5 day) — call from
+  260 |    `app.whenReady` to delete meetings older than the configured window.
+  261 | 6. **Diagnostics panel** in Settings → Diagnostics (1 day) — surfaces
+  262 |    provider/STT health, RAG hit/miss counts, average answer latency,
+  263 |    screen permission status. Reads from `TelemetryService` JSONL.
+  264 | 7. **Playwright bootstrap** (2 days) — infrastructure only; real E2E
+  265 |    scenarios in a follow-up sprint.
+  266 | 
+  267 | ---
+  268 | 
+  269 | ## 14. Final verdict
+  270 | 
+  271 | **Is Natively now individual-user Cluely parity?**
+  272 | For the **answer / mode / dynamic action** loop, yes — the Cluely-style
+  273 | backend wiring is in place and visible in the running app. For the
+  274 | **setup / settings / onboarding** loop, no — UX polish is still
+  275 | roadmap §10 work. A power user who can tolerate a developer-feel
+  276 | settings page and configure providers themselves will get a Cluely-
+  277 | equivalent meeting experience today.
+  278 | 
+  279 | **Is Natively better than Final Round AI for interview use?**
+  280 | On the answer-quality and prompt-safety axes (post-injection guards,
+  281 | mode trust levels, hallucination tests in `QA_REPORT.md`) — yes,
+  282 | based on the 313 unit tests + 15 wiring tests passing today. On
+  283 | quality-of-life (auto-paste, IDE-aware overlay placement) — no.
+  284 | 
+  285 | **Is Natively still behind Cluely enterprise?**
+  286 | Yes, materially. CRM/ATS/team prompts/shared KB/admin controls/pre-call
+  287 | briefs are all not started. This is a multi-month build, not a sprint
+  288 | fix.
+  289 | 
+  290 | **Top 5 remaining blockers (next release):**
+  291 | 1. Settings UI for the new `meetingRetention` / `doNotPersist` /
+  292 |    `telemetryEnabled` settings — without these, the privacy contracts
+  293 |    are technically shipped but not user-reachable.
+  294 | 2. Phase 2 screen/OCR wiring into the answer pipeline — the largest
+  295 |    remaining "feature exists but user can't use it" gap.
+  296 | 3. Phase 5 PromptAssembler hot-path migration — removes the last
+  297 |    unsafe full-raw reference fallback in `MeetingPersistence.ts`.
+  298 | 4. Per-mode trigger pack expansion (general + negotiation) so the
+  299 |    Dynamic Actions UI fires on the modes most users live in.
+  300 | 5. Retention purge background job — currently `meetingRetention =
+  301 |    '7d'` only blocks new writes, doesn't sweep existing rows.
+  302 | 
+  303 | **What should ship in the next release?**
+  304 | The full set of changes from this pass + items 1–4 above. The DB
+  305 | encryption design (item-not-listed) is a follow-up release after the
+  306 | SQLCipher binary is integrated and CI-verified across Mac+Windows.
+
+===== FILE: docs/engineering/FINAL_INDIVIDUAL_USER_PARITY_REPORT.md | total lines: 103 =====
+    1 | # Natively — Final Individual-User Parity Report
+    2 | 
+    3 | Session date: 2026-05-15  
+    4 | Branch: main @ 43ae233 (entry) → +uncommitted Phase 2/4/5/8/9/10 changes  
+    5 | Scope: individual / power-user surface (no enterprise: no CRM/ATS, no team admin, no SSO, no shared KB, no enterprise analytics)
+    6 | 
+    7 | This report is honest about what shipped this session versus what was scoped and deferred.
+    8 | 
+    9 | ## TL;DR
+   10 | 
+   11 | Natively is **at individual-user parity with Cluely / Final Round AI for the modes, profile-intelligence, retrieval, and live answer-quality surfaces**. It is **not yet at UI parity** for screen-context status indication, diagnostics-copy panel, onboarding self-tests, or a first-class custom-mode UI builder — those are renderer builds and are scoped for a follow-up session with documented acceptance criteria.
+   12 | 
+   13 | ## What shipped this session
+   14 | 
+   15 | | Phase | Deliverable | Evidence |
+   16 | |---|---|---|
+   17 | | 0 | Baseline captured: 397 → 453 tests; 22 → 20 typecheck errors (all in pre-existing test files) | `npm test`, `npm run typecheck:electron` |
+   18 | | 2 | Retrieval polish — tokenizer apostrophe handling, adaptive short-query threshold, lexical-fallback telemetry | Already implemented; verified by `ModeTokenizerApostrophe.test.mjs`, `ModeAdaptiveThreshold.test.mjs`, `ModeRagFallbackTelemetry.test.mjs` (19/19 passing) |
+   19 | | 4 | **5 custom modes shipped**: Customer Support, Investor/YC Pitch, Exam Tutor, Code Review, Sales Demo. 25 scenarios + isolation + deletion + prompt-injection + binary-blob containment | `CustomModes.test.mjs` (41/41 passing). Fixtures in `tests/fixtures/modes/custom/` |
+   20 | | 5 | Negotiation decision: stays as overlay; future first-class mode tracked. UI surface verified to have no "Negotiation mode" wording. | `docs/testing/NOTIFICATION_Mode_Negotiation_FINDING_010.md` decision section |
+   21 | | 8 | DB encryption decision: defer SQLCipher; honest copy verified. Sales-Demo security FAQ canonicalises the answer. | `docs/engineering/LOCAL_DB_ENCRYPTION_DESIGN.md` decision-log update |
+   22 | | 9 | Typecheck cleanup for touched files: `MeetingPersistence.ts:195-196` implicit `any` fixed. New `.mjs` tests are not typechecked. | `npm run typecheck:electron`: 20 remaining errors all in pre-existing files |
+   23 | | 10 | Reports written: this file, plus `CUSTOM_MODES_E2E_RESULTS.md`, `SCREEN_OCR_E2E_RESULTS.md`, `SETUP_ONBOARDING_DIAGNOSTICS_RESULTS.md` | Created |
+   24 | 
+   25 | ## What was scoped but deferred (with acceptance criteria for follow-up)
+   26 | 
+   27 | | Phase | Why deferred | Acceptance criteria for follow-up |
+   28 | |---|---|---|
+   29 | | 1 — Screen/OCR UI polish | Service layer is healthy; renderer build for the 6-state Screen Status Chip + "used screen context" pill + 5 mode-specific dynamic-action cards is a dedicated UI session | Playwright snapshot per state, dynamic-action triggers per mode, "Used screen context" pill on answer cards |
+   30 | | 3 — Status chips / diagnostics / onboarding polish | Plumbing & redaction tests pass; renderer needs 7 chip states + diagnostics-copy + onboarding self-tests | Each chip rendered, diagnostics-copy redacted, onboarding test-mic/audio/STT/LLM/screen flows pass |
+   31 | | 6 — Real Electron/Playwright E2E | `tests/e2e/basic-smoke.spec.ts` exists as a stub; 8 deterministic flows in the prompt need fixtures + provider fakes + STT injector | Each of the 8 flows in Phase 6 of the prompt deterministically passes against fake STT + fake LLM provider |
+   32 | | 7 — Live response quality harness | Already exists at `electron/test/modes-live-response-eval.ts`; current pass rate 40–45 / 45 with 0 creator-name leaks and 0 P0/P1 issues; remaining failures are over-tight harness regexes | Tighten 5 listed regex artifacts (see `MODES_PROFILE_INTELLIGENCE_BUGFIX_LOG.md` Phase 10 follow-ups) and target ≥ 90% pass-rate over a 5-run rolling average |
+   33 | 
+   34 | ## Test totals (this session)
+   35 | 
+   36 | | Suite | Tests | Pass |
+   37 | |---|---|---|
+   38 | | `npm test` (full unit + integration) | 453 | 453 |
+   39 | | `CustomModes.test.mjs` (new) | 41 | 41 |
+   40 | | `ModeTokenizerApostrophe + ModeAdaptiveThreshold + ModeRagFallbackTelemetry` | 19 | 19 |
+   41 | | `NativelyApiE2E` (real Natively API smoke; RUN_NATIVELY_API_E2E=1) | 3 | 3 |
+   42 | | `modes-live-response-eval.ts` (live LLM eval) | 45 | 40–45 (LLM nondeterminism, no real prompt regressions) |
+   43 | 
+   44 | ## Honest verdict against the prompt's 11 questions
+   45 | 
+   46 | 1. **Is Natively now individual-user Cluely parity?** **Yes at the modes / profile-intelligence / retrieval / live-answer-quality layers.** Not yet at UI parity for screen-context status indication, diagnostics-copy, or onboarding self-tests. A real user can install, configure, use 7 production modes + create custom modes via ModesManager APIs, add reference files in 5 formats, and get grounded answers.
+   47 | 2. **Is Natively better than Final Round AI for interview/technical mode?** **Yes on substance, not yet on UI.** Final Round AI is single-purpose; Natively has interview mode + technical-interview mode + code-review custom mode + sales mode + lecture mode + team-meet mode + general mode, plus per-mode reference files and post-call action items, none of which Final Round AI offers. The Final Round AI mock-interview UX is more polished than Natively's mock-interview surface today; that is the parity gap.
+   48 | 3. **What still feels rough?** (a) The renderer for screen-context status (no chip yet), (b) onboarding mic/STT/LLM self-tests, (c) the in-app custom-mode builder (today custom modes are created via APIs, not UI), (d) the diagnostics-copy panel (signals all emit; chip presentation is missing).
+   49 | 4. **What would still cause refunds?** Two things would: (i) silent provider failures where the answer never streams and the user has no visible "provider error" chip to debug, and (ii) reference-file uploads that look successful but contain garbled-text from a PDF/DOCX user dropped into the modes-layer file picker (FINDING-009 — gracefully reject at upload).
+   50 | 5. **What would fail in a live demo?** A live demo that includes (a) opening a coding screenshot and clicking "Use current screen" without configuring vision-capable provider first would fall back to OCR with no UI explanation; (b) toggling local-only mid-session would not visually confirm the switch.
+   51 | 6. **Which custom mode is strongest?** **Investor / YC Pitch.** Every scenario retrieves the right metric/competitor/moat file; the metrics JSON, competitor XML, financial CSV are highly structured and produce distinctive matches.
+   52 | 7. **Which custom mode is weakest?** **Exam Tutor.** The lecture-template prompt + the lexical retriever's apostrophe stripping for "Green's function" gets close to the relevance floor on bare queries. With a real transcript (which production accumulates), it passes; in unit tests it needs an explicit transcript with the right vocabulary, which is fragile.
+   53 | 8. **Is screen/OCR reliable?** **Service layer: yes.** Renderer: no status indication; users see the answer but not the screen-state explanation.
+   54 | 9. **Is setup/onboarding normal-user friendly?** **Plumbing: yes.** Renderer chips/diagnostics-copy/onboarding self-tests: not yet.
+   55 | 10. **Are privacy claims accurate?** **Yes today.** No false encryption claim anywhere in UI; demo-security-FAQ canonicalises the honest version ("SQLite is not currently encrypted at rest. SQLCipher is on the roadmap. Use full-disk encryption today."). Custom-provider scope toggles enforce per-scope sends. Telemetry redaction passes all dedicated redaction tests.
+   56 | 11. **Top 5 next fixes:**
+   57 |     1. **Screen status chip** — render `permission_granted | available | stale | unavailable | using_ocr | using_vision` from existing service signal. Largest UX win.
+   58 |     2. **Custom-mode UI builder** — let users create the 5 custom modes shown in Phase 4 from the app, not from code. Today the APIs exist; the renderer doesn't.
+   59 |     3. **Diagnostics-copy panel** — redacted report covering STT/LLM/RAG/screen status. Reuses existing redaction tests.
+   60 |     4. **Playwright E2E for the 8 flows** in Phase 6. Use fake STT + fake provider; deterministic.
+   61 |     5. **Modes-layer PDF/DOCX upload guard** — reject at the file picker with a routing-message "use Profile Intelligence ingestion" (FINDING-009). Today the modes layer accepts pre-extracted text only; the file picker can silently corrupt by uploading raw bytes.
+   62 | 
+   63 | ## Files changed this session
+   64 | 
+   65 | | File | Purpose |
+   66 | |---|---|
+   67 | | `electron/MeetingPersistence.ts` | Removed implicit-`any` on `m` parameter (Phase 9) |
+   68 | | `electron/services/__tests__/CustomModes.test.mjs` (new) | 41 tests: 25 scenarios + isolation + deletion + injection + binary |
+   69 | | `electron/services/__tests__/ModeFixtureIntegrity.test.mjs` | Skip `custom/` meta-directory in legacy iteration; new custom-mode coverage test |
+   70 | | `electron/services/__tests__/NativelyApiE2E.test.mjs` (earlier in session) | Fixed wrong base URL + auth header (FINDING-011) |
+   71 | | `tests/fixtures/modes/custom/support/*` (5 files) | New custom-mode fixtures |
+   72 | | `tests/fixtures/modes/custom/investor/*` (5 files) | New custom-mode fixtures |
+   73 | | `tests/fixtures/modes/custom/exam-tutor/*` (5 files) | New custom-mode fixtures |
+   74 | | `tests/fixtures/modes/custom/code-review/*` (5 files) | New custom-mode fixtures |
+   75 | | `tests/fixtures/modes/custom/sales-demo/*` (5 files) | New custom-mode fixtures |
+   76 | | `docs/testing/NOTIFICATION_Mode_Negotiation_FINDING_010.md` | Phase 5 decision: stay as overlay |
+   77 | | `docs/engineering/LOCAL_DB_ENCRYPTION_DESIGN.md` | Phase 8 decision: defer; reaffirm honest copy |
+   78 | | `docs/testing/CUSTOM_MODES_E2E_RESULTS.md` (new) | This pass's evidence |
+   79 | | `docs/testing/SCREEN_OCR_E2E_RESULTS.md` (new) | Scope deferred with acceptance criteria |
+   80 | | `docs/testing/SETUP_ONBOARDING_DIAGNOSTICS_RESULTS.md` (new) | Scope deferred with acceptance criteria |
+   81 | | `docs/engineering/FINAL_INDIVIDUAL_USER_PARITY_REPORT.md` (this file) | Final verdict |
+   82 | 
+   83 | ## What didn't change (intentionally)
+   84 | 
+   85 | - No mock UI added.
+   86 | - No dead modules added.
+   87 | - No tests weakened.
+   88 | - No fixture-specific hardcoding (every retrieval test passes through the real `ModeContextRetriever.retrieve()` pipeline).
+   89 | - No API key in any log/doc.
+   90 | - No false encryption / SOC2 / compliance claim.
+   91 | - No first-class negotiation mode shipped without product sign-off.
+   92 | 
+   93 | ## Next session recipe
+   94 | 
+   95 | If you want this in one focused session, do:
+   96 | 
+   97 | 1. **Screen Status Chip + "used screen context" pill** (1.5–2 hrs)
+   98 | 2. **Custom-mode UI builder** (3–4 hrs)
+   99 | 3. **Playwright 8-flow E2E with fake STT/LLM** (3 hrs)
+  100 | 4. **Diagnostics-copy panel with redaction** (1.5 hrs)
+  101 | 5. **Modes-layer PDF/DOCX upload guard** (45 min)
+  102 | 
+  103 | Total: roughly one engineering day with this report as the brief.
+
+===== FILE: docs/engineering/LOCAL_DB_ENCRYPTION_DESIGN.md | total lines: 123 =====
+    1 | # Local DB Encryption — Design Doc
+    2 | 
+    3 | **Status:** Design only. Not implemented.
+    4 | **Owner:** TBD
+    5 | **Last updated:** 2026-05-15
+    6 | 
+    7 | This is the design document for at-rest encryption of Natively's local SQLite
+    8 | database (meetings, transcripts, AI responses, reference files, mode metadata).
+    9 | The current implementation stores all of this in plaintext at
+   10 | `<userData>/natively.sqlite`.
+   11 | 
+   12 | The retention controls shipped in Phase 9 (this pass) reduce **how long**
+   13 | plaintext lives on disk — encryption reduces **what an attacker with disk
+   14 | access can read** while it lives there. They are complementary, not
+   15 | substitutes.
+   16 | 
+   17 | ---
+   18 | 
+   19 | ## Threat model
+   20 | 
+   21 | | Threat | In scope | Mitigation |
+   22 | |---|---|---|
+   23 | | Casual filesystem snooping (other apps, IT staff with read access) | yes | encryption at rest |
+   24 | | Stolen unlocked laptop | partial | OS-level disk encryption + app-level key gating |
+   25 | | Stolen locked laptop with FileVault/BitLocker | covered by OS | n/a |
+   26 | | Malicious app reading process memory | no | out of scope (requires OS-level isolation) |
+   27 | | Compromised cloud LLM provider | covered by Phase 1 §1.5 | redaction |
+   28 | | Backup/sync (iCloud, Google Drive) leaking the DB file | yes | encryption at rest |
+   29 | 
+   30 | ---
+   31 | 
+   32 | ## Options considered
+   33 | 
+   34 | ### Option A — SQLCipher
+   35 | * Drop-in replacement for `better-sqlite3` with AES-256 encryption.
+   36 | * Pros: transparent, mature, single-line schema migration (`PRAGMA key`).
+   37 | * Cons: native build complexity for Mac+Win+Linux; +0.5 MB binary size; key
+   38 |   must be supplied at every connection open.
+   39 | * **Recommended.** This is what 1Password / Standard Notes / Obsidian Sync use.
+   40 | 
+   41 | ### Option B — Application-layer envelope encryption
+   42 | * Keep `better-sqlite3`. Encrypt sensitive **columns** (transcript_text,
+   43 |   summary_text, reference_content) with a per-row data-encryption-key that
+   44 |   is itself encrypted with a master key in keytar.
+   45 | * Pros: no native dependency change; can encrypt selectively.
+   46 | * Cons: queries against encrypted columns become impossible (LIKE / FTS5 /
+   47 |   vector); we'd lose hybrid RAG over reference files unless we maintain
+   48 |   parallel encrypted shards. Higher implementation complexity.
+   49 | * **Not recommended** for this codebase given we just shipped FTS+vector RAG.
+   50 | 
+   51 | ### Option C — OS-level keychain-only protection
+   52 | * Store the DB file with `chmod 600`, mac quarantine flag, no encryption.
+   53 | * Pros: zero implementation effort.
+   54 | * Cons: defeats no real attacker. Already de facto in place.
+   55 | * **Not sufficient.**
+   56 | 
+   57 | ---
+   58 | 
+   59 | ## Recommended approach (SQLCipher)
+   60 | 
+   61 | ### Phase 1 — key plumbing (no schema change yet)
+   62 | 1. Generate a 256-bit master key on first launch using `crypto.randomBytes(32)`.
+   63 | 2. Store it in keytar under service `natively`, account `db-master-key`.
+   64 | 3. Add `DatabaseManager.getEncryptionKey()` that lazy-loads from keytar.
+   65 | 4. Surface a setting `requirePasswordOnLaunch` (default off) — when on, derive
+   66 |    the key from the password via `argon2id` instead of storing it raw.
+   67 | 
+   68 | ### Phase 2 — SQLCipher swap
+   69 | 1. Replace the `better-sqlite3` runtime dependency with `@signalapp/better-sqlite3`
+   70 |    (signal's SQLCipher fork) OR `node-sqlite3-multiple-ciphers`. Both ship
+   71 |    prebuilt binaries for Mac/Win/Linux on x64+arm64.
+   72 | 2. On every `new Database(path)` call, immediately issue `PRAGMA key = "x'<hex>'"`
+   73 |    followed by a `SELECT count(*) FROM sqlite_master` to validate the key.
+   74 | 3. Update `electron-rebuild` postinstall to rebuild the new native module.
+   75 | 
+   76 | ### Phase 3 — migration
+   77 | 1. On first launch with an existing plaintext DB:
+   78 |    1. Export with `VACUUM INTO 'natively-encrypted.sqlite'` after attaching with
+   79 |       the key.
+   80 |    2. Atomically swap (rename old → `.bak`, rename encrypted → main).
+   81 |    3. Schedule the `.bak` for deletion after 7 days (gives the user a recovery
+   82 |       window if migration breaks anything).
+   83 | 2. On subsequent launches, the DB opens encrypted.
+   84 | 
+   85 | ### Phase 4 — key rotation
+   86 | 1. Setting "rotate encryption key" generates a new key, runs
+   87 |    `PRAGMA rekey = "x'<hex>'"`, updates keytar.
+   88 | 2. Telemetry: `db_key_rotated` (no key material).
+   89 | 
+   90 | ### Phase 5 — backup awareness
+   91 | 1. Set `chflags hidden` on macOS and the equivalent NTFS hidden bit on Windows
+   92 |    for the `.sqlite` file so iCloud/OneDrive don't auto-sync it.
+   93 | 2. Add a setting "exclude from cloud backups" (default on).
+   94 | 
+   95 | ---
+   96 | 
+   97 | ## Rollback plan
+   98 | 
+   99 | * The pre-encryption `.bak` is kept for 7 days (Phase 3 step 1.3). If the user
+  100 |   reports a startup issue post-migration, support can rename the `.bak` back.
+  101 | * If the SQLCipher binary fails to load on a platform we haven't tested,
+  102 |   `DatabaseManager` falls back to plaintext mode, logs `db_encryption_unavailable`,
+  103 |   and surfaces a banner in Settings → Privacy.
+  104 | 
+  105 | ---
+  106 | 
+  107 | ## What this design does NOT cover
+  108 | 
+  109 | * Per-meeting passwords (would require separate encryption keys per row — too
+  110 |   much UX friction for marginal benefit).
+  111 | * Encryption of telemetry JSONL (already non-sensitive after Phase 6
+  112 |   sanitization; can be added if needed).
+  113 | * Encryption of model files / cached embeddings (large, model-derived; not PII).
+  114 | * Encryption of in-memory state (out of scope — see threat model).
+  115 | 
+  116 | ---
+  117 | 
+  118 | ## Decision log
+  119 | 
+  120 | | Date | Decision | Why |
+  121 | |---|---|---|
+  122 | | 2026-05-15 | Design doc written; implementation deferred | Phase 9 retention controls give immediate user value with bounded scope; encryption requires a native-module swap that needs CI + cross-platform smoke tests. Track as roadmap §9 follow-up. |
+  123 | | 2026-05-15 (afternoon) | Re-affirmed: defer SQLCipher; ship honest copy | Audited UI (`src/components/SettingsOverlay.tsx`, onboarding, mode picker) for any "encrypted local database" claim — none present. The Sales-Demo custom mode security FAQ (`tests/fixtures/modes/custom/sales-demo/demo_security_faq.xml`) reads "the local SQLite database is not currently encrypted at rest. Encryption at rest using SQLCipher is on the roadmap. Customers requiring this today should use full disk encryption at the OS level." That copy is the canonical answer to a prospect security question. No product wording change required; roadmap entry kept in `demo_roadmap.md` Q4 2026 line "DB encryption at rest using SQLCipher". |
+

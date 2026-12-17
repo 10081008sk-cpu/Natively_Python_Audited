@@ -1,0 +1,440 @@
+===== FILE: dist-electron/electron/audio/SherpaSTT.js | total lines: 438 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/audio/SherpaSTT.ts
+   30 | var SherpaSTT_exports = {};
+   31 | __export(SherpaSTT_exports, {
+   32 |   SherpaSTT: () => SherpaSTT
+   33 | });
+   34 | module.exports = __toCommonJS(SherpaSTT_exports);
+   35 | var import_events = require("events");
+   36 | 
+   37 | // electron/audio/whisper/audioResampler.ts
+   38 | function resampleToF32(chunk, inputSampleRate) {
+   39 |   const TARGET_RATE = 16e3;
+   40 |   const inputSamples = chunk.byteLength / 2;
+   41 |   const input = new Float32Array(inputSamples);
+   42 |   for (let i = 0; i < inputSamples; i++) {
+   43 |     input[i] = chunk.readInt16LE(i * 2) / 32768;
+   44 |   }
+   45 |   if (inputSampleRate === TARGET_RATE) {
+   46 |     return input;
+   47 |   }
+   48 |   const ratio = inputSampleRate / TARGET_RATE;
+   49 |   const outputLength = Math.round(inputSamples / ratio);
+   50 |   const output = new Float32Array(outputLength);
+   51 |   for (let i = 0; i < outputLength; i++) {
+   52 |     const srcPos = i * ratio;
+   53 |     const srcIdx = Math.floor(srcPos);
+   54 |     const frac = srcPos - srcIdx;
+   55 |     const s0 = input[srcIdx] ?? 0;
+   56 |     const s1 = input[srcIdx + 1] ?? s0;
+   57 |     output[i] = s0 + frac * (s1 - s0);
+   58 |   }
+   59 |   return output;
+   60 | }
+   61 | 
+   62 | // src/main/services/SherpaAutoService.ts
+   63 | var import_fs = __toESM(require("fs"));
+   64 | var import_path = __toESM(require("path"));
+   65 | var import_electron = require("electron");
+   66 | var import_sherpa_onnx_node = __toESM(require("sherpa-onnx-node"));
+   67 | var MODEL_DIR_NAME = "sherpa-multilingual-auto";
+   68 | var VAD_MODEL_FILE = "silero_vad.onnx";
+   69 | var ENCODER_FILE = "base-encoder.int8.onnx";
+   70 | var DECODER_FILE = "base-decoder.int8.onnx";
+   71 | var TOKENS_FILE = "base-tokens.txt";
+   72 | var SAMPLE_RATE = 16e3;
+   73 | var SherpaAutoService = class _SherpaAutoService {
+   74 |   recognizer = null;
+   75 |   vads = /* @__PURE__ */ new Map();
+   76 |   modelDir = null;
+   77 |   initError = null;
+   78 |   initialized = false;
+   79 |   stats = {
+   80 |     chunksReceived: 0,
+   81 |     segmentsDecoded: 0,
+   82 |     lastText: "",
+   83 |     lastError: null,
+   84 |     lastActivityAt: 0
+   85 |   };
+   86 |   constructor() {
+   87 |   }
+   88 |   /**
+   89 |    * Loads the model once. Returns whether the recognizer is usable.
+   90 |    * Safe to call from any thread/context; repeated calls are free.
+   91 |    */
+   92 |   ensureInitialized() {
+   93 |     if (!this.initialized) {
+   94 |       this.initialized = true;
+   95 |       this.init();
+   96 |     }
+   97 |     return this.recognizer !== null;
+   98 |   }
+   99 |   getDiagnostics() {
+  100 |     return {
+  101 |       ready: this.recognizer !== null,
+  102 |       initialized: this.initialized,
+  103 |       initError: this.initError,
+  104 |       modelDir: this.modelDir,
+  105 |       channels: Array.from(this.vads.keys()),
+  106 |       ...this.stats
+  107 |     };
+  108 |   }
+  109 |   static getInstance() {
+  110 |     if (!this.instance) {
+  111 |       this.instance = new _SherpaAutoService();
+  112 |     }
+  113 |     return this.instance;
+  114 |   }
+  115 |   static instance = null;
+  116 |   isReady() {
+  117 |     return this.recognizer !== null;
+  118 |   }
+  119 |   getInitError() {
+  120 |     return this.initError;
+  121 |   }
+  122 |   getModelDir() {
+  123 |     return this.modelDir;
+  124 |   }
+  125 |   /**
+  126 |    * Resolve `resources/models/sherpa-multilingual-auto/` for both layouts:
+  127 |    *
+  128 |    *  - Development: `app.getAppPath()` is the repository root, so the model
+  129 |    *    lives at `<root>/resources/models/...`.
+  130 |    *  - Packaged: electron-builder copies `resources/models` to
+  131 |    *    `<resources>/assets/models` (see `extraResources` in package.json),
+  132 |    *    i.e. `<process.resourcesPath>/assets/models/...`.
+  133 |    *
+  134 |    * `__dirname` fallbacks are also provided because esbuild bundles this file
+  135 |    * into `dist-electron/electron` (or `dist-electron/src/main/services` under
+  136 |    * `tsc`), where a fixed number of `..` segments is unreliable.
+  137 |    */
+  138 |   resolveModelDir() {
+  139 |     const candidates = [];
+  140 |     const safe = (read, fallback) => {
+  141 |       try {
+  142 |         return read();
+  143 |       } catch {
+  144 |         return fallback;
+  145 |       }
+  146 |     };
+  147 |     const appPath = safe(() => import_electron.app.getAppPath(), "");
+  148 |     const resourcesPath = safe(() => process.resourcesPath || "", "");
+  149 |     const isPackaged = safe(() => import_electron.app.isPackaged, false);
+  150 |     if (isPackaged && resourcesPath) {
+  151 |       candidates.push(import_path.default.join(resourcesPath, "assets", "models", MODEL_DIR_NAME));
+  152 |       candidates.push(import_path.default.join(resourcesPath, "models", MODEL_DIR_NAME));
+  153 |     }
+  154 |     if (appPath) {
+  155 |       candidates.push(import_path.default.join(appPath, "resources", "models", MODEL_DIR_NAME));
+  156 |       candidates.push(import_path.default.join(appPath, "assets", "models", MODEL_DIR_NAME));
+  157 |     }
+  158 |     candidates.push(import_path.default.join(process.cwd(), "resources", "models", MODEL_DIR_NAME));
+  159 |     candidates.push(import_path.default.join(__dirname, "..", "..", "..", "..", "resources", "models", MODEL_DIR_NAME));
+  160 |     candidates.push(import_path.default.join(__dirname, "..", "..", "resources", "models", MODEL_DIR_NAME));
+  161 |     const seen = /* @__PURE__ */ new Set();
+  162 |     for (const dir of candidates) {
+  163 |       if (!dir || seen.has(dir)) continue;
+  164 |       seen.add(dir);
+  165 |       if (this.looksLikeModelDir(dir)) return dir;
+  166 |     }
+  167 |     return null;
+  168 |   }
+  169 |   looksLikeModelDir(dir) {
+  170 |     const required = [VAD_MODEL_FILE, ENCODER_FILE, DECODER_FILE, TOKENS_FILE];
+  171 |     return required.every((file) => {
+  172 |       try {
+  173 |         return import_fs.default.existsSync(import_path.default.join(dir, file));
+  174 |       } catch {
+  175 |         return false;
+  176 |       }
+  177 |     });
+  178 |   }
+  179 |   init() {
+  180 |     try {
+  181 |       const modelDir = this.resolveModelDir();
+  182 |       if (!modelDir) {
+  183 |         this.initError = `Sherpa model directory "${MODEL_DIR_NAME}" was not found. Expected resources/models/${MODEL_DIR_NAME} in development or resources/assets/models/${MODEL_DIR_NAME} in a packaged build.`;
+  184 |         console.error(`[SherpaAuto] ${this.initError}`);
+  185 |         return;
+  186 |       }
+  187 |       this.modelDir = modelDir;
+  188 |       this.recognizer = new import_sherpa_onnx_node.default.OfflineRecognizer({
+  189 |         featConfig: {
+  190 |           sampleRate: SAMPLE_RATE,
+  191 |           featureDim: 80
+  192 |         },
+  193 |         modelConfig: {
+  194 |           whisper: {
+  195 |             encoder: import_path.default.join(modelDir, ENCODER_FILE),
+  196 |             decoder: import_path.default.join(modelDir, DECODER_FILE),
+  197 |             language: "",
+  198 |             task: "transcribe"
+  199 |           },
+  200 |           tokens: import_path.default.join(modelDir, TOKENS_FILE),
+  201 |           // Conservative for an i5-6200U (2C/4T): two intra-op threads,
+  202 |           // one inference session shared by both channels.
+  203 |           numThreads: 2,
+  204 |           provider: "cpu",
+  205 |           debug: 0
+  206 |         },
+  207 |         decodingMethod: "greedy_search"
+  208 |       });
+  209 |       console.log(`[SherpaAuto] Multilingual recognizer ready (${modelDir})`);
+  210 |     } catch (err) {
+  211 |       this.recognizer = null;
+  212 |       this.initError = err?.message ?? String(err);
+  213 |       console.error("[SherpaAuto] Failed to initialise recognizer:", err);
+  214 |     }
+  215 |   }
+  216 |   createVad() {
+  217 |     if (!this.modelDir) return null;
+  218 |     try {
+  219 |       return new import_sherpa_onnx_node.default.Vad(
+  220 |         {
+  221 |           sileroVad: {
+  222 |             model: import_path.default.join(this.modelDir, VAD_MODEL_FILE),
+  223 |             threshold: 0.45,
+  224 |             // Tuned for strong vocal commands
+  225 |             minSpeechDuration: 0.25,
+  226 |             // 250ms
+  227 |             minSilenceDuration: 0.3,
+  228 |             // 300ms
+  229 |             windowSize: 512,
+  230 |             maxSpeechDuration: 20
+  231 |           },
+  232 |           sampleRate: SAMPLE_RATE,
+  233 |           numThreads: 1,
+  234 |           provider: "cpu",
+  235 |           debug: 0
+  236 |         },
+  237 |         60
+  238 |       );
+  239 |     } catch (err) {
+  240 |       this.initError = this.initError ?? (err?.message ?? String(err));
+  241 |       console.error("[SherpaAuto] Failed to create VAD:", err);
+  242 |       return null;
+  243 |     }
+  244 |   }
+  245 |   getOrCreateVad(channel) {
+  246 |     const existing = this.vads.get(channel);
+  247 |     if (existing) return existing;
+  248 |     const created = this.createVad();
+  249 |     if (created) this.vads.set(channel, created);
+  250 |     return created;
+  251 |   }
+  252 |   processChunk(pcmChunk16kHz, channel = "default") {
+  253 |     if (!this.recognizer || !pcmChunk16kHz || pcmChunk16kHz.length === 0) {
+  254 |       return "";
+  255 |     }
+  256 |     this.stats.chunksReceived++;
+  257 |     this.stats.lastActivityAt = Date.now();
+  258 |     const vad = this.getOrCreateVad(channel);
+  259 |     if (!vad) return "";
+  260 |     try {
+  261 |       vad.acceptWaveform(pcmChunk16kHz);
+  262 |       return this.drainSegments(vad);
+  263 |     } catch (err) {
+  264 |       this.stats.lastError = err?.message ?? String(err);
+  265 |       console.error("[SherpaAuto] processChunk failed:", err);
+  266 |       return "";
+  267 |     }
+  268 |   }
+  269 |   flush(channel = "default") {
+  270 |     if (!this.recognizer) return "";
+  271 |     const vad = this.vads.get(channel);
+  272 |     if (!vad) return "";
+  273 |     try {
+  274 |       vad.flush();
+  275 |       return this.drainSegments(vad);
+  276 |     } catch (err) {
+  277 |       console.error("[SherpaAuto] flush failed:", err);
+  278 |       return "";
+  279 |     }
+  280 |   }
+  281 |   reset(channel) {
+  282 |     if (channel) {
+  283 |       const vad = this.vads.get(channel);
+  284 |       if (vad) {
+  285 |         try {
+  286 |           vad.clear();
+  287 |         } catch {
+  288 |         }
+  289 |       }
+  290 |       this.vads.delete(channel);
+  291 |       return;
+  292 |     }
+  293 |     for (const vad of this.vads.values()) {
+  294 |       try {
+  295 |         vad.clear();
+  296 |       } catch {
+  297 |       }
+  298 |     }
+  299 |     this.vads.clear();
+  300 |   }
+  301 |   drainSegments(vad) {
+  302 |     const pieces = [];
+  303 |     let guard = 0;
+  304 |     while (!vad.isEmpty() && guard < 64) {
+  305 |       guard++;
+  306 |       let segment;
+  307 |       try {
+  308 |         segment = vad.front(false);
+  309 |       } catch (err) {
+  310 |         this.stats.lastError = err?.message ?? String(err);
+  311 |         console.error(
+  312 |           "[SherpaAuto] Failed to read VAD segment:",
+  313 |           err
+  314 |         );
+  315 |         break;
+  316 |       } finally {
+  317 |         if (!vad.isEmpty()) {
+  318 |           vad.pop();
+  319 |         }
+  320 |       }
+  321 |       if (!segment?.samples?.length) {
+  322 |         continue;
+  323 |       }
+  324 |       const text = this.decodeSegment(segment.samples);
+  325 |       if (text?.trim()) {
+  326 |         this.stats.segmentsDecoded++;
+  327 |         this.stats.lastText = text.trim();
+  328 |         pieces.push(text.trim());
+  329 |       }
+  330 |     }
+  331 |     return pieces.join(" ").replace(/\s+/g, " ").trim();
+  332 |   }
+  333 |   decodeSegment(samples) {
+  334 |     if (!this.recognizer) return "";
+  335 |     const stream = this.recognizer.createStream();
+  336 |     try {
+  337 |       stream.acceptWaveform({ samples, sampleRate: SAMPLE_RATE });
+  338 |       this.recognizer.decode(stream);
+  339 |       const result = this.recognizer.getResult(stream);
+  340 |       return (result?.text ?? "").trim();
+  341 |     } catch (err) {
+  342 |       this.stats.lastError = err?.message ?? String(err);
+  343 |       console.error("[SherpaAuto] decode failed:", err);
+  344 |       return "";
+  345 |     }
+  346 |   }
+  347 | };
+  348 | var sherpaGlobal = globalThis;
+  349 | var sherpaAutoService = sherpaGlobal.__nativelySherpaAutoService ?? (sherpaGlobal.__nativelySherpaAutoService = new SherpaAutoService());
+  350 | 
+  351 | // electron/audio/SherpaSTT.ts
+  352 | var SherpaSTT = class extends import_events.EventEmitter {
+  353 |   channel;
+  354 |   inputSampleRate = 48e3;
+  355 |   isActive = false;
+  356 |   lastErrorAt = 0;
+  357 |   constructor(channel = "default") {
+  358 |     super();
+  359 |     this.channel = channel;
+  360 |     if (!sherpaAutoService.ensureInitialized()) {
+  361 |       throw new Error(
+  362 |         sherpaAutoService.getInitError() || "Sherpa-ONNX STT is not initialized. Check that the sherpa-multilingual-auto model is installed."
+  363 |       );
+  364 |     }
+  365 |   }
+  366 |   start() {
+  367 |     if (this.isActive) return;
+  368 |     this.isActive = true;
+  369 |     sherpaAutoService.reset(this.channel);
+  370 |   }
+  371 |   stop() {
+  372 |     if (this.isActive) {
+  373 |       this.flush();
+  374 |     }
+  375 |     this.isActive = false;
+  376 |     sherpaAutoService.reset(this.channel);
+  377 |   }
+  378 |   finalize() {
+  379 |     this.flush();
+  380 |   }
+  381 |   notifySpeechEnded() {
+  382 |     this.flush();
+  383 |   }
+  384 |   write(chunk) {
+  385 |     if (!this.isActive || !chunk || chunk.length === 0) return;
+  386 |     try {
+  387 |       const samples = resampleToF32(chunk, this.inputSampleRate);
+  388 |       const text = sherpaAutoService.processChunk(samples, this.channel);
+  389 |       this.emitTranscript(text);
+  390 |     } catch (err) {
+  391 |       this.reportError(err);
+  392 |     }
+  393 |   }
+  394 |   setSampleRate(rate) {
+  395 |     if (Number.isFinite(rate) && rate > 0) {
+  396 |       this.inputSampleRate = rate;
+  397 |     }
+  398 |   }
+  399 |   setAudioChannelCount(_count) {
+  400 |   }
+  401 |   setRecognitionLanguage(_language) {
+  402 |   }
+  403 |   setCredentials(_path) {
+  404 |   }
+  405 |   flush() {
+  406 |     try {
+  407 |       const text = sherpaAutoService.flush(this.channel);
+  408 |       this.emitTranscript(text);
+  409 |     } catch (err) {
+  410 |       this.reportError(err);
+  411 |     }
+  412 |   }
+  413 |   emitTranscript(text) {
+  414 |     const cleaned = (text || "").trim();
+  415 |     if (!cleaned) return;
+  416 |     const segment = {
+  417 |       text: cleaned,
+  418 |       isFinal: true,
+  419 |       confidence: 0.9
+  420 |     };
+  421 |     this.emit("transcript", segment);
+  422 |   }
+  423 |   reportError(err) {
+  424 |     const now = Date.now();
+  425 |     if (now - this.lastErrorAt < 5e3) return;
+  426 |     this.lastErrorAt = now;
+  427 |     const error = err instanceof Error ? err : new Error(String(err));
+  428 |     console.error(`[SherpaSTT:${this.channel}]`, error);
+  429 |     if (this.listenerCount("error") > 0) {
+  430 |       this.emit("error", error);
+  431 |     }
+  432 |   }
+  433 | };
+  434 | // Annotate the CommonJS export names for ESM import in node:
+  435 | 0 && (module.exports = {
+  436 |   SherpaSTT
+  437 | });
+  438 | //# sourceMappingURL=SherpaSTT.js.map
+

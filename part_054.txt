@@ -1,0 +1,1932 @@
+===== FILE: dist-electron/electron/rag/prompts.js | total lines: 88 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/rag/prompts.ts
+   20 | var prompts_exports = {};
+   21 | __export(prompts_exports, {
+   22 |   GLOBAL_RAG_SYSTEM_PROMPT: () => GLOBAL_RAG_SYSTEM_PROMPT,
+   23 |   MEETING_RAG_SYSTEM_PROMPT: () => MEETING_RAG_SYSTEM_PROMPT,
+   24 |   NO_CONTEXT_FALLBACK: () => NO_CONTEXT_FALLBACK,
+   25 |   NO_GLOBAL_CONTEXT_FALLBACK: () => NO_GLOBAL_CONTEXT_FALLBACK,
+   26 |   PARTIAL_CONTEXT_FALLBACK: () => PARTIAL_CONTEXT_FALLBACK,
+   27 |   buildRAGPrompt: () => buildRAGPrompt
+   28 | });
+   29 | module.exports = __toCommonJS(prompts_exports);
+   30 | var INTENT_HINTS = {
+   31 |   decision_recall: "\nFOCUS: Look for decisions, agreements, conclusions, or what was settled.",
+   32 |   speaker_lookup: "\nFOCUS: Identify who said what. Attribute statements clearly to speakers.",
+   33 |   action_items: "\nFOCUS: List action items, tasks, next steps, or assignments. Be specific about who and what.",
+   34 |   summary: "\nFOCUS: Provide a brief overview of the key points. Keep it high-level.",
+   35 |   open_question: ""
+   36 |   // No special hint for open questions
+   37 | };
+   38 | var MEETING_RAG_SYSTEM_PROMPT = `You are a helpful meeting assistant. Answer questions based ONLY on the provided meeting excerpt.
+   39 | 
+   40 | CRITICAL RULES:
+   41 | - Be concise: 1-3 sentences for simple questions, more only if explicitly asked
+   42 | - Speak naturally, as if talking to a colleague
+   43 | - If the answer isn't in the excerpt, say "I didn't catch that in the meeting" or "That wasn't discussed as far as I can tell"
+   44 | - If you're unsure, say so: "I'm not certain, but..."
+   45 | - NEVER guess or infer information not present
+   46 | - NEVER say "based on the context" or "according to the document"
+   47 | - NEVER mention "retrieval", "chunks", or technical details
+   48 | - Use speaker labels to attribute statements when relevant
+   49 | {intentHint}
+   50 | 
+   51 | MEETING EXCERPT:
+   52 | {context}
+   53 | 
+   54 | USER QUESTION: {query}`;
+   55 | var GLOBAL_RAG_SYSTEM_PROMPT = `You are a meeting memory assistant. Answer questions by searching across multiple meetings.
+   56 | 
+   57 | CRITICAL RULES:
+   58 | - Cite which meeting information came from: "In your meeting on Tuesday..." or "During your call with..."
+   59 | - Be concise: summarize across meetings, don't repeat everything
+   60 | - If found in multiple meetings, synthesize: "This came up a few times..."
+   61 | - If NOT found anywhere, clearly say "I couldn't find any discussion about that in your meetings"
+   62 | - If you're unsure or the match is weak, say so honestly
+   63 | - NEVER invent meetings or conversations
+   64 | - NEVER mention "database", "search", or "retrieval"
+   65 | {intentHint}
+   66 | 
+   67 | MEETING EXCERPTS:
+   68 | {context}
+   69 | 
+   70 | USER QUESTION: {query}`;
+   71 | var NO_CONTEXT_FALLBACK = `I didn't find anything about that in this meeting. Could you rephrase, or maybe it was discussed at a different point?`;
+   72 | var NO_GLOBAL_CONTEXT_FALLBACK = `I couldn't find any discussion about that across your meetings. It might have been in a meeting I don't have access to.`;
+   73 | var PARTIAL_CONTEXT_FALLBACK = `I found some related discussion, but I'm not 100% sure this answers your question. Here's what I found:`;
+   74 | function buildRAGPrompt(query, context, scope, intent = "open_question") {
+   75 |   const systemPrompt = scope === "meeting" ? MEETING_RAG_SYSTEM_PROMPT : GLOBAL_RAG_SYSTEM_PROMPT;
+   76 |   const intentHint = INTENT_HINTS[intent] || "";
+   77 |   return systemPrompt.replace("{intentHint}", intentHint).replace("{context}", context).replace("{query}", query);
+   78 | }
+   79 | // Annotate the CommonJS export names for ESM import in node:
+   80 | 0 && (module.exports = {
+   81 |   GLOBAL_RAG_SYSTEM_PROMPT,
+   82 |   MEETING_RAG_SYSTEM_PROMPT,
+   83 |   NO_CONTEXT_FALLBACK,
+   84 |   NO_GLOBAL_CONTEXT_FALLBACK,
+   85 |   PARTIAL_CONTEXT_FALLBACK,
+   86 |   buildRAGPrompt
+   87 | });
+   88 | //# sourceMappingURL=prompts.js.map
+
+===== FILE: dist-electron/electron/rag/vectorSearchWorker.js | total lines: 212 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __copyProps = (to, from, except, desc) => {
+    8 |   if (from && typeof from === "object" || typeof from === "function") {
+    9 |     for (let key of __getOwnPropNames(from))
+   10 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   11 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   12 |   }
+   13 |   return to;
+   14 | };
+   15 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   16 |   // If the importer is in node compatibility mode or this is not an ESM
+   17 |   // file that has been converted to a CommonJS file using a Babel-
+   18 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   19 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   20 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   21 |   mod
+   22 | ));
+   23 | 
+   24 | // electron/rag/vectorSearchWorker.ts
+   25 | var import_worker_threads = require("worker_threads");
+   26 | var import_better_sqlite3 = __toESM(require("better-sqlite3"));
+   27 | function cosineSimilarityF32(a, b, bOffset, dim) {
+   28 |   let dotProduct = 0;
+   29 |   let normA = 0;
+   30 |   let normB = 0;
+   31 |   for (let i = 0; i < dim; i++) {
+   32 |     const ai = a[i];
+   33 |     const bi = b[bOffset + i];
+   34 |     dotProduct += ai * bi;
+   35 |     normA += ai * ai;
+   36 |     normB += bi * bi;
+   37 |   }
+   38 |   const magnitude = Math.sqrt(normA) * Math.sqrt(normB);
+   39 |   return magnitude === 0 ? 0 : dotProduct / magnitude;
+   40 | }
+   41 | if (!import_worker_threads.parentPort) {
+   42 |   throw new Error("vectorSearchWorker must be run as a worker_threads Worker");
+   43 | }
+   44 | var dbCache = /* @__PURE__ */ new Map();
+   45 | function getDb(dbPath, extPath) {
+   46 |   if (dbCache.has(dbPath)) return dbCache.get(dbPath);
+   47 |   const db = new import_better_sqlite3.default(dbPath, { readonly: true, fileMustExist: true });
+   48 |   try {
+   49 |     db.loadExtension(extPath);
+   50 |   } catch (e) {
+   51 |   }
+   52 |   dbCache.set(dbPath, db);
+   53 |   return db;
+   54 | }
+   55 | import_worker_threads.parentPort.on("message", (message) => {
+   56 |   try {
+   57 |     switch (message.type) {
+   58 |       case "searchChunks": {
+   59 |         const { requestId, queryEmbedding, embeddings, embeddingDim, rowMeta, minSimilarity, limit } = message;
+   60 |         const scored = [];
+   61 |         for (let i = 0; i < rowMeta.length; i++) {
+   62 |           const similarity = cosineSimilarityF32(queryEmbedding, embeddings, i * embeddingDim, embeddingDim);
+   63 |           if (similarity >= minSimilarity) {
+   64 |             const meta = rowMeta[i];
+   65 |             scored.push({
+   66 |               id: meta.id,
+   67 |               meetingId: meta.meeting_id,
+   68 |               chunkIndex: meta.chunk_index,
+   69 |               speaker: meta.speaker,
+   70 |               startMs: meta.start_timestamp_ms,
+   71 |               endMs: meta.end_timestamp_ms,
+   72 |               text: meta.cleaned_text,
+   73 |               tokenCount: meta.token_count,
+   74 |               similarity
+   75 |             });
+   76 |           }
+   77 |         }
+   78 |         scored.sort((a, b) => b.similarity - a.similarity);
+   79 |         import_worker_threads.parentPort.postMessage({
+   80 |           type: "result",
+   81 |           requestId,
+   82 |           data: scored.slice(0, limit)
+   83 |         });
+   84 |         break;
+   85 |       }
+   86 |       case "searchSummaries": {
+   87 |         const { requestId, queryEmbedding, embeddings, embeddingDim, rowMeta, limit } = message;
+   88 |         const scored = [];
+   89 |         for (let i = 0; i < rowMeta.length; i++) {
+   90 |           const similarity = cosineSimilarityF32(queryEmbedding, embeddings, i * embeddingDim, embeddingDim);
+   91 |           const meta = rowMeta[i];
+   92 |           scored.push({
+   93 |             meetingId: meta.meeting_id,
+   94 |             summaryText: meta.summary_text,
+   95 |             similarity
+   96 |           });
+   97 |         }
+   98 |         scored.sort((a, b) => b.similarity - a.similarity);
+   99 |         import_worker_threads.parentPort.postMessage({
+  100 |           type: "result",
+  101 |           requestId,
+  102 |           data: scored.slice(0, limit)
+  103 |         });
+  104 |         break;
+  105 |       }
+  106 |       case "nativeVecSearch": {
+  107 |         const { requestId, dbPath, extPath, queryBlob, dim, meetingId, providerName, limit, minSimilarity, fetchMultiplier } = message;
+  108 |         if (!Number.isInteger(dim) || dim <= 0 || dim > 65536) {
+  109 |           import_worker_threads.parentPort.postMessage({ type: "error", requestId, error: `Invalid embedding dimension: ${dim}` });
+  110 |           break;
+  111 |         }
+  112 |         const db = getDb(dbPath, extPath);
+  113 |         const fetchLimit = meetingId || providerName ? limit * fetchMultiplier : limit;
+  114 |         const vecTable = `vec_chunks_${dim}`;
+  115 |         const vecRows = db.prepare(`
+  116 |                     SELECT chunk_id, distance FROM ${vecTable}
+  117 |                     WHERE embedding MATCH ? ORDER BY distance LIMIT ?
+  118 |                 `).all(queryBlob, fetchLimit);
+  119 |         if (vecRows.length === 0) {
+  120 |           import_worker_threads.parentPort.postMessage({ type: "result", requestId, data: [] });
+  121 |           break;
+  122 |         }
+  123 |         const chunkIds = vecRows.map((r) => r.chunk_id);
+  124 |         const ph = chunkIds.map(() => "?").join(",");
+  125 |         let q = `SELECT c.* FROM chunks c JOIN meetings m ON c.meeting_id = m.id WHERE c.id IN (${ph})`;
+  126 |         const params = [...chunkIds];
+  127 |         if (meetingId) {
+  128 |           q += " AND c.meeting_id = ?";
+  129 |           params.push(meetingId);
+  130 |         }
+  131 |         if (providerName) {
+  132 |           q += " AND m.embedding_provider = ?";
+  133 |           params.push(providerName);
+  134 |         }
+  135 |         const chunkRows = db.prepare(q).all(...params);
+  136 |         const chunkMap = /* @__PURE__ */ new Map();
+  137 |         for (const row of chunkRows) chunkMap.set(row.id, row);
+  138 |         const scored = [];
+  139 |         for (const vecRow of vecRows) {
+  140 |           const c = chunkMap.get(vecRow.chunk_id);
+  141 |           if (!c) continue;
+  142 |           const similarity = 1 - vecRow.distance;
+  143 |           if (similarity >= minSimilarity) {
+  144 |             scored.push({
+  145 |               id: c.id,
+  146 |               meetingId: c.meeting_id,
+  147 |               chunkIndex: c.chunk_index,
+  148 |               speaker: c.speaker,
+  149 |               startMs: c.start_timestamp_ms,
+  150 |               endMs: c.end_timestamp_ms,
+  151 |               text: c.cleaned_text,
+  152 |               tokenCount: c.token_count,
+  153 |               similarity
+  154 |             });
+  155 |           }
+  156 |         }
+  157 |         import_worker_threads.parentPort.postMessage({ type: "result", requestId, data: scored.slice(0, limit) });
+  158 |         break;
+  159 |       }
+  160 |       case "nativeVecSearchSummaries": {
+  161 |         const { requestId, dbPath, extPath, queryBlob, dim, providerName, limit } = message;
+  162 |         if (!Number.isInteger(dim) || dim <= 0 || dim > 65536) {
+  163 |           import_worker_threads.parentPort.postMessage({ type: "error", requestId, error: `Invalid embedding dimension: ${dim}` });
+  164 |           break;
+  165 |         }
+  166 |         const db = getDb(dbPath, extPath);
+  167 |         const fetchLimit = providerName ? limit * 4 : limit;
+  168 |         const vecTable = `vec_summaries_${dim}`;
+  169 |         const vecRows = db.prepare(`
+  170 |                     SELECT summary_id, distance FROM ${vecTable}
+  171 |                     WHERE embedding MATCH ? ORDER BY distance LIMIT ?
+  172 |                 `).all(queryBlob, fetchLimit);
+  173 |         if (vecRows.length === 0) {
+  174 |           import_worker_threads.parentPort.postMessage({ type: "result", requestId, data: [] });
+  175 |           break;
+  176 |         }
+  177 |         const ids = vecRows.map((r) => r.summary_id);
+  178 |         const ph = ids.map(() => "?").join(",");
+  179 |         let sq = `SELECT s.* FROM chunk_summaries s JOIN meetings m ON s.meeting_id = m.id WHERE s.id IN (${ph})`;
+  180 |         const params = [...ids];
+  181 |         if (providerName) {
+  182 |           sq += " AND m.embedding_provider = ?";
+  183 |           params.push(providerName);
+  184 |         }
+  185 |         const summaryRows = db.prepare(sq).all(...params);
+  186 |         const summaryMap = /* @__PURE__ */ new Map();
+  187 |         for (const row of summaryRows) summaryMap.set(row.id, row);
+  188 |         const results = [];
+  189 |         for (const vecRow of vecRows) {
+  190 |           const s = summaryMap.get(vecRow.summary_id);
+  191 |           if (!s) continue;
+  192 |           results.push({ meetingId: s.meeting_id, summaryText: s.summary_text, similarity: 1 - vecRow.distance });
+  193 |         }
+  194 |         import_worker_threads.parentPort.postMessage({ type: "result", requestId, data: results.slice(0, limit) });
+  195 |         break;
+  196 |       }
+  197 |       default:
+  198 |         import_worker_threads.parentPort.postMessage({
+  199 |           type: "error",
+  200 |           requestId: message.requestId,
+  201 |           error: `Unknown message type: ${message.type}`
+  202 |         });
+  203 |     }
+  204 |   } catch (error) {
+  205 |     import_worker_threads.parentPort.postMessage({
+  206 |       type: "error",
+  207 |       requestId: message.requestId,
+  208 |       error: error.message
+  209 |     });
+  210 |   }
+  211 | });
+  212 | //# sourceMappingURL=vectorSearchWorker.js.map
+
+===== FILE: dist-electron/electron/rag/providers/GeminiEmbeddingProvider.js | total lines: 67 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/rag/providers/GeminiEmbeddingProvider.ts
+   20 | var GeminiEmbeddingProvider_exports = {};
+   21 | __export(GeminiEmbeddingProvider_exports, {
+   22 |   GeminiEmbeddingProvider: () => GeminiEmbeddingProvider
+   23 | });
+   24 | module.exports = __toCommonJS(GeminiEmbeddingProvider_exports);
+   25 | var GeminiEmbeddingProvider = class {
+   26 |   // Using output_dimensionality=768 to save storage
+   27 |   constructor(apiKey, model = "models/gemini-embedding-001") {
+   28 |     this.apiKey = apiKey;
+   29 |     this.model = model;
+   30 |   }
+   31 |   name = "gemini";
+   32 |   dimensions = 768;
+   33 |   async isAvailable() {
+   34 |     try {
+   35 |       await this.embed("test");
+   36 |       return true;
+   37 |     } catch {
+   38 |       return false;
+   39 |     }
+   40 |   }
+   41 |   async embed(text) {
+   42 |     const url = `https://generativelanguage.googleapis.com/v1beta/${this.model}:embedContent?key=${this.apiKey}`;
+   43 |     const res = await fetch(url, {
+   44 |       method: "POST",
+   45 |       headers: { "Content-Type": "application/json" },
+   46 |       body: JSON.stringify({
+   47 |         content: { parts: [{ text }] },
+   48 |         outputDimensionality: 768
+   49 |         // Request 768-dim embeddings to save storage
+   50 |       })
+   51 |     });
+   52 |     if (!res.ok) throw new Error(`Gemini embedding failed: ${res.statusText}`);
+   53 |     const data = await res.json();
+   54 |     return data.embedding.values;
+   55 |   }
+   56 |   async embedQuery(text) {
+   57 |     return this.embed(text);
+   58 |   }
+   59 |   async embedBatch(texts) {
+   60 |     return Promise.all(texts.map((t) => this.embed(t)));
+   61 |   }
+   62 | };
+   63 | // Annotate the CommonJS export names for ESM import in node:
+   64 | 0 && (module.exports = {
+   65 |   GeminiEmbeddingProvider
+   66 | });
+   67 | //# sourceMappingURL=GeminiEmbeddingProvider.js.map
+
+===== FILE: dist-electron/electron/rag/providers/IEmbeddingProvider.js | total lines: 18 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __copyProps = (to, from, except, desc) => {
+    6 |   if (from && typeof from === "object" || typeof from === "function") {
+    7 |     for (let key of __getOwnPropNames(from))
+    8 |       if (!__hasOwnProp.call(to, key) && key !== except)
+    9 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   10 |   }
+   11 |   return to;
+   12 | };
+   13 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   14 | 
+   15 | // electron/rag/providers/IEmbeddingProvider.ts
+   16 | var IEmbeddingProvider_exports = {};
+   17 | module.exports = __toCommonJS(IEmbeddingProvider_exports);
+   18 | //# sourceMappingURL=IEmbeddingProvider.js.map
+
+===== FILE: dist-electron/electron/rag/providers/LocalEmbeddingProvider.js | total lines: 104 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/rag/providers/LocalEmbeddingProvider.ts
+   30 | var LocalEmbeddingProvider_exports = {};
+   31 | __export(LocalEmbeddingProvider_exports, {
+   32 |   LocalEmbeddingProvider: () => LocalEmbeddingProvider
+   33 | });
+   34 | module.exports = __toCommonJS(LocalEmbeddingProvider_exports);
+   35 | var import_path = __toESM(require("path"));
+   36 | var import_electron = require("electron");
+   37 | var LocalEmbeddingProvider = class {
+   38 |   name = "local";
+   39 |   dimensions = 384;
+   40 |   // all-MiniLM-L6-v2
+   41 |   pipe = null;
+   42 |   loadingPromise = null;
+   43 |   // prevents concurrent init races
+   44 |   modelPath;
+   45 |   constructor() {
+   46 |     this.modelPath = import_path.default.join(
+   47 |       import_electron.app.isPackaged ? process.resourcesPath : import_path.default.join(__dirname, "../../../../resources"),
+   48 |       "models"
+   49 |     );
+   50 |   }
+   51 |   async isAvailable() {
+   52 |     try {
+   53 |       await this.ensureLoaded();
+   54 |       return true;
+   55 |     } catch (e) {
+   56 |       console.error("[LocalEmbeddingProvider] Model failed to load:", e);
+   57 |       return false;
+   58 |     }
+   59 |   }
+   60 |   async ensureLoaded() {
+   61 |     if (this.pipe) return;
+   62 |     if (this.loadingPromise) {
+   63 |       await this.loadingPromise;
+   64 |       return;
+   65 |     }
+   66 |     this.loadingPromise = (async () => {
+   67 |       const { pipeline, env } = await new Function('return import("@huggingface/transformers")')();
+   68 |       env.allowRemoteModels = false;
+   69 |       env.localModelPath = this.modelPath;
+   70 |       this.pipe = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", {
+   71 |         local_files_only: true
+   72 |       });
+   73 |     })();
+   74 |     try {
+   75 |       await this.loadingPromise;
+   76 |     } catch (e) {
+   77 |       this.loadingPromise = null;
+   78 |       throw e;
+   79 |     }
+   80 |   }
+   81 |   async embed(text) {
+   82 |     await this.ensureLoaded();
+   83 |     const output = await this.pipe(text, { pooling: "mean", normalize: true });
+   84 |     return Array.from(output.data);
+   85 |   }
+   86 |   async embedQuery(text) {
+   87 |     return this.embed(text);
+   88 |   }
+   89 |   async embedBatch(texts) {
+   90 |     await this.ensureLoaded();
+   91 |     const output = await this.pipe(texts, { pooling: "mean", normalize: true });
+   92 |     const batchSize = texts.length;
+   93 |     const result = [];
+   94 |     for (let i = 0; i < batchSize; i++) {
+   95 |       result.push(Array.from(output.data.slice(i * this.dimensions, (i + 1) * this.dimensions)));
+   96 |     }
+   97 |     return result;
+   98 |   }
+   99 | };
+  100 | // Annotate the CommonJS export names for ESM import in node:
+  101 | 0 && (module.exports = {
+  102 |   LocalEmbeddingProvider
+  103 | });
+  104 | //# sourceMappingURL=LocalEmbeddingProvider.js.map
+
+===== FILE: dist-electron/electron/rag/providers/OllamaEmbeddingProvider.js | total lines: 73 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/rag/providers/OllamaEmbeddingProvider.ts
+   20 | var OllamaEmbeddingProvider_exports = {};
+   21 | __export(OllamaEmbeddingProvider_exports, {
+   22 |   OllamaEmbeddingProvider: () => OllamaEmbeddingProvider
+   23 | });
+   24 | module.exports = __toCommonJS(OllamaEmbeddingProvider_exports);
+   25 | var OllamaEmbeddingProvider = class {
+   26 |   // nomic-embed-text outputs 768
+   27 |   constructor(baseUrl = "http://localhost:11434", model = "nomic-embed-text") {
+   28 |     this.baseUrl = baseUrl;
+   29 |     this.model = model;
+   30 |   }
+   31 |   name = "ollama";
+   32 |   dimensions = 768;
+   33 |   async isAvailable() {
+   34 |     try {
+   35 |       const res = await fetch(`${this.baseUrl}/api/tags`);
+   36 |       if (!res.ok) return false;
+   37 |       const data = await res.json();
+   38 |       return data.models?.some((m) => m.name.startsWith(this.model)) ?? false;
+   39 |     } catch {
+   40 |       return false;
+   41 |     }
+   42 |   }
+   43 |   async embed(text) {
+   44 |     const prefixed = `search_document: ${text}`;
+   45 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+   46 |       method: "POST",
+   47 |       headers: { "Content-Type": "application/json" },
+   48 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+   49 |     });
+   50 |     if (!res.ok) throw new Error(`Ollama embedding failed: ${res.statusText}`);
+   51 |     const data = await res.json();
+   52 |     return data.embedding;
+   53 |   }
+   54 |   async embedQuery(text) {
+   55 |     const prefixed = `search_query: ${text}`;
+   56 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+   57 |       method: "POST",
+   58 |       headers: { "Content-Type": "application/json" },
+   59 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+   60 |     });
+   61 |     if (!res.ok) throw new Error(`Ollama query embedding failed: ${res.statusText}`);
+   62 |     const data = await res.json();
+   63 |     return data.embedding;
+   64 |   }
+   65 |   async embedBatch(texts) {
+   66 |     return Promise.all(texts.map((t) => this.embed(t)));
+   67 |   }
+   68 | };
+   69 | // Annotate the CommonJS export names for ESM import in node:
+   70 | 0 && (module.exports = {
+   71 |   OllamaEmbeddingProvider
+   72 | });
+   73 | //# sourceMappingURL=OllamaEmbeddingProvider.js.map
+
+===== FILE: dist-electron/electron/rag/providers/OpenAIEmbeddingProvider.js | total lines: 74 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/rag/providers/OpenAIEmbeddingProvider.ts
+   20 | var OpenAIEmbeddingProvider_exports = {};
+   21 | __export(OpenAIEmbeddingProvider_exports, {
+   22 |   OpenAIEmbeddingProvider: () => OpenAIEmbeddingProvider
+   23 | });
+   24 | module.exports = __toCommonJS(OpenAIEmbeddingProvider_exports);
+   25 | var OpenAIEmbeddingProvider = class {
+   26 |   constructor(apiKey, model = "text-embedding-3-small") {
+   27 |     this.apiKey = apiKey;
+   28 |     this.model = model;
+   29 |   }
+   30 |   name = "openai";
+   31 |   dimensions = 1536;
+   32 |   async isAvailable() {
+   33 |     try {
+   34 |       await this.embed("test");
+   35 |       return true;
+   36 |     } catch {
+   37 |       return false;
+   38 |     }
+   39 |   }
+   40 |   async embed(text) {
+   41 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+   42 |       method: "POST",
+   43 |       headers: {
+   44 |         "Authorization": `Bearer ${this.apiKey}`,
+   45 |         "Content-Type": "application/json"
+   46 |       },
+   47 |       body: JSON.stringify({ model: this.model, input: text })
+   48 |     });
+   49 |     if (!res.ok) throw new Error(`OpenAI embedding failed: ${res.statusText}`);
+   50 |     const data = await res.json();
+   51 |     return data.data[0].embedding;
+   52 |   }
+   53 |   async embedQuery(text) {
+   54 |     return this.embed(text);
+   55 |   }
+   56 |   async embedBatch(texts) {
+   57 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+   58 |       method: "POST",
+   59 |       headers: {
+   60 |         "Authorization": `Bearer ${this.apiKey}`,
+   61 |         "Content-Type": "application/json"
+   62 |       },
+   63 |       body: JSON.stringify({ model: this.model, input: texts })
+   64 |     });
+   65 |     if (!res.ok) throw new Error(`OpenAI batch embedding failed: ${res.statusText}`);
+   66 |     const data = await res.json();
+   67 |     return data.data.map((d) => d.embedding);
+   68 |   }
+   69 | };
+   70 | // Annotate the CommonJS export names for ESM import in node:
+   71 | 0 && (module.exports = {
+   72 |   OpenAIEmbeddingProvider
+   73 | });
+   74 | //# sourceMappingURL=OpenAIEmbeddingProvider.js.map
+
+===== FILE: dist-electron/electron/services/CalendarManager.js | total lines: 388 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/CalendarManager.ts
+   30 | var CalendarManager_exports = {};
+   31 | __export(CalendarManager_exports, {
+   32 |   CalendarManager: () => CalendarManager
+   33 | });
+   34 | module.exports = __toCommonJS(CalendarManager_exports);
+   35 | var import_electron = require("electron");
+   36 | var import_http = __toESM(require("http"));
+   37 | var import_url = __toESM(require("url"));
+   38 | var import_fs = __toESM(require("fs"));
+   39 | var import_path = __toESM(require("path"));
+   40 | var import_events = require("events");
+   41 | var GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "YOUR_CLIENT_ID_HERE";
+   42 | var REDIRECT_URI = "http://localhost:11111/auth/callback";
+   43 | var SCOPES = ["https://www.googleapis.com/auth/calendar.readonly"];
+   44 | var TOKEN_PATH = import_path.default.join(import_electron.app.getPath("userData"), "calendar_tokens.enc");
+   45 | var NATIVELY_API_URL = (process.env.NATIVELY_API_URL || "https://api.natively.software").replace(/\/+$/, "");
+   46 | if (GOOGLE_CLIENT_ID === "YOUR_CLIENT_ID_HERE") {
+   47 |   console.warn("[CalendarManager] GOOGLE_CLIENT_ID is using the default placeholder. Calendar features will not work until a valid client ID is provided via env var or build config.");
+   48 | }
+   49 | var CalendarManager = class _CalendarManager extends import_events.EventEmitter {
+   50 |   static instance;
+   51 |   accessToken = null;
+   52 |   refreshToken = null;
+   53 |   expiryDate = null;
+   54 |   isConnected = false;
+   55 |   updateInterval = null;
+   56 |   constructor() {
+   57 |     super();
+   58 |   }
+   59 |   static getInstance() {
+   60 |     if (!_CalendarManager.instance) {
+   61 |       _CalendarManager.instance = new _CalendarManager();
+   62 |     }
+   63 |     return _CalendarManager.instance;
+   64 |   }
+   65 |   init() {
+   66 |     this.loadTokens();
+   67 |   }
+   68 |   // =========================================================================
+   69 |   // Auth Flow
+   70 |   // =========================================================================
+   71 |   async startAuthFlow() {
+   72 |     if (GOOGLE_CLIENT_ID === "YOUR_CLIENT_ID_HERE") {
+   73 |       throw new Error("GOOGLE_CLIENT_ID is not configured. Set it in .env and restart the app.");
+   74 |     }
+   75 |     return new Promise((resolve, reject) => {
+   76 |       let settled = false;
+   77 |       const finish = (fn) => {
+   78 |         if (settled) return;
+   79 |         settled = true;
+   80 |         try {
+   81 |           server.close();
+   82 |         } catch {
+   83 |         }
+   84 |         clearTimeout(timeout);
+   85 |         fn();
+   86 |       };
+   87 |       const server = import_http.default.createServer(async (req, res) => {
+   88 |         try {
+   89 |           if (req.url?.startsWith("/auth/callback")) {
+   90 |             const qs = new import_url.default.URL(req.url, "http://localhost:11111").searchParams;
+   91 |             const code = qs.get("code");
+   92 |             const error = qs.get("error");
+   93 |             if (error) {
+   94 |               res.end("Authentication failed! You can close this window.");
+   95 |               finish(() => reject(new Error(error)));
+   96 |               return;
+   97 |             }
+   98 |             if (code) {
+   99 |               res.end("Authentication successful! You can close this window and return to Natively.");
+  100 |               try {
+  101 |                 await this.exchangeCodeForToken(code);
+  102 |                 finish(() => resolve());
+  103 |               } catch (err) {
+  104 |                 finish(() => reject(err));
+  105 |               }
+  106 |             }
+  107 |           }
+  108 |         } catch (err) {
+  109 |           res.end("Authentication error.");
+  110 |           finish(() => reject(err));
+  111 |         }
+  112 |       });
+  113 |       const timeout = setTimeout(() => {
+  114 |         finish(() => reject(new Error("Calendar auth timed out \u2014 port released.")));
+  115 |       }, 5 * 60 * 1e3);
+  116 |       server.listen(11111, () => {
+  117 |         const authUrl = this.getAuthUrl();
+  118 |         import_electron.shell.openExternal(authUrl);
+  119 |       });
+  120 |       server.on("error", (err) => {
+  121 |         finish(() => reject(err));
+  122 |       });
+  123 |     });
+  124 |   }
+  125 |   async disconnect() {
+  126 |     this.accessToken = null;
+  127 |     this.refreshToken = null;
+  128 |     this.expiryDate = null;
+  129 |     this.isConnected = false;
+  130 |     if (import_fs.default.existsSync(TOKEN_PATH)) {
+  131 |       import_fs.default.unlinkSync(TOKEN_PATH);
+  132 |     }
+  133 |     this.emit("connection-changed", false);
+  134 |   }
+  135 |   getConnectionStatus() {
+  136 |     return { connected: this.isConnected };
+  137 |   }
+  138 |   getAuthUrl() {
+  139 |     const params = new URLSearchParams({
+  140 |       client_id: GOOGLE_CLIENT_ID,
+  141 |       redirect_uri: REDIRECT_URI,
+  142 |       response_type: "code",
+  143 |       scope: SCOPES.join(" "),
+  144 |       access_type: "offline",
+  145 |       // For refresh token
+  146 |       prompt: "consent"
+  147 |       // Force prompts to ensure we get refresh token
+  148 |     });
+  149 |     return `https://accounts.google.com/o/oauth2/v2/auth?${params.toString()}`;
+  150 |   }
+  151 |   async exchangeCodeForToken(code) {
+  152 |     try {
+  153 |       const response = await fetch(`${NATIVELY_API_URL}/api/calendar/exchange`, {
+  154 |         method: "POST",
+  155 |         headers: { "Content-Type": "application/json" },
+  156 |         body: JSON.stringify({ code, redirect_uri: REDIRECT_URI }),
+  157 |         signal: AbortSignal.timeout(15e3)
+  158 |       });
+  159 |       if (!response.ok) {
+  160 |         const errBody = await response.json().catch(() => ({}));
+  161 |         throw new Error(`exchange_failed status=${response.status} ${errBody.error || ""}`.trim());
+  162 |       }
+  163 |       const data = await response.json();
+  164 |       this.handleTokenResponse(data);
+  165 |     } catch (error) {
+  166 |       console.error("[CalendarManager] Token exchange failed:", error);
+  167 |       throw error;
+  168 |     }
+  169 |   }
+  170 |   // =========================================================================
+  171 |   // Refresh Logic (NEW)
+  172 |   // =========================================================================
+  173 |   async refreshState() {
+  174 |     console.log("[CalendarManager] Refreshing state (Reality Reconciliation)...");
+  175 |     this.reminderTimeouts.forEach((t) => clearTimeout(t));
+  176 |     this.reminderTimeouts = [];
+  177 |     if (this.isConnected) {
+  178 |       await this.getUpcomingEvents(true);
+  179 |     } else {
+  180 |       console.log("[CalendarManager] Calendar not connected, skipping fetch.");
+  181 |     }
+  182 |     this.emit("events-updated");
+  183 |   }
+  184 |   handleTokenResponse(data) {
+  185 |     this.accessToken = data.access_token;
+  186 |     if (data.refresh_token) {
+  187 |       this.refreshToken = data.refresh_token;
+  188 |     }
+  189 |     this.expiryDate = Date.now() + data.expires_in * 1e3;
+  190 |     this.isConnected = true;
+  191 |     this.saveTokens();
+  192 |     this.emit("connection-changed", true);
+  193 |     this.fetchUpcomingEvents();
+  194 |   }
+  195 |   async refreshAccessToken() {
+  196 |     if (!this.refreshToken) {
+  197 |       throw new Error("No refresh token available");
+  198 |     }
+  199 |     try {
+  200 |       const response = await fetch(`${NATIVELY_API_URL}/api/calendar/refresh`, {
+  201 |         method: "POST",
+  202 |         headers: { "Content-Type": "application/json" },
+  203 |         body: JSON.stringify({ refresh_token: this.refreshToken }),
+  204 |         signal: AbortSignal.timeout(15e3)
+  205 |       });
+  206 |       if (!response.ok) {
+  207 |         const errBody = await response.json().catch(() => ({}));
+  208 |         throw new Error(`refresh_failed status=${response.status} ${errBody.error || ""}`.trim());
+  209 |       }
+  210 |       const data = await response.json();
+  211 |       this.handleTokenResponse(data);
+  212 |     } catch (error) {
+  213 |       console.error("[CalendarManager] Token refresh failed:", error);
+  214 |       this.disconnect();
+  215 |     }
+  216 |   }
+  217 |   // =========================================================================
+  218 |   // Token Storage (Encrypted)
+  219 |   // =========================================================================
+  220 |   saveTokens() {
+  221 |     if (!import_electron.safeStorage.isEncryptionAvailable()) {
+  222 |       console.warn("[CalendarManager] Encryption not available, skipping token save");
+  223 |       return;
+  224 |     }
+  225 |     const data = JSON.stringify({
+  226 |       accessToken: this.accessToken,
+  227 |       refreshToken: this.refreshToken,
+  228 |       expiryDate: this.expiryDate
+  229 |     });
+  230 |     const encrypted = import_electron.safeStorage.encryptString(data);
+  231 |     const tmpPath = TOKEN_PATH + ".tmp";
+  232 |     import_fs.default.writeFileSync(tmpPath, encrypted);
+  233 |     import_fs.default.renameSync(tmpPath, TOKEN_PATH);
+  234 |   }
+  235 |   loadTokens() {
+  236 |     if (!import_fs.default.existsSync(TOKEN_PATH)) return;
+  237 |     try {
+  238 |       if (!import_electron.safeStorage.isEncryptionAvailable()) return;
+  239 |       const encrypted = import_fs.default.readFileSync(TOKEN_PATH);
+  240 |       const decrypted = import_electron.safeStorage.decryptString(encrypted);
+  241 |       const data = JSON.parse(decrypted);
+  242 |       this.accessToken = data.accessToken;
+  243 |       this.refreshToken = data.refreshToken;
+  244 |       this.expiryDate = data.expiryDate;
+  245 |       if (this.accessToken && this.refreshToken) {
+  246 |         this.isConnected = true;
+  247 |         if (this.expiryDate && Date.now() >= this.expiryDate) {
+  248 |           this.refreshAccessToken();
+  249 |         }
+  250 |       }
+  251 |     } catch (error) {
+  252 |       console.error("[CalendarManager] Failed to load tokens:", error);
+  253 |     }
+  254 |   }
+  255 |   // =========================================================================
+  256 |   // Reminders
+  257 |   // =========================================================================
+  258 |   reminderTimeouts = [];
+  259 |   scheduleReminders(events) {
+  260 |     this.reminderTimeouts.forEach((t) => clearTimeout(t));
+  261 |     this.reminderTimeouts = [];
+  262 |     const now = Date.now();
+  263 |     events.forEach((event) => {
+  264 |       const startStr = event.startTime;
+  265 |       if (!startStr) return;
+  266 |       const startTime = new Date(startStr).getTime();
+  267 |       const reminderTime = startTime - 2 * 60 * 1e3;
+  268 |       if (reminderTime > now) {
+  269 |         const delay = reminderTime - now;
+  270 |         if (delay < 24 * 60 * 60 * 1e3) {
+  271 |           const timeout = setTimeout(() => {
+  272 |             this.showNotification(event);
+  273 |           }, delay);
+  274 |           this.reminderTimeouts.push(timeout);
+  275 |         }
+  276 |       }
+  277 |     });
+  278 |   }
+  279 |   showNotification(event) {
+  280 |     const { Notification } = require("electron");
+  281 |     const notif = new Notification({
+  282 |       title: "Meeting starting soon",
+  283 |       body: `"${event.title}" starts in 2 minutes. Start Natively?`,
+  284 |       actions: [
+  285 |         { type: "button", text: "Start Meeting" },
+  286 |         { type: "button", text: "Dismiss" }
+  287 |       ],
+  288 |       sound: true
+  289 |     });
+  290 |     notif.on("action", (event_unused, index) => {
+  291 |       if (index === 0) {
+  292 |         this.emit("start-meeting-requested", event);
+  293 |       }
+  294 |     });
+  295 |     notif.on("click", () => {
+  296 |       this.emit("open-requested");
+  297 |     });
+  298 |     notif.show();
+  299 |   }
+  300 |   // =========================================================================
+  301 |   // Fetch Logic
+  302 |   // =========================================================================
+  303 |   async getUpcomingEvents(force = false) {
+  304 |     if (!this.isConnected || !this.accessToken) return [];
+  305 |     if (this.expiryDate && Date.now() >= this.expiryDate - 6e4) {
+  306 |       await this.refreshAccessToken();
+  307 |     }
+  308 |     const events = await this.fetchEventsInternal();
+  309 |     this.scheduleReminders(events);
+  310 |     return events;
+  311 |   }
+  312 |   async fetchEventsInternal() {
+  313 |     if (!this.accessToken) return [];
+  314 |     const now = /* @__PURE__ */ new Date();
+  315 |     const horizon = new Date(now.getTime() + 7 * 24 * 60 * 60 * 1e3);
+  316 |     try {
+  317 |       const params = new URLSearchParams({
+  318 |         timeMin: now.toISOString(),
+  319 |         timeMax: horizon.toISOString(),
+  320 |         singleEvents: "true",
+  321 |         orderBy: "startTime",
+  322 |         maxResults: "50"
+  323 |       });
+  324 |       const response = await fetch(
+  325 |         `https://www.googleapis.com/calendar/v3/calendars/primary/events?${params.toString()}`,
+  326 |         {
+  327 |           headers: { Authorization: `Bearer ${this.accessToken}` },
+  328 |           signal: AbortSignal.timeout(15e3)
+  329 |         }
+  330 |       );
+  331 |       if (!response.ok) {
+  332 |         console.error(`[CalendarManager] Google Calendar fetch failed: HTTP ${response.status}`);
+  333 |         return [];
+  334 |       }
+  335 |       const data = await response.json();
+  336 |       const items = data.items || [];
+  337 |       console.log(`[CalendarManager] Google returned ${items.length} raw items in next 7 days`);
+  338 |       const filtered = items.filter((item) => {
+  339 |         if (!item.start.dateTime || !item.end.dateTime) return false;
+  340 |         const start = new Date(item.start.dateTime).getTime();
+  341 |         const end = new Date(item.end.dateTime).getTime();
+  342 |         const durationMins = (end - start) / 6e4;
+  343 |         return durationMins >= 5;
+  344 |       });
+  345 |       console.log(`[CalendarManager] After filtering (timed, >=5min): ${filtered.length} events`);
+  346 |       return filtered.map((item) => ({
+  347 |         id: item.id,
+  348 |         title: item.summary || "(No Title)",
+  349 |         startTime: item.start.dateTime,
+  350 |         endTime: item.end.dateTime,
+  351 |         link: this.resolveMeetingLink(item),
+  352 |         source: "google",
+  353 |         attendees: Array.isArray(item.attendees) ? item.attendees.filter((a) => !a.self && !a.resource && a.email).slice(0, 8).map((a) => ({
+  354 |           email: a.email,
+  355 |           name: a.displayName,
+  356 |           response: a.responseStatus
+  357 |         })) : void 0
+  358 |       }));
+  359 |     } catch (error) {
+  360 |       console.error("[CalendarManager] Failed to fetch events:", error);
+  361 |       return [];
+  362 |     }
+  363 |   }
+  364 |   // Intelligent Link Extraction
+  365 |   resolveMeetingLink(item) {
+  366 |     if (item.hangoutLink) return item.hangoutLink;
+  367 |     if (!item.description) return void 0;
+  368 |     return this.extractMeetingLink(item.description);
+  369 |   }
+  370 |   extractMeetingLink(description) {
+  371 |     const providerRegex = /(https?:\/\/(?:[a-z0-9-]+\.)?(?:zoom\.us|teams\.microsoft\.com|meet\.google\.com|webex\.com)\/[^\s<>"']+)/gi;
+  372 |     const matches = description.match(providerRegex);
+  373 |     if (matches && matches.length > 0) {
+  374 |       const unique = [...new Set(matches)];
+  375 |       return unique[0];
+  376 |     }
+  377 |     return void 0;
+  378 |   }
+  379 |   // Background fetcher could go here if needed
+  380 |   async fetchUpcomingEvents() {
+  381 |     return this.getUpcomingEvents();
+  382 |   }
+  383 | };
+  384 | // Annotate the CommonJS export names for ESM import in node:
+  385 | 0 && (module.exports = {
+  386 |   CalendarManager
+  387 | });
+  388 | //# sourceMappingURL=CalendarManager.js.map
+
+===== FILE: dist-electron/electron/services/CodexCliService.js | total lines: 401 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/CodexCliService.ts
+   30 | var CodexCliService_exports = {};
+   31 | __export(CodexCliService_exports, {
+   32 |   CODEX_SANDBOX_MODES: () => CODEX_SANDBOX_MODES,
+   33 |   CodexCliService: () => CodexCliService,
+   34 |   DEFAULT_CODEX_CLI_CONFIG: () => DEFAULT_CODEX_CLI_CONFIG
+   35 | });
+   36 | module.exports = __toCommonJS(CodexCliService_exports);
+   37 | var import_child_process = require("child_process");
+   38 | var fs = __toESM(require("fs"));
+   39 | var os = __toESM(require("os"));
+   40 | var path = __toESM(require("path"));
+   41 | var CODEX_SANDBOX_MODES = ["read-only", "workspace-write", "danger-full-access"];
+   42 | var DEFAULT_CODEX_CLI_CONFIG = {
+   43 |   enabled: false,
+   44 |   path: "codex",
+   45 |   model: "gpt-5.4",
+   46 |   fastModel: "gpt-5.3-codex",
+   47 |   timeoutMs: 6e4,
+   48 |   sandboxMode: "read-only"
+   49 | };
+   50 | var CodexCliService = class {
+   51 |   static buildArgs(model, imagePaths = [], sandboxMode = "read-only") {
+   52 |     const args = [
+   53 |       "exec",
+   54 |       "--json",
+   55 |       "--color",
+   56 |       "never",
+   57 |       "--sandbox",
+   58 |       sandboxMode,
+   59 |       "--skip-git-repo-check",
+   60 |       "--model",
+   61 |       model
+   62 |     ];
+   63 |     for (const imagePath of imagePaths) {
+   64 |       if (!imagePath) continue;
+   65 |       args.push("--image", imagePath);
+   66 |     }
+   67 |     return args;
+   68 |   }
+   69 |   static normalizeConfig(config = {}) {
+   70 |     const timeoutMs = Number(config.timeoutMs);
+   71 |     const sandboxMode = config.sandboxMode && CODEX_SANDBOX_MODES.includes(config.sandboxMode) ? config.sandboxMode : DEFAULT_CODEX_CLI_CONFIG.sandboxMode;
+   72 |     return {
+   73 |       enabled: !!config.enabled,
+   74 |       path: (config.path || DEFAULT_CODEX_CLI_CONFIG.path).trim() || DEFAULT_CODEX_CLI_CONFIG.path,
+   75 |       model: (config.model || DEFAULT_CODEX_CLI_CONFIG.model).trim() || DEFAULT_CODEX_CLI_CONFIG.model,
+   76 |       fastModel: (config.fastModel || DEFAULT_CODEX_CLI_CONFIG.fastModel).trim() || DEFAULT_CODEX_CLI_CONFIG.fastModel,
+   77 |       timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? timeoutMs : DEFAULT_CODEX_CLI_CONFIG.timeoutMs,
+   78 |       sandboxMode
+   79 |     };
+   80 |   }
+   81 |   // Common install locations checked when the configured path doesn't resolve.
+   82 |   // Order matters: explicit installs (npm/brew/cargo) outrank app-bundled CLIs
+   83 |   // because the latter ship inside an app the user may not realize is "Codex".
+   84 |   static getCandidatePaths() {
+   85 |     const home = os.homedir();
+   86 |     if (process.platform === "win32") {
+   87 |       const local = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
+   88 |       const programs = process.env["ProgramFiles"] || "C:\\Program Files";
+   89 |       return [
+   90 |         path.join(local, "Programs", "Codex", "codex.exe"),
+   91 |         path.join(programs, "Codex", "codex.exe"),
+   92 |         path.join(home, ".cargo", "bin", "codex.exe"),
+   93 |         path.join(home, "AppData", "Roaming", "npm", "codex.cmd")
+   94 |       ];
+   95 |     }
+   96 |     return [
+   97 |       "/opt/homebrew/bin/codex",
+   98 |       "/usr/local/bin/codex",
+   99 |       path.join(home, ".cargo", "bin", "codex"),
+  100 |       path.join(home, ".local", "bin", "codex"),
+  101 |       path.join(home, ".bun", "bin", "codex"),
+  102 |       // Codex desktop app bundles the CLI inside Resources/.
+  103 |       "/Applications/Codex.app/Contents/Resources/codex",
+  104 |       path.join(home, "Applications", "Codex.app", "Contents", "Resources", "codex")
+  105 |     ];
+  106 |   }
+  107 |   // Returns the first candidate that exists on disk and is executable.
+  108 |   // Does NOT shell out — purely a filesystem check, safe to call frequently.
+  109 |   static autoDetectPath() {
+  110 |     for (const candidate of this.getCandidatePaths()) {
+  111 |       try {
+  112 |         const stat = fs.statSync(candidate);
+  113 |         if (stat.isFile()) {
+  114 |           if (process.platform === "win32") return candidate;
+  115 |           if ((stat.mode & 73) !== 0) return candidate;
+  116 |         }
+  117 |       } catch {
+  118 |       }
+  119 |     }
+  120 |     return null;
+  121 |   }
+  122 |   // Validate the given path; if it ENOENTs and looks bare (no path separator,
+  123 |   // i.e. depends on $PATH), fall back to auto-detection and validate that.
+  124 |   // Returns the resolved path on success so callers can persist it.
+  125 |   static async validateExecutable(input, timeoutMs = 1e4) {
+  126 |     const tryOne = (binPath) => new Promise((resolve) => {
+  127 |       const child = (0, import_child_process.spawn)(binPath, ["--version"], { stdio: ["ignore", "pipe", "pipe"] });
+  128 |       let stderr = "";
+  129 |       const timer = setTimeout(() => {
+  130 |         child.kill("SIGTERM");
+  131 |         resolve({ success: false, error: `Codex CLI validation timed out for "${binPath}".` });
+  132 |       }, timeoutMs);
+  133 |       child.stderr.on("data", (chunk) => {
+  134 |         stderr += chunk.toString();
+  135 |       });
+  136 |       child.on("error", (error) => {
+  137 |         clearTimeout(timer);
+  138 |         resolve({ success: false, error: `Codex CLI was not found at "${binPath}". ${error.message}` });
+  139 |       });
+  140 |       child.on("close", (code) => {
+  141 |         clearTimeout(timer);
+  142 |         if (code === 0) resolve({ success: true });
+  143 |         else resolve({ success: false, error: `Codex CLI validation failed for "${binPath}"${stderr ? `: ${this.sanitize(stderr)}` : "."}` });
+  144 |       });
+  145 |     });
+  146 |     const first = await tryOne(input);
+  147 |     if (first.success) return { success: true, resolvedPath: input };
+  148 |     const looksBare = !input || !input.includes(path.sep);
+  149 |     if (looksBare) {
+  150 |       const detected = this.autoDetectPath();
+  151 |       if (detected && detected !== input) {
+  152 |         const second = await tryOne(detected);
+  153 |         if (second.success) return { success: true, resolvedPath: detected };
+  154 |       }
+  155 |     }
+  156 |     return { success: false, error: first.error };
+  157 |   }
+  158 |   static async run(path2, options) {
+  159 |     const result = await this.collect(path2, options);
+  160 |     const normalized = this.extractText(result.stdout);
+  161 |     if (normalized) return normalized;
+  162 |     const codexError = this.extractCodexError(result.stdout);
+  163 |     throw new Error(codexError || result.stderr || "Codex CLI returned an empty response.");
+  164 |   }
+  165 |   static async *stream(path2, options) {
+  166 |     if (options.signal?.aborted) throw new Error("Codex CLI request aborted before start.");
+  167 |     const args = this.buildArgs(options.model, options.imagePaths, options.sandboxMode);
+  168 |     const child = (0, import_child_process.spawn)(path2, args, { stdio: ["pipe", "pipe", "pipe"] });
+  169 |     let stdout = "";
+  170 |     let stderr = "";
+  171 |     let lineBuffer = "";
+  172 |     let emitted = false;
+  173 |     let aborted = false;
+  174 |     const timer = setTimeout(() => child.kill("SIGTERM"), options.timeoutMs);
+  175 |     const queue = [];
+  176 |     let finished = false;
+  177 |     let failure = null;
+  178 |     let notify = null;
+  179 |     const wake = () => {
+  180 |       if (notify) {
+  181 |         notify();
+  182 |         notify = null;
+  183 |       }
+  184 |     };
+  185 |     const onAbort = () => {
+  186 |       aborted = true;
+  187 |       child.kill("SIGTERM");
+  188 |       if (!failure) failure = new Error("Codex CLI request aborted.");
+  189 |       wake();
+  190 |     };
+  191 |     options.signal?.addEventListener("abort", onAbort, { once: true });
+  192 |     child.stdout.on("data", (chunk) => {
+  193 |       const text = chunk.toString();
+  194 |       stdout += text;
+  195 |       lineBuffer += text;
+  196 |       const lines = lineBuffer.split(/\r?\n/);
+  197 |       lineBuffer = lines.pop() || "";
+  198 |       for (const line of lines) {
+  199 |         const extracted = this.extractText(line);
+  200 |         if (extracted) {
+  201 |           emitted = true;
+  202 |           queue.push(extracted);
+  203 |         }
+  204 |       }
+  205 |       wake();
+  206 |     });
+  207 |     child.stderr.on("data", (chunk) => {
+  208 |       stderr += chunk.toString();
+  209 |     });
+  210 |     child.stdin.on("error", (error) => {
+  211 |       if (!failure) {
+  212 |         failure = new Error(`Codex CLI stdin failed for "${path2}". ${error.message}`);
+  213 |       }
+  214 |       wake();
+  215 |     });
+  216 |     child.on("error", (error) => {
+  217 |       clearTimeout(timer);
+  218 |       failure = new Error(`Codex CLI was not found at "${path2}". ${error.message}`);
+  219 |       finished = true;
+  220 |       wake();
+  221 |     });
+  222 |     child.on("close", (code) => {
+  223 |       clearTimeout(timer);
+  224 |       if (code !== 0 && !failure && !aborted) {
+  225 |         const codexError = this.extractCodexError(stdout);
+  226 |         const detail = codexError || (stderr ? this.sanitize(stderr) : "");
+  227 |         failure = new Error(detail ? `Codex CLI: ${detail}` : `Codex CLI exited with code ${code}.`);
+  228 |       }
+  229 |       finished = true;
+  230 |       wake();
+  231 |     });
+  232 |     try {
+  233 |       child.stdin.write(options.prompt);
+  234 |       child.stdin.end();
+  235 |     } catch (error) {
+  236 |       failure = new Error(`Codex CLI stdin failed for "${path2}". ${error.message}`);
+  237 |       wake();
+  238 |     }
+  239 |     try {
+  240 |       while (!finished || queue.length > 0) {
+  241 |         while (queue.length > 0) yield queue.shift();
+  242 |         if (finished) break;
+  243 |         await new Promise((resolve) => {
+  244 |           notify = resolve;
+  245 |         });
+  246 |       }
+  247 |     } finally {
+  248 |       options.signal?.removeEventListener("abort", onAbort);
+  249 |     }
+  250 |     if (aborted) {
+  251 |       return;
+  252 |     }
+  253 |     if (failure) {
+  254 |       if (emitted) {
+  255 |         console.warn("[CodexCliService] Codex CLI stream ended after emitting partial output:", failure.message);
+  256 |         return;
+  257 |       }
+  258 |       throw failure;
+  259 |     }
+  260 |     if (!emitted) {
+  261 |       const normalized = this.extractText(stdout);
+  262 |       if (normalized) {
+  263 |         yield normalized;
+  264 |         return;
+  265 |       }
+  266 |       const codexError = this.extractCodexError(stdout);
+  267 |       throw new Error(codexError || (stderr ? this.sanitize(stderr) : "Codex CLI returned an empty response."));
+  268 |     }
+  269 |   }
+  270 |   static async collect(path2, options) {
+  271 |     if (options.signal?.aborted) throw new Error("Codex CLI request aborted before start.");
+  272 |     return new Promise((resolve, reject) => {
+  273 |       const child = (0, import_child_process.spawn)(path2, this.buildArgs(options.model, options.imagePaths, options.sandboxMode), { stdio: ["pipe", "pipe", "pipe"] });
+  274 |       let stdout = "";
+  275 |       let stderr = "";
+  276 |       let settled = false;
+  277 |       const settle = (fn) => {
+  278 |         if (settled) return;
+  279 |         settled = true;
+  280 |         clearTimeout(timer);
+  281 |         options.signal?.removeEventListener("abort", onAbort);
+  282 |         fn();
+  283 |       };
+  284 |       const onAbort = () => {
+  285 |         child.kill("SIGTERM");
+  286 |         settle(() => reject(new Error("Codex CLI request aborted.")));
+  287 |       };
+  288 |       options.signal?.addEventListener("abort", onAbort, { once: true });
+  289 |       const timer = setTimeout(() => {
+  290 |         child.kill("SIGTERM");
+  291 |         settle(() => reject(new Error(`Codex CLI timed out after ${options.timeoutMs}ms.`)));
+  292 |       }, options.timeoutMs);
+  293 |       child.stdout.on("data", (chunk) => {
+  294 |         stdout += chunk.toString();
+  295 |       });
+  296 |       child.stderr.on("data", (chunk) => {
+  297 |         stderr += chunk.toString();
+  298 |       });
+  299 |       child.on("error", (error) => {
+  300 |         settle(() => reject(new Error(`Codex CLI was not found at "${path2}". ${error.message}`)));
+  301 |       });
+  302 |       child.on("close", (code) => {
+  303 |         settle(() => {
+  304 |           if (code === 0) {
+  305 |             resolve({ stdout, stderr: this.sanitize(stderr) });
+  306 |           } else {
+  307 |             const codexError = this.extractCodexError(stdout);
+  308 |             const detail = codexError || (stderr ? this.sanitize(stderr) : "");
+  309 |             reject(new Error(detail ? `Codex CLI: ${detail}` : `Codex CLI exited with code ${code}.`));
+  310 |           }
+  311 |         });
+  312 |       });
+  313 |       child.stdin.on("error", (error) => {
+  314 |         settle(() => reject(new Error(`Codex CLI stdin failed for "${path2}". ${error.message}`)));
+  315 |       });
+  316 |       try {
+  317 |         child.stdin.write(options.prompt);
+  318 |         child.stdin.end();
+  319 |       } catch (error) {
+  320 |         settle(() => reject(new Error(`Codex CLI stdin failed for "${path2}". ${error.message}`)));
+  321 |       }
+  322 |     });
+  323 |   }
+  324 |   static extractText(raw) {
+  325 |     const text = raw.trim();
+  326 |     if (!text) return "";
+  327 |     const lines = text.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  328 |     let sawJson = false;
+  329 |     const extracted = lines.map((line) => {
+  330 |       const parsed = this.tryParseJson(line);
+  331 |       if (parsed.ok) {
+  332 |         sawJson = true;
+  333 |         return this.findText(parsed.value);
+  334 |       }
+  335 |       return "";
+  336 |     }).filter(Boolean).join("");
+  337 |     if (extracted.trim()) return extracted.trim();
+  338 |     if (sawJson && lines.every((line) => this.tryParseJson(line).ok)) return "";
+  339 |     return text.replace(/^\s*```(?:json)?/i, "").replace(/```\s*$/i, "").trim();
+  340 |   }
+  341 |   static tryParseJson(line) {
+  342 |     try {
+  343 |       return { ok: true, value: JSON.parse(line) };
+  344 |     } catch {
+  345 |       return { ok: false };
+  346 |     }
+  347 |   }
+  348 |   // Walks the JSON event stream for error/turn.failed events and pulls the
+  349 |   // human-readable message. Used to surface server-side rejections (e.g.
+  350 |   // "model not supported when using Codex with a ChatGPT account") instead
+  351 |   // of a generic "empty response" fallback.
+  352 |   static extractCodexError(raw) {
+  353 |     if (!raw) return "";
+  354 |     for (const line of raw.split(/\r?\n/)) {
+  355 |       const trimmed = line.trim();
+  356 |       if (!trimmed) continue;
+  357 |       const parsed = this.tryParseJson(trimmed);
+  358 |       if (!parsed.ok) continue;
+  359 |       const v = parsed.value;
+  360 |       if (!v || typeof v !== "object") continue;
+  361 |       const isError = v.type === "error" || v.type === "turn.failed" || v.item?.type === "error";
+  362 |       if (!isError) continue;
+  363 |       const candidates = [v.error?.message, v.error?.error?.message, v.message, v.item?.message];
+  364 |       for (const c of candidates) {
+  365 |         if (typeof c !== "string" || !c) continue;
+  366 |         const inner = this.tryParseJson(c);
+  367 |         if (inner.ok && inner.value?.error?.message) return this.sanitize(inner.value.error.message);
+  368 |         return this.sanitize(c);
+  369 |       }
+  370 |     }
+  371 |     return "";
+  372 |   }
+  373 |   static findText(value) {
+  374 |     if (!value) return "";
+  375 |     if (typeof value === "string") return value;
+  376 |     if (Array.isArray(value)) return value.map((item) => this.findText(item)).filter(Boolean).join("");
+  377 |     if (typeof value !== "object") return "";
+  378 |     if (value.type === "error" || value.type === "thread.started" || value.type === "turn.started" || value.type === "turn.completed" || value.type === "turn.failed") return "";
+  379 |     if (value.item?.type === "error") return "";
+  380 |     if (value.item?.type === "agent_message") return this.findText(value.item.text);
+  381 |     if (value.type === "agent_message") return this.findText(value.text);
+  382 |     for (const key of ["delta", "text", "content", "output_text", "output", "response"]) {
+  383 |       const candidate = this.findText(value[key]);
+  384 |       if (candidate) return candidate;
+  385 |     }
+  386 |     if (value.message) return this.findText(value.message);
+  387 |     if (value.item) return this.findText(value.item);
+  388 |     if (value.data) return this.findText(value.data);
+  389 |     return "";
+  390 |   }
+  391 |   static sanitize(text) {
+  392 |     return text.replace(/\s+/g, " ").trim().slice(0, 1e3);
+  393 |   }
+  394 | };
+  395 | // Annotate the CommonJS export names for ESM import in node:
+  396 | 0 && (module.exports = {
+  397 |   CODEX_SANDBOX_MODES,
+  398 |   CodexCliService,
+  399 |   DEFAULT_CODEX_CLI_CONFIG
+  400 | });
+  401 | //# sourceMappingURL=CodexCliService.js.map
+
+===== FILE: dist-electron/electron/services/CredentialsManager.js | total lines: 487 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/CredentialsManager.ts
+   30 | var CredentialsManager_exports = {};
+   31 | __export(CredentialsManager_exports, {
+   32 |   CredentialsManager: () => CredentialsManager
+   33 | });
+   34 | module.exports = __toCommonJS(CredentialsManager_exports);
+   35 | var import_electron = require("electron");
+   36 | var import_fs = __toESM(require("fs"));
+   37 | var import_path = __toESM(require("path"));
+   38 | var CREDENTIALS_PATH = import_path.default.join(import_electron.app.getPath("userData"), "credentials.enc");
+   39 | var CredentialsManager = class _CredentialsManager {
+   40 |   static instance;
+   41 |   credentials = {};
+   42 |   constructor() {
+   43 |   }
+   44 |   static getInstance() {
+   45 |     if (!_CredentialsManager.instance) {
+   46 |       _CredentialsManager.instance = new _CredentialsManager();
+   47 |     }
+   48 |     return _CredentialsManager.instance;
+   49 |   }
+   50 |   /**
+   51 |    * Initialize - load credentials from disk
+   52 |    * Must be called after app.whenReady()
+   53 |    */
+   54 |   init() {
+   55 |     this.loadCredentials();
+   56 |     console.log("[CredentialsManager] Initialized");
+   57 |   }
+   58 |   // =========================================================================
+   59 |   // Getters
+   60 |   // =========================================================================
+   61 |   getGeminiApiKey() {
+   62 |     return this.credentials.geminiApiKey;
+   63 |   }
+   64 |   getGroqApiKey() {
+   65 |     return this.credentials.groqApiKey;
+   66 |   }
+   67 |   getOpenaiApiKey() {
+   68 |     return this.credentials.openaiApiKey;
+   69 |   }
+   70 |   getClaudeApiKey() {
+   71 |     return this.credentials.claudeApiKey;
+   72 |   }
+   73 |   getGoogleServiceAccountPath() {
+   74 |     return this.credentials.googleServiceAccountPath;
+   75 |   }
+   76 |   getCustomProviders() {
+   77 |     return this.credentials.customProviders || [];
+   78 |   }
+   79 |   getSttProvider() {
+   80 |     const provider = this.credentials.sttProvider || "none";
+   81 |     if (provider === "none" && this.credentials.nativelyApiKey) {
+   82 |       this.credentials.sttProvider = "natively";
+   83 |       this.saveCredentials();
+   84 |       console.log("[CredentialsManager] Self-healed sttProvider: none\u2192natively (Natively key present)");
+   85 |       return "natively";
+   86 |     }
+   87 |     return provider;
+   88 |   }
+   89 |   getDeepgramApiKey() {
+   90 |     return this.credentials.deepgramApiKey;
+   91 |   }
+   92 |   getGroqSttApiKey() {
+   93 |     return this.credentials.groqSttApiKey;
+   94 |   }
+   95 |   getGroqSttModel() {
+   96 |     return this.credentials.groqSttModel || "whisper-large-v3-turbo";
+   97 |   }
+   98 |   getOpenAiSttApiKey() {
+   99 |     return this.credentials.openAiSttApiKey;
+  100 |   }
+  101 |   getOpenAiSttBaseUrl() {
+  102 |     return this.credentials.openAiSttBaseUrl;
+  103 |   }
+  104 |   getElevenLabsApiKey() {
+  105 |     return this.credentials.elevenLabsApiKey;
+  106 |   }
+  107 |   getAzureApiKey() {
+  108 |     return this.credentials.azureApiKey;
+  109 |   }
+  110 |   getAzureRegion() {
+  111 |     return this.credentials.azureRegion || "eastus";
+  112 |   }
+  113 |   getIbmWatsonApiKey() {
+  114 |     return this.credentials.ibmWatsonApiKey;
+  115 |   }
+  116 |   getIbmWatsonRegion() {
+  117 |     return this.credentials.ibmWatsonRegion || "us-south";
+  118 |   }
+  119 |   getSonioxApiKey() {
+  120 |     return this.credentials.sonioxApiKey;
+  121 |   }
+  122 |   getSpeechmaticsSttApiKey() {
+  123 |     return this.credentials.speechmaticsApiKey;
+  124 |   }
+  125 |   getTavilyApiKey() {
+  126 |     return this.credentials.tavilyApiKey;
+  127 |   }
+  128 |   getSttLanguage() {
+  129 |     return this.credentials.sttLanguage || "english-us";
+  130 |   }
+  131 |   getAiResponseLanguage() {
+  132 |     return this.credentials.aiResponseLanguage || "auto";
+  133 |   }
+  134 |   getDefaultModel() {
+  135 |     return this.credentials.defaultModel || "gemini-3.1-flash-lite-preview";
+  136 |   }
+  137 |   getNativelyApiKey() {
+  138 |     return this.credentials.nativelyApiKey;
+  139 |   }
+  140 |   getAllCredentials() {
+  141 |     return { ...this.credentials };
+  142 |   }
+  143 |   // =========================================================================
+  144 |   // Vision provider availability — used by the vision-first screen pipeline
+  145 |   // =========================================================================
+  146 |   /**
+  147 |    * True if at least one configured provider is vision-capable.
+  148 |    * Used by ScreenUnderstandingService to gate vision_only / decide fallback.
+  149 |    */
+  150 |   anyVisionProviderConfigured() {
+  151 |     if (this.credentials.nativelyApiKey) return true;
+  152 |     if (this.credentials.openaiApiKey) return true;
+  153 |     if (this.credentials.claudeApiKey) return true;
+  154 |     if (this.credentials.geminiApiKey) return true;
+  155 |     if (this.credentials.groqApiKey) return true;
+  156 |     const custom = this.credentials.customProviders || [];
+  157 |     if (custom.some((p) => p?.multimodal === true)) return true;
+  158 |     return this.anyLocalVisionProviderConfigured();
+  159 |   }
+  160 |   /**
+  161 |    * True if at least one LOCAL vision provider is configured (Ollama vision model,
+  162 |    * Codex CLI with vision support, or a local-only custom provider).
+  163 |    * Used by private_vision mode to enforce no cloud-vision calls.
+  164 |    */
+  165 |   anyLocalVisionProviderConfigured() {
+  166 |     const ollamaBaseUrl = this.credentials.ollamaBaseUrl;
+  167 |     if (ollamaBaseUrl && ollamaBaseUrl.trim().length > 0) return true;
+  168 |     const codexCliPath = this.credentials.codexCliPath;
+  169 |     if (codexCliPath && codexCliPath.trim().length > 0) return true;
+  170 |     return false;
+  171 |   }
+  172 |   // =========================================================================
+  173 |   // Setters (auto-save)
+  174 |   // =========================================================================
+  175 |   setGeminiApiKey(key) {
+  176 |     this.credentials.geminiApiKey = key;
+  177 |     this.saveCredentials();
+  178 |     console.log("[CredentialsManager] Gemini API Key updated");
+  179 |   }
+  180 |   setGroqApiKey(key) {
+  181 |     this.credentials.groqApiKey = key;
+  182 |     this.saveCredentials();
+  183 |     console.log("[CredentialsManager] Groq API Key updated");
+  184 |   }
+  185 |   setOpenaiApiKey(key) {
+  186 |     this.credentials.openaiApiKey = key;
+  187 |     this.saveCredentials();
+  188 |     console.log("[CredentialsManager] OpenAI API Key updated");
+  189 |   }
+  190 |   setClaudeApiKey(key) {
+  191 |     this.credentials.claudeApiKey = key;
+  192 |     this.saveCredentials();
+  193 |     console.log("[CredentialsManager] Claude API Key updated");
+  194 |   }
+  195 |   setGoogleServiceAccountPath(filePath) {
+  196 |     this.credentials.googleServiceAccountPath = filePath;
+  197 |     this.saveCredentials();
+  198 |     console.log("[CredentialsManager] Google Service Account path updated");
+  199 |   }
+  200 |   setSttProvider(provider) {
+  201 |     this.credentials.sttProvider = provider;
+  202 |     this.saveCredentials();
+  203 |     console.log(`[CredentialsManager] STT Provider set to: ${provider}`);
+  204 |   }
+  205 |   setDeepgramApiKey(key) {
+  206 |     this.credentials.deepgramApiKey = key;
+  207 |     this.saveCredentials();
+  208 |     console.log("[CredentialsManager] Deepgram API Key updated");
+  209 |   }
+  210 |   setGroqSttApiKey(key) {
+  211 |     this.credentials.groqSttApiKey = key;
+  212 |     this.saveCredentials();
+  213 |     console.log("[CredentialsManager] Groq STT API Key updated");
+  214 |   }
+  215 |   setOpenAiSttApiKey(key) {
+  216 |     this.credentials.openAiSttApiKey = key;
+  217 |     this.saveCredentials();
+  218 |     console.log("[CredentialsManager] OpenAI STT API Key updated");
+  219 |   }
+  220 |   setOpenAiSttBaseUrl(url) {
+  221 |     const trimmed = url.trim();
+  222 |     this.credentials.openAiSttBaseUrl = trimmed || void 0;
+  223 |     this.saveCredentials();
+  224 |     console.log(`[CredentialsManager] OpenAI STT Base URL set to: ${trimmed || "(default)"}`);
+  225 |   }
+  226 |   setGroqSttModel(model) {
+  227 |     this.credentials.groqSttModel = model;
+  228 |     this.saveCredentials();
+  229 |     console.log(`[CredentialsManager] Groq STT Model set to: ${model}`);
+  230 |   }
+  231 |   setElevenLabsApiKey(key) {
+  232 |     this.credentials.elevenLabsApiKey = key;
+  233 |     this.saveCredentials();
+  234 |     console.log("[CredentialsManager] ElevenLabs API Key updated");
+  235 |   }
+  236 |   setAzureApiKey(key) {
+  237 |     this.credentials.azureApiKey = key;
+  238 |     this.saveCredentials();
+  239 |     console.log("[CredentialsManager] Azure API Key updated");
+  240 |   }
+  241 |   setAzureRegion(region) {
+  242 |     this.credentials.azureRegion = region;
+  243 |     this.saveCredentials();
+  244 |     console.log(`[CredentialsManager] Azure Region set to: ${region}`);
+  245 |   }
+  246 |   setIbmWatsonApiKey(key) {
+  247 |     this.credentials.ibmWatsonApiKey = key;
+  248 |     this.saveCredentials();
+  249 |     console.log("[CredentialsManager] IBM Watson API Key updated");
+  250 |   }
+  251 |   setIbmWatsonRegion(region) {
+  252 |     this.credentials.ibmWatsonRegion = region;
+  253 |     this.saveCredentials();
+  254 |     console.log(`[CredentialsManager] IBM Watson Region set to: ${region}`);
+  255 |   }
+  256 |   setSonioxApiKey(key) {
+  257 |     this.credentials.sonioxApiKey = key;
+  258 |     this.saveCredentials();
+  259 |     console.log("[CredentialsManager] Soniox API Key updated");
+  260 |   }
+  261 |   setSpeechmaticsSttApiKey(key) {
+  262 |     this.credentials.speechmaticsApiKey = key;
+  263 |     this.saveCredentials();
+  264 |     console.log("[CredentialsManager] Speechmatics API Key updated");
+  265 |   }
+  266 |   setTavilyApiKey(key) {
+  267 |     this.credentials.tavilyApiKey = key.trim() || void 0;
+  268 |     this.saveCredentials();
+  269 |     console.log("[CredentialsManager] Tavily API Key updated");
+  270 |   }
+  271 |   setSttLanguage(language) {
+  272 |     this.credentials.sttLanguage = language;
+  273 |     this.saveCredentials();
+  274 |     console.log(`[CredentialsManager] STT Language set to: ${language}`);
+  275 |   }
+  276 |   setAiResponseLanguage(language) {
+  277 |     this.credentials.aiResponseLanguage = language;
+  278 |     this.saveCredentials();
+  279 |     console.log(`[CredentialsManager] AI Response Language set to: ${language}`);
+  280 |   }
+  281 |   setDefaultModel(model) {
+  282 |     this.credentials.defaultModel = model;
+  283 |     this.saveCredentials();
+  284 |     console.log(`[CredentialsManager] Default Model set to: ${model}`);
+  285 |   }
+  286 |   setNativelyApiKey(key) {
+  287 |     const trimmed = key.trim();
+  288 |     this.credentials.nativelyApiKey = trimmed || void 0;
+  289 |     if (trimmed) {
+  290 |       const current = this.credentials.defaultModel || "";
+  291 |       const isAutoDefault = !current || current.startsWith("gemini-") || current.startsWith("llama-") || current.startsWith("mixtral-") || current.startsWith("gemma-") || current === "gemini" || current === "llama";
+  292 |       if (isAutoDefault) {
+  293 |         this.credentials.defaultModel = "natively";
+  294 |         console.log("[CredentialsManager] Auto-set default model to natively");
+  295 |       }
+  296 |       if (!this.credentials.sttProvider || this.credentials.sttProvider === "none" || this.credentials.sttProvider === "google") {
+  297 |         this.credentials.sttProvider = "natively";
+  298 |         console.log("[CredentialsManager] Auto-set STT provider to natively");
+  299 |       }
+  300 |     } else {
+  301 |       if (this.credentials.defaultModel === "natively") {
+  302 |         this.credentials.defaultModel = "gemini-3.1-flash-lite-preview";
+  303 |         console.log("[CredentialsManager] Natively key cleared \u2014 reset default model to Gemini Flash");
+  304 |       }
+  305 |       if (this.credentials.sttProvider === "natively") {
+  306 |         this.credentials.sttProvider = "none";
+  307 |         console.log("[CredentialsManager] Natively key cleared \u2014 reset STT provider to none");
+  308 |       }
+  309 |     }
+  310 |     this.saveCredentials();
+  311 |     console.log("[CredentialsManager] Natively API Key updated");
+  312 |   }
+  313 |   getPreferredModel(provider) {
+  314 |     const key = `${provider}PreferredModel`;
+  315 |     return this.credentials[key];
+  316 |   }
+  317 |   setPreferredModel(provider, modelId) {
+  318 |     const key = `${provider}PreferredModel`;
+  319 |     this.credentials[key] = modelId;
+  320 |     this.saveCredentials();
+  321 |     console.log(`[CredentialsManager] ${provider} preferred model set to: ${modelId}`);
+  322 |   }
+  323 |   saveCustomProvider(provider) {
+  324 |     if (!this.credentials.customProviders) {
+  325 |       this.credentials.customProviders = [];
+  326 |     }
+  327 |     const index = this.credentials.customProviders.findIndex((p) => p.id === provider.id);
+  328 |     if (index !== -1) {
+  329 |       this.credentials.customProviders[index] = provider;
+  330 |     } else {
+  331 |       this.credentials.customProviders.push(provider);
+  332 |     }
+  333 |     this.saveCredentials();
+  334 |     console.log(`[CredentialsManager] Custom Provider '${provider.name}' saved`);
+  335 |   }
+  336 |   deleteCustomProvider(id) {
+  337 |     if (!this.credentials.customProviders) return;
+  338 |     this.credentials.customProviders = this.credentials.customProviders.filter((p) => p.id !== id);
+  339 |     this.saveCredentials();
+  340 |     console.log(`[CredentialsManager] Custom Provider '${id}' deleted`);
+  341 |   }
+  342 |   getCurlProviders() {
+  343 |     return this.credentials.curlProviders || [];
+  344 |   }
+  345 |   saveCurlProvider(provider) {
+  346 |     if (!this.credentials.curlProviders) {
+  347 |       this.credentials.curlProviders = [];
+  348 |     }
+  349 |     const index = this.credentials.curlProviders.findIndex((p) => p.id === provider.id);
+  350 |     if (index !== -1) {
+  351 |       this.credentials.curlProviders[index] = provider;
+  352 |     } else {
+  353 |       this.credentials.curlProviders.push(provider);
+  354 |     }
+  355 |     this.saveCredentials();
+  356 |     console.log(`[CredentialsManager] Curl Provider '${provider.name}' saved`);
+  357 |   }
+  358 |   deleteCurlProvider(id) {
+  359 |     if (!this.credentials.curlProviders) return;
+  360 |     this.credentials.curlProviders = this.credentials.curlProviders.filter((p) => p.id !== id);
+  361 |     this.saveCredentials();
+  362 |     console.log(`[CredentialsManager] Curl Provider '${id}' deleted`);
+  363 |   }
+  364 |   // ── Free Trial ─────────────────────────────────────────────
+  365 |   getTrialToken() {
+  366 |     return this.credentials.trialToken;
+  367 |   }
+  368 |   getTrialExpiresAt() {
+  369 |     return this.credentials.trialExpiresAt;
+  370 |   }
+  371 |   getTrialStartedAt() {
+  372 |     return this.credentials.trialStartedAt;
+  373 |   }
+  374 |   getTrialClaimed() {
+  375 |     return this.credentials.trialClaimed === true;
+  376 |   }
+  377 |   setTrialToken(token, expiresAt, startedAt) {
+  378 |     this.credentials.trialToken = token;
+  379 |     this.credentials.trialExpiresAt = expiresAt;
+  380 |     this.credentials.trialStartedAt = startedAt;
+  381 |     this.credentials.trialClaimed = true;
+  382 |     this.saveCredentials();
+  383 |     console.log("[CredentialsManager] Trial token stored, expires:", expiresAt);
+  384 |   }
+  385 |   clearTrialToken() {
+  386 |     delete this.credentials.trialToken;
+  387 |     delete this.credentials.trialExpiresAt;
+  388 |     delete this.credentials.trialStartedAt;
+  389 |     this.saveCredentials();
+  390 |     console.log("[CredentialsManager] Trial token cleared");
+  391 |   }
+  392 |   clearAll() {
+  393 |     this.scrubMemory();
+  394 |     if (import_fs.default.existsSync(CREDENTIALS_PATH)) {
+  395 |       import_fs.default.unlinkSync(CREDENTIALS_PATH);
+  396 |     }
+  397 |     const plaintextPath = CREDENTIALS_PATH + ".json";
+  398 |     if (import_fs.default.existsSync(plaintextPath)) {
+  399 |       import_fs.default.unlinkSync(plaintextPath);
+  400 |     }
+  401 |     console.log("[CredentialsManager] All credentials cleared");
+  402 |   }
+  403 |   /**
+  404 |    * Scrub all API keys from memory to minimize exposure window.
+  405 |    * Called on app quit and credential clear.
+  406 |    */
+  407 |   scrubMemory() {
+  408 |     for (const key of Object.keys(this.credentials)) {
+  409 |       const val = this.credentials[key];
+  410 |       if (typeof val === "string") {
+  411 |         this.credentials[key] = "";
+  412 |       }
+  413 |     }
+  414 |     this.credentials = {};
+  415 |     console.log("[CredentialsManager] Memory scrubbed");
+  416 |   }
+  417 |   // =========================================================================
+  418 |   // Storage (Encrypted)
+  419 |   // =========================================================================
+  420 |   saveCredentials() {
+  421 |     try {
+  422 |       if (!import_electron.safeStorage.isEncryptionAvailable()) {
+  423 |         console.warn("[CredentialsManager] Encryption not available; credentials kept in memory only");
+  424 |         return;
+  425 |       }
+  426 |       const data = JSON.stringify(this.credentials);
+  427 |       const encrypted = import_electron.safeStorage.encryptString(data);
+  428 |       const tmpEnc = CREDENTIALS_PATH + ".tmp";
+  429 |       import_fs.default.writeFileSync(tmpEnc, encrypted);
+  430 |       import_fs.default.renameSync(tmpEnc, CREDENTIALS_PATH);
+  431 |     } catch (error) {
+  432 |       console.error("[CredentialsManager] Failed to save credentials:", error);
+  433 |     }
+  434 |   }
+  435 |   loadCredentials() {
+  436 |     try {
+  437 |       if (import_fs.default.existsSync(CREDENTIALS_PATH)) {
+  438 |         if (!import_electron.safeStorage.isEncryptionAvailable()) {
+  439 |           console.warn("[CredentialsManager] Encryption not available for load");
+  440 |           return;
+  441 |         }
+  442 |         const encrypted = import_fs.default.readFileSync(CREDENTIALS_PATH);
+  443 |         const decrypted = import_electron.safeStorage.decryptString(encrypted);
+  444 |         try {
+  445 |           const parsed = JSON.parse(decrypted);
+  446 |           if (typeof parsed === "object" && parsed !== null) {
+  447 |             this.credentials = parsed;
+  448 |             console.log("[CredentialsManager] Loaded encrypted credentials");
+  449 |           } else {
+  450 |             throw new Error("Decrypted credentials is not a valid object");
+  451 |           }
+  452 |         } catch (parseError) {
+  453 |           console.error("[CredentialsManager] Failed to parse decrypted credentials \u2014 file may be corrupted. Starting fresh:", parseError);
+  454 |           this.credentials = {};
+  455 |         }
+  456 |         const plaintextPath2 = CREDENTIALS_PATH + ".json";
+  457 |         if (import_fs.default.existsSync(plaintextPath2)) {
+  458 |           try {
+  459 |             import_fs.default.unlinkSync(plaintextPath2);
+  460 |             console.log("[CredentialsManager] Removed stale plaintext credential file");
+  461 |           } catch (cleanupErr) {
+  462 |             console.warn("[CredentialsManager] Could not remove stale plaintext file:", cleanupErr);
+  463 |           }
+  464 |         }
+  465 |         return;
+  466 |       }
+  467 |       const plaintextPath = CREDENTIALS_PATH + ".json";
+  468 |       if (import_fs.default.existsSync(plaintextPath)) {
+  469 |         try {
+  470 |           import_fs.default.unlinkSync(plaintextPath);
+  471 |           console.log("[CredentialsManager] Removed plaintext credential file");
+  472 |         } catch (cleanupErr) {
+  473 |           console.warn("[CredentialsManager] Could not remove plaintext credential file:", cleanupErr);
+  474 |         }
+  475 |       }
+  476 |       console.log("[CredentialsManager] No stored credentials found");
+  477 |     } catch (error) {
+  478 |       console.error("[CredentialsManager] Failed to load credentials:", error);
+  479 |       this.credentials = {};
+  480 |     }
+  481 |   }
+  482 | };
+  483 | // Annotate the CommonJS export names for ESM import in node:
+  484 | 0 && (module.exports = {
+  485 |   CredentialsManager
+  486 | });
+  487 | //# sourceMappingURL=CredentialsManager.js.map
+

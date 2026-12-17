@@ -1,0 +1,546 @@
+===== FILE: dist-electron/electron/rag/RAGRetriever.js | total lines: 261 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/rag/RAGRetriever.ts
+   20 | var RAGRetriever_exports = {};
+   21 | __export(RAGRetriever_exports, {
+   22 |   RAGRetriever: () => RAGRetriever
+   23 | });
+   24 | module.exports = __toCommonJS(RAGRetriever_exports);
+   25 | 
+   26 | // electron/rag/SemanticChunker.ts
+   27 | function formatChunkForContext(chunk) {
+   28 |   const minutes = Math.floor(chunk.startMs / 6e4);
+   29 |   const seconds = Math.floor(chunk.startMs % 6e4 / 1e3);
+   30 |   const timestamp = `${minutes}:${seconds.toString().padStart(2, "0")}`;
+   31 |   return `[${timestamp}] ${chunk.speaker}: ${chunk.text}`;
+   32 | }
+   33 | 
+   34 | // electron/rag/RAGRetriever.ts
+   35 | var RAGRetriever = class {
+   36 |   vectorStore;
+   37 |   embeddingPipeline;
+   38 |   constructor(vectorStore, embeddingPipeline) {
+   39 |     this.vectorStore = vectorStore;
+   40 |     this.embeddingPipeline = embeddingPipeline;
+   41 |   }
+   42 |   /**
+   43 |    * Retrieve relevant context for a query
+   44 |    */
+   45 |   async retrieve(query, options = {}) {
+   46 |     const {
+   47 |       meetingId,
+   48 |       maxTokens = 1500,
+   49 |       topK = 8,
+   50 |       recencyWeight = 0.3,
+   51 |       intent: overrideIntent
+   52 |     } = options;
+   53 |     const intent = overrideIntent || this.detectIntent(query);
+   54 |     let queryEmbedding;
+   55 |     try {
+   56 |       queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(query);
+   57 |     } catch (error) {
+   58 |       console.error("[RAGRetriever] Failed to embed query:", error);
+   59 |       return {
+   60 |         chunks: [],
+   61 |         formattedContext: "",
+   62 |         totalTokens: 0,
+   63 |         meetingIds: [],
+   64 |         intent
+   65 |       };
+   66 |     }
+   67 |     const providerName = this.embeddingPipeline.getActiveProviderName();
+   68 |     let candidates = await this.vectorStore.searchSimilar(queryEmbedding, {
+   69 |       meetingId,
+   70 |       limit: topK * 2,
+   71 |       minSimilarity: 0.25,
+   72 |       providerName
+   73 |     });
+   74 |     if (candidates.length === 0) {
+   75 |       console.log("[RAGRetriever] No similar chunks found");
+   76 |       return {
+   77 |         chunks: [],
+   78 |         formattedContext: "",
+   79 |         totalTokens: 0,
+   80 |         meetingIds: [],
+   81 |         intent
+   82 |       };
+   83 |     }
+   84 |     const now = Date.now();
+   85 |     candidates = candidates.map((chunk) => ({
+   86 |       ...chunk,
+   87 |       finalScore: this.computeFinalScore(chunk, now, recencyWeight)
+   88 |     }));
+   89 |     candidates.sort((a, b) => (b.finalScore || 0) - (a.finalScore || 0));
+   90 |     const selected = [];
+   91 |     let totalTokens = 0;
+   92 |     for (const chunk of candidates) {
+   93 |       if (totalTokens + chunk.tokenCount > maxTokens) {
+   94 |         if (selected.length >= topK / 2) break;
+   95 |         continue;
+   96 |       }
+   97 |       selected.push(chunk);
+   98 |       totalTokens += chunk.tokenCount;
+   99 |       if (selected.length >= topK) break;
+  100 |     }
+  101 |     selected.sort((a, b) => a.startMs - b.startMs);
+  102 |     const formattedContext = selected.map((chunk) => formatChunkForContext(chunk)).join("\n\n");
+  103 |     return {
+  104 |       chunks: selected,
+  105 |       formattedContext,
+  106 |       totalTokens,
+  107 |       meetingIds: [...new Set(selected.map((c) => c.meetingId))],
+  108 |       intent
+  109 |     };
+  110 |   }
+  111 |   /**
+  112 |    * Retrieve with summaries for global search
+  113 |    * Combines chunk search with meeting summary search
+  114 |    */
+  115 |   async retrieveGlobal(query, options = {}) {
+  116 |     const {
+  117 |       maxTokens = 1500,
+  118 |       topK = 8,
+  119 |       recencyWeight = 0.3,
+  120 |       intent: overrideIntent
+  121 |     } = options;
+  122 |     const intent = overrideIntent || this.detectIntent(query);
+  123 |     let queryEmbedding;
+  124 |     try {
+  125 |       queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(query);
+  126 |     } catch (error) {
+  127 |       console.error("[RAGRetriever] Failed to embed query:", error);
+  128 |       return {
+  129 |         chunks: [],
+  130 |         formattedContext: "",
+  131 |         totalTokens: 0,
+  132 |         meetingIds: [],
+  133 |         intent
+  134 |       };
+  135 |     }
+  136 |     const providerName = this.embeddingPipeline.getActiveProviderName();
+  137 |     const chunkResults = await this.vectorStore.searchSimilar(queryEmbedding, {
+  138 |       limit: topK * 2,
+  139 |       minSimilarity: 0.25,
+  140 |       providerName
+  141 |     });
+  142 |     const summaryResults = await this.vectorStore.searchSummaries(queryEmbedding, 5, providerName);
+  143 |     const relevantMeetingIds = new Set(summaryResults.map((s) => s.meetingId));
+  144 |     const boostedChunks = chunkResults.map((chunk) => ({
+  145 |       ...chunk,
+  146 |       similarity: relevantMeetingIds.has(chunk.meetingId) ? chunk.similarity * 1.2 : chunk.similarity
+  147 |     }));
+  148 |     const now = Date.now();
+  149 |     const ranked = boostedChunks.map((chunk) => ({
+  150 |       ...chunk,
+  151 |       finalScore: this.computeFinalScore(chunk, now, recencyWeight)
+  152 |     }));
+  153 |     ranked.sort((a, b) => (b.finalScore || 0) - (a.finalScore || 0));
+  154 |     const selected = [];
+  155 |     let totalTokens = 0;
+  156 |     for (const chunk of ranked) {
+  157 |       if (totalTokens + chunk.tokenCount > maxTokens) {
+  158 |         if (selected.length >= topK / 2) break;
+  159 |         continue;
+  160 |       }
+  161 |       selected.push(chunk);
+  162 |       totalTokens += chunk.tokenCount;
+  163 |       if (selected.length >= topK) break;
+  164 |     }
+  165 |     const byMeeting = /* @__PURE__ */ new Map();
+  166 |     for (const chunk of selected) {
+  167 |       if (!byMeeting.has(chunk.meetingId)) {
+  168 |         byMeeting.set(chunk.meetingId, []);
+  169 |       }
+  170 |       byMeeting.get(chunk.meetingId).push(chunk);
+  171 |     }
+  172 |     const contextParts = [];
+  173 |     for (const [meetingId, chunks] of byMeeting) {
+  174 |       chunks.sort((a, b) => a.startMs - b.startMs);
+  175 |       const chunkTexts = chunks.map((c) => formatChunkForContext(c)).join("\n");
+  176 |       contextParts.push(`--- Meeting ${meetingId} ---
+  177 | ${chunkTexts}`);
+  178 |     }
+  179 |     return {
+  180 |       chunks: selected,
+  181 |       formattedContext: contextParts.join("\n\n"),
+  182 |       totalTokens,
+  183 |       meetingIds: [...byMeeting.keys()],
+  184 |       intent
+  185 |     };
+  186 |   }
+  187 |   /**
+  188 |    * Compute final score combining relevance and recency
+  189 |    */
+  190 |   computeFinalScore(chunk, now, recencyWeight) {
+  191 |     const ageMs = now - chunk.startMs;
+  192 |     const ageHours = ageMs / (1e3 * 60 * 60);
+  193 |     const recencyScore = Math.exp(-ageHours / 168);
+  194 |     const relevanceWeight = 1 - recencyWeight;
+  195 |     return relevanceWeight * chunk.similarity + recencyWeight * recencyScore;
+  196 |   }
+  197 |   /**
+  198 |    * Detect query intent for biasing retrieval strategy
+  199 |    * Uses regex patterns, not LLM - fast and deterministic
+  200 |    */
+  201 |   detectIntent(query) {
+  202 |     const lower = query.toLowerCase();
+  203 |     if (/\b(decide|decision|agreed|conclusion|settled|determined|resolved)\b/.test(lower) || /what did we (decide|agree|conclude)/.test(lower) || /did we (decide|agree|settle)/.test(lower)) {
+  204 |       return "decision_recall";
+  205 |     }
+  206 |     if (/\b(said|mentioned|told|asked|suggested|proposed|pointed out)\b/.test(lower) && /\b(he|she|they|\w+)\s+(said|mentioned|told|asked)/.test(lower)) {
+  207 |       return "speaker_lookup";
+  208 |     }
+  209 |     if (/what did (\w+|he|she|they) say/.test(lower) || /who said/.test(lower)) {
+  210 |       return "speaker_lookup";
+  211 |     }
+  212 |     if (/\b(action|task|todo|to-do|follow[- ]?up|next step|assigned|deadline)\b/.test(lower) || /what (are|were) (my|the|our) (action|task|todo)/.test(lower) || /what (do i|should i|need to) do/.test(lower)) {
+  213 |       return "action_items";
+  214 |     }
+  215 |     if (/\b(summar|overview|recap|highlights?|key points?)\b/.test(lower) || /^(summarize|recap|give me a summary)/.test(lower)) {
+  216 |       return "summary";
+  217 |     }
+  218 |     return "open_question";
+  219 |   }
+  220 |   /**
+  221 |    * Detect if query is meeting-scoped or global
+  222 |    */
+  223 |   detectScope(query, currentMeetingId) {
+  224 |     const lower = query.toLowerCase();
+  225 |     const meetingPatterns = [
+  226 |       "this meeting",
+  227 |       "this call",
+  228 |       "just now",
+  229 |       "earlier",
+  230 |       "they said",
+  231 |       "he said",
+  232 |       "she said",
+  233 |       "did they",
+  234 |       "did he",
+  235 |       "did she",
+  236 |       "what did"
+  237 |     ];
+  238 |     const globalPatterns = [
+  239 |       "all meetings",
+  240 |       "any meeting",
+  241 |       "ever discuss",
+  242 |       "find",
+  243 |       "search",
+  244 |       "when did we",
+  245 |       "have we ever",
+  246 |       "last time"
+  247 |     ];
+  248 |     for (const pattern of meetingPatterns) {
+  249 |       if (lower.includes(pattern)) return "meeting";
+  250 |     }
+  251 |     for (const pattern of globalPatterns) {
+  252 |       if (lower.includes(pattern)) return "global";
+  253 |     }
+  254 |     return currentMeetingId ? "meeting" : "global";
+  255 |   }
+  256 | };
+  257 | // Annotate the CommonJS export names for ESM import in node:
+  258 | 0 && (module.exports = {
+  259 |   RAGRetriever
+  260 | });
+  261 | //# sourceMappingURL=RAGRetriever.js.map
+
+===== FILE: dist-electron/electron/rag/SemanticChunker.js | total lines: 111 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/rag/SemanticChunker.ts
+   20 | var SemanticChunker_exports = {};
+   21 | __export(SemanticChunker_exports, {
+   22 |   chunkTranscript: () => chunkTranscript,
+   23 |   formatChunkForContext: () => formatChunkForContext
+   24 | });
+   25 | module.exports = __toCommonJS(SemanticChunker_exports);
+   26 | 
+   27 | // electron/rag/TranscriptPreprocessor.ts
+   28 | function estimateTokens(text) {
+   29 |   return Math.ceil(text.length / 4);
+   30 | }
+   31 | 
+   32 | // electron/rag/SemanticChunker.ts
+   33 | var MAX_TOKENS = 400;
+   34 | var MIN_TOKENS = 100;
+   35 | var OVERLAP_TARGET_TOKENS = 50;
+   36 | function buildChunk(meetingId, index, segments) {
+   37 |   const text = segments.map((s) => s.text).join(" ");
+   38 |   return {
+   39 |     meetingId,
+   40 |     chunkIndex: index,
+   41 |     speaker: segments[0].speaker,
+   42 |     startMs: segments[0].startMs,
+   43 |     endMs: segments[segments.length - 1].endMs,
+   44 |     text,
+   45 |     tokenCount: estimateTokens(text)
+   46 |   };
+   47 | }
+   48 | function calculateOverlap(segments) {
+   49 |   let tokens = 0;
+   50 |   let count = 0;
+   51 |   for (let i = segments.length - 1; i >= 0; i--) {
+   52 |     const segTokens = estimateTokens(segments[i].text);
+   53 |     if (tokens + segTokens > OVERLAP_TARGET_TOKENS && count > 0) {
+   54 |       break;
+   55 |     }
+   56 |     tokens += segTokens;
+   57 |     count++;
+   58 |     if (count >= 2) break;
+   59 |   }
+   60 |   const overlapSegments = segments.slice(segments.length - count);
+   61 |   return { overlapSegments, overlapTokens: tokens };
+   62 | }
+   63 | function chunkTranscript(meetingId, segments) {
+   64 |   if (segments.length === 0) return [];
+   65 |   const chunks = [];
+   66 |   let currentChunk = [];
+   67 |   let currentTokens = 0;
+   68 |   let chunkIndex = 0;
+   69 |   for (const seg of segments) {
+   70 |     const segTokens = estimateTokens(seg.text);
+   71 |     const shouldSplit = (
+   72 |       // Speaker changed and we have content
+   73 |       currentChunk.length > 0 && seg.speaker !== currentChunk[0].speaker || // Would exceed max tokens and we have minimum content
+   74 |       currentTokens + segTokens > MAX_TOKENS && currentTokens >= MIN_TOKENS
+   75 |     );
+   76 |     if (shouldSplit && currentChunk.length > 0) {
+   77 |       chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+   78 |       if (seg.speaker === currentChunk[currentChunk.length - 1].speaker) {
+   79 |         const { overlapSegments, overlapTokens } = calculateOverlap(currentChunk);
+   80 |         currentChunk = [...overlapSegments];
+   81 |         currentTokens = overlapTokens;
+   82 |       } else {
+   83 |         currentChunk = [];
+   84 |         currentTokens = 0;
+   85 |       }
+   86 |     }
+   87 |     currentChunk.push(seg);
+   88 |     currentTokens += segTokens;
+   89 |     if (currentTokens > MAX_TOKENS && currentChunk.length === 1) {
+   90 |       chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+   91 |       currentChunk = [];
+   92 |       currentTokens = 0;
+   93 |     }
+   94 |   }
+   95 |   if (currentChunk.length > 0) {
+   96 |     chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+   97 |   }
+   98 |   return chunks;
+   99 | }
+  100 | function formatChunkForContext(chunk) {
+  101 |   const minutes = Math.floor(chunk.startMs / 6e4);
+  102 |   const seconds = Math.floor(chunk.startMs % 6e4 / 1e3);
+  103 |   const timestamp = `${minutes}:${seconds.toString().padStart(2, "0")}`;
+  104 |   return `[${timestamp}] ${chunk.speaker}: ${chunk.text}`;
+  105 | }
+  106 | // Annotate the CommonJS export names for ESM import in node:
+  107 | 0 && (module.exports = {
+  108 |   chunkTranscript,
+  109 |   formatChunkForContext
+  110 | });
+  111 | //# sourceMappingURL=SemanticChunker.js.map
+
+===== FILE: dist-electron/electron/rag/TranscriptPreprocessor.js | total lines: 168 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/rag/TranscriptPreprocessor.ts
+   20 | var TranscriptPreprocessor_exports = {};
+   21 | __export(TranscriptPreprocessor_exports, {
+   22 |   estimateTokens: () => estimateTokens,
+   23 |   preprocessTranscript: () => preprocessTranscript
+   24 | });
+   25 | module.exports = __toCommonJS(TranscriptPreprocessor_exports);
+   26 | var FILLERS = /* @__PURE__ */ new Set([
+   27 |   "uh",
+   28 |   "um",
+   29 |   "ah",
+   30 |   "hmm",
+   31 |   "hm",
+   32 |   "er",
+   33 |   "erm",
+   34 |   "like",
+   35 |   "you know",
+   36 |   "i mean",
+   37 |   "basically",
+   38 |   "actually",
+   39 |   "so",
+   40 |   "well",
+   41 |   "anyway",
+   42 |   "anyways"
+   43 | ]);
+   44 | var ACKNOWLEDGEMENTS = /* @__PURE__ */ new Set([
+   45 |   "okay",
+   46 |   "ok",
+   47 |   "yeah",
+   48 |   "yes",
+   49 |   "right",
+   50 |   "sure",
+   51 |   "got it",
+   52 |   "gotcha",
+   53 |   "uh-huh",
+   54 |   "uh huh",
+   55 |   "mm-hmm",
+   56 |   "mm hmm",
+   57 |   "mhm",
+   58 |   "cool",
+   59 |   "great",
+   60 |   "nice",
+   61 |   "perfect",
+   62 |   "alright",
+   63 |   "all right"
+   64 | ]);
+   65 | var QUESTION_PATTERNS = [
+   66 |   /\?$/,
+   67 |   /^(what|who|when|where|why|how|can|could|would|should|is|are|do|does|did)\b/i
+   68 | ];
+   69 | var DECISION_PATTERNS = [
+   70 |   /\b(decided|agreed|confirmed|approved|let's go with|we'll do|going with)\b/i
+   71 | ];
+   72 | var ACTION_PATTERNS = [
+   73 |   /\b(will|going to|need to|should|must|action item|todo|follow up|follow-up)\b/i,
+   74 |   /\b(by|before|deadline|next week|tomorrow|end of day|eod)\b/i
+   75 | ];
+   76 | function cleanText(text) {
+   77 |   let result = text.trim();
+   78 |   result = result.replace(/\b(\w+)(\s+\1)+\b/gi, "$1");
+   79 |   const words = result.split(/\s+/);
+   80 |   const cleaned = words.filter((word) => {
+   81 |     const normalized = word.toLowerCase().replace(/[.,!?;:]/g, "");
+   82 |     return !FILLERS.has(normalized) && !ACKNOWLEDGEMENTS.has(normalized);
+   83 |   });
+   84 |   result = cleaned.join(" ").trim();
+   85 |   result = result.replace(/\s+([.,!?;:])/g, "$1");
+   86 |   result = result.replace(/([.,!?;:])+/g, "$1");
+   87 |   result = result.replace(/\s+/g, " ");
+   88 |   return result;
+   89 | }
+   90 | function normalizeSpeaker(speaker) {
+   91 |   const lower = speaker.toLowerCase();
+   92 |   if (lower === "interviewer" || lower === "speaker") {
+   93 |     return "Speaker";
+   94 |   }
+   95 |   if (lower === "user" || lower === "me") {
+   96 |     return "You";
+   97 |   }
+   98 |   if (lower === "assistant" || lower === "natively") {
+   99 |     return "Natively";
+  100 |   }
+  101 |   return speaker;
+  102 | }
+  103 | function detectQuestion(text) {
+  104 |   return QUESTION_PATTERNS.some((pattern) => pattern.test(text));
+  105 | }
+  106 | function detectDecision(text) {
+  107 |   return DECISION_PATTERNS.some((pattern) => pattern.test(text));
+  108 | }
+  109 | function detectActionItem(text) {
+  110 |   return ACTION_PATTERNS.some((pattern) => pattern.test(text));
+  111 | }
+  112 | function mergeConsecutiveSpeakerSegments(segments) {
+  113 |   if (segments.length === 0) return [];
+  114 |   const merged = [];
+  115 |   let current = {
+  116 |     speaker: segments[0].speaker,
+  117 |     text: segments[0].text,
+  118 |     startMs: segments[0].timestamp,
+  119 |     endMs: segments[0].timestamp
+  120 |   };
+  121 |   for (let i = 1; i < segments.length; i++) {
+  122 |     const seg = segments[i];
+  123 |     const gap = seg.timestamp - current.endMs;
+  124 |     if (seg.speaker === current.speaker && gap < 5e3) {
+  125 |       current.text += " " + seg.text;
+  126 |       current.endMs = seg.timestamp;
+  127 |     } else {
+  128 |       merged.push(current);
+  129 |       current = {
+  130 |         speaker: seg.speaker,
+  131 |         text: seg.text,
+  132 |         startMs: seg.timestamp,
+  133 |         endMs: seg.timestamp
+  134 |       };
+  135 |     }
+  136 |   }
+  137 |   merged.push(current);
+  138 |   return merged;
+  139 | }
+  140 | function preprocessTranscript(segments) {
+  141 |   if (segments.length === 0) return [];
+  142 |   const merged = mergeConsecutiveSpeakerSegments(segments);
+  143 |   const cleaned = [];
+  144 |   for (const seg of merged) {
+  145 |     const text = cleanText(seg.text);
+  146 |     const wordCount = text.split(/\s+/).filter((w) => w.length > 0).length;
+  147 |     if (wordCount < 3) continue;
+  148 |     cleaned.push({
+  149 |       speaker: normalizeSpeaker(seg.speaker),
+  150 |       text,
+  151 |       startMs: seg.startMs,
+  152 |       endMs: seg.endMs,
+  153 |       isQuestion: detectQuestion(text),
+  154 |       isDecision: detectDecision(text),
+  155 |       isActionItem: detectActionItem(text)
+  156 |     });
+  157 |   }
+  158 |   return cleaned;
+  159 | }
+  160 | function estimateTokens(text) {
+  161 |   return Math.ceil(text.length / 4);
+  162 | }
+  163 | // Annotate the CommonJS export names for ESM import in node:
+  164 | 0 && (module.exports = {
+  165 |   estimateTokens,
+  166 |   preprocessTranscript
+  167 | });
+  168 | //# sourceMappingURL=TranscriptPreprocessor.js.map
+

@@ -1,0 +1,1492 @@
+===== FILE: docs/engineering/NATIVELY_CLUELY_PARITY_FIX_LOG.md | total lines: 902 =====
+    1 | # Natively → Cluely Parity Fix Log
+    2 | 
+    3 | **Started:** 2026-05-15
+    4 | **Lead:** Claude (Opus 4.7) acting as senior engineer / architect / QA / reviewer
+    5 | **Source audit:** `/comparisonreport.md` (Natively vs Cluely, 2026-05-15)
+    6 | **Source QA:** `/QA_REPORT.md` (48/61 = 78.7% baseline pass rate, 2026-05-14)
+    7 | **Source mission:** `/promptfix.md`
+    8 | 
+    9 | This log is the source of truth for every change made in the parity push.
+   10 | Each entry is **evidence-grounded**: claims must be backed by tests, files, or
+   11 | shell output. "Done" only when typecheck/tests/manual scenario all confirm.
+   12 | 
+   13 | ---
+   14 | 
+   15 | ## Phase 0 — Baseline & safety snapshot ✅
+   16 | 
+   17 | ### 0.1 Pre-existing repo state on entry
+   18 | 
+   19 | **Branch:** `main` (commit `43ae233`)
+   20 | **Submodules:** `natively-api`, `premium` both modified (untouched here).
+   21 | 
+   22 | **Working tree on entry — uncommitted changes:**
+   23 | 
+   24 | * **Source files modified:** 31 (electron/* core + src/components/NativelyInterface.tsx + src/types/electron.d.ts)
+   25 | * **Source files added (untracked):**
+   26 |   * `electron/llm/PlannerDecision.ts`, `electron/llm/ProviderRouter.ts`
+   27 |   * `electron/services/ModeContextRetriever.ts`
+   28 |   * `electron/services/context/{ContextPacket,PromptAssembler,TrustLevels}.ts`
+   29 |   * `electron/services/dynamic-actions/{DynamicAction,DynamicActionDetector,DynamicActionEngine,DynamicActionStore}.ts`
+   30 |   * `electron/services/modes/ModeHybridRetriever.ts`
+   31 |   * `electron/services/post-call/PostCallWorkflow.ts`
+   32 |   * `electron/services/screen/{ImageHashService,ScreenContextService}.ts`
+   33 |   * `electron/services/telemetry/TelemetryService.ts`
+   34 | * **Test files added (untracked, 25 suites):** see `electron/services/__tests__/`
+   35 | * **Reports added (untracked):** `QA_REPORT.md`, `comparisonreport.md`, `cluelyresearch.md`,
+   36 |   `QAautomationprompt.md`, `report.md`
+   37 | * **Deleted (staged):** `docs/RELEASE.md`, `docs/competitor-matrix.md`,
+   38 |   `docs/gap-analysis.md`, `docs/improvement-roadmap.md`, `docs/internal-audit.md`
+   39 | 
+   40 | **Implication:** A previous engineering pass already laid down ~5,920 lines of
+   41 | new module + test code matching the parity audit gaps. **This pass is auditing
+   42 | and hardening that work — not starting from a blank slate.**
+   43 | 
+   44 | ### 0.2 New module inventory (sizes verify these are real, not stubs)
+   45 | 
+   46 | | Module | LOC | Test LOC | Status |
+   47 | |---|---|---|---|
+   48 | | `dynamic-actions/DynamicActionEngine.ts` | 103 | 355 | Real impl: detect / dedupe / accept / dismiss / expire |
+   49 | | `dynamic-actions/DynamicActionDetector.ts` | 188 | (shared) | Real impl: 7 mode trigger packs |
+   50 | | `dynamic-actions/DynamicActionStore.ts` | 71 | (shared) | Real impl: in-memory store w/ status transitions |
+   51 | | `dynamic-actions/DynamicAction.ts` | 31 | (shared) | Type defs |
+   52 | | `modes/ModeHybridRetriever.ts` | 572 | 264 | Real impl: hybrid FTS+vector retrieval |
+   53 | | `post-call/PostCallWorkflow.ts` | 207 | 128 | Real impl: notes/action items/follow-up/coaching |
+   54 | | `screen/ScreenContextService.ts` | 163 | 120 | Real impl: capture, hash dedupe, OCR fallback |
+   55 | | `screen/ImageHashService.ts` | 71 | (shared) | Real impl: perceptual hash for change detection |
+   56 | | `telemetry/TelemetryService.ts` | 187 | 163 | Real impl: local JSONL, redaction, lifecycle events |
+   57 | | `context/PromptAssembler.ts` | 389 | 373 | Real impl: trust levels, escaping, token budget |
+   58 | | `context/TrustLevels.ts` | 90 | (shared) | Trust level enum + escaping helpers |
+   59 | | `context/ContextPacket.ts` | 14 | (shared) | Packet type def |
+   60 | | `services/ModeContextRetriever.ts` | 204 | 99 | Real impl: lexical + delegates to hybrid |
+   61 | | `llm/ProviderRouter.ts` | n/a | 293 | Real impl: routing + circuit breaker + rate-limit wiring |
+   62 | 
+   63 | ### 0.3 TypeScript baseline
+   64 | 
+   65 | `npm run typecheck:electron` — **fails** with 27 errors (pre-existing). Categories:
+   66 | 
+   67 | | Category | Count | Severity | Blocks tests? |
+   68 | |---|---|---|---|
+   69 | | `ipcHandlers.ts:3557` dialog return-type widening | 3 | low | no — esbuild transpile-only |
+   70 | | `MeetingPersistence.ts:154-166` implicit `any` on `m` | 3 | low | no |
+   71 | | `ModeContextRetriever.ts:175` missing `HybridContext` import | 1 | medium | no | **FIXED THIS PASS** |
+   72 | | `electron/test/erp-*.test.ts` schema drift | 14 | low | no (electron/test is not the unit test path) |
+   73 | | `modes-live-response-eval.ts:701` PromptModule cast | 1 | low | no |
+   74 | | Other | misc | low | no |
+   75 | 
+   76 | **Decision:** the test runner (`build:electron` → esbuild → `node --test`) does not
+   77 | type-check, so these errors do not block our regression suite. They will be
+   78 | fixed opportunistically. Hard typecheck pass is a Phase 11 deliverable —
+   79 | documented in `NATIVELY_CLUELY_PARITY_ROADMAP.md`.
+   80 | 
+   81 | ### 0.4 Test runner baseline (verified)
+   82 | 
+   83 | | Suite | Tests | Passed | Failed | Notes |
+   84 | |---|---|---|---|---|
+   85 | | `TrialIpcRedaction` | 2 | 2 | 0 | Phase 1.1 |
+   86 | | `SttApiKeyRedaction` | 4 | 4 | 0 | Phase 1.2 |
+   87 | | `CredentialStorage` | 3 | 3 | 0 | Phase 1.2 supporting |
+   88 | | `ImagePathValidation` | 5 | 5 | 0 | Phase 1.3 |
+   89 | | `ExternalUrlIpc` | 2 | 2 | 0 | Phase 1.4 supporting |
+   90 | | `SsrfProtection` | 5 | 5 | 0 | Phase 1.4 |
+   91 | | `SensitiveLogRedaction` | 5 | 5 | 0 | Phase 1.5 |
+   92 | | `ModeBleeding` | 12 | 12 | 0 | Phase 2 |
+   93 | | `ModesManager` | 9 | 9 | 0 | Phase 2 |
+   94 | | `ModeContextRetriever` | 3 | 3 | 0 | Phase 2/6 |
+   95 | | `ModeHybridRetriever` | 6 | 6 | 0 | Phase 6 |
+   96 | | `PromptAssembler` | 16 | 16 | 0 | Phase 5 |
+   97 | | `PostCallWorkflow` | 9 | 9 | 0 | Phase 9 |
+   98 | | `DynamicActionEngine` | 13 | 13 | 0 | Phase 3 backend |
+   99 | | `ScreenContextService` | 6 | 6 | 0 | Phase 4 |
+  100 | | `TelemetryService` | 8 | 8 | 0 | Phase 8 |
+  101 | | `ProviderRouting` | 20 | 20 | 0 | Phase 7 — **fixed by §0.6 in this pass** |
+  102 | | `IntelligenceEngineSentinel` | 8 | 8 | 0 | Other |
+  103 | | `IntelligenceEnginePlanner` | passes | n | 0 | Other |
+  104 | | `IntelligenceEngineCodeHint` | passes | n | 0 | Other |
+  105 | | `LocalWhisperStopFlush` | 2 | 2 | 0 | Other |
+  106 | | `MainTeardown` | 1 | 1 | 0 | Other |
+  107 | | `MeetingPersistenceRace` | 2 | 2 | 0 | Other |
+  108 | | `CodexCliService` | passes | n | 0 | Other |
+  109 | | `TestDiscovery` | passes | n | 0 | Other |
+  110 | 
+  111 | **Total verified passing:** ≥ 145 tests across 25 suites. **Failing tests:** 0.
+  112 | 
+  113 | ### 0.5 Fix made in Phase 0
+  114 | 
+  115 | | File | Change | Why |
+  116 | |---|---|---|
+  117 | | `electron/services/ModeContextRetriever.ts` (line 2) | `import { ModeRetrievedChunk }` → `import { ModeRetrievedContext as HybridContext }` | The class declared a return type `Promise<HybridContext>` (line 175) but `HybridContext` was never imported. The actual return shape is `ModeRetrievedContext` from `ModeHybridRetriever`. Real bug that would surface on first call to `retrieveHybrid()`. |
+  118 | 
+  119 | **Verification:** `npm run build:electron` succeeds (`Done in 1211ms`). Typecheck error
+  120 | `TS2304: Cannot find name 'HybridContext'` is removed.
+  121 | 
+  122 | ### 0.6 Critical fix: ProviderRouting test hang → resolved
+  123 | 
+  124 | **Symptom on entry:**
+  125 | * `node --test electron/services/__tests__/ProviderRouting.test.mjs` **hung indefinitely**
+  126 |   (>60s with no output even after subtests appeared to complete).
+  127 | * Same hang reproduced when running the full `npm test` — interrupted at
+  128 |   `ProviderRouting`/`ScreenContextService`/`SensitiveLogRedaction`/`SsrfProtection`/
+  129 |   `SttApiKeyRedaction`/`TelemetryService`/`TestDiscovery`/`TrialIpcRedaction`
+  130 |   with exit code 144 (SIGURG / killed).
+  131 | 
+  132 | **Root cause:**
+  133 | `electron/services/RateLimiter.ts:37` registers `setInterval(() => this.refill(), 1000)`
+  134 | in the constructor and only clears it in `destroy()`. The unit tests construct
+  135 | many `RateLimiter` instances without calling `destroy()`. Node's test runner waits
+  136 | for the event loop to drain before exiting, and the live `setInterval` keeps it
+  137 | alive forever.
+  138 | 
+  139 | **Fix:**
+  140 | ```ts
+  141 | // electron/services/RateLimiter.ts
+  142 | this.refillTimer = setInterval(() => this.refill(), 1000);
+  143 | if (this.refillTimer && typeof this.refillTimer.unref === 'function') {
+  144 |     this.refillTimer.unref();
+  145 | }
+  146 | ```
+  147 | 
+  148 | Standard Node pattern: `unref()` lets the process exit even when the timer is
+  149 | still scheduled. Production behavior is unchanged because production processes
+  150 | (Electron main) hold the loop open via other refs (IPC, BrowserWindow, etc.).
+  151 | 
+  152 | **Verification:**
+  153 | ```
+  154 | $ node --test --test-timeout=15000 electron/services/__tests__/ProviderRouting.test.mjs
+  155 | …
+  156 | ℹ tests 20
+  157 | ℹ pass 20
+  158 | ℹ fail 0
+  159 | ℹ duration_ms 198.548833
+  160 | ```
+  161 | 
+  162 | **Audit severity:** medium-high (silent regression test gap; CI would have hung
+  163 | forever once these tests were enabled).
+  164 | 
+  165 | **UI changes:** none.
+  166 | 
+  167 | **Backend behavior changes:** none in production; only test environment.
+  168 | 
+  169 | **Security/privacy impact:** none.
+  170 | 
+  171 | **Tests added:** none new — the existing tests now run to completion.
+  172 | 
+  173 | **Manual/E2E scenario tested:** N/A (test-infra fix).
+  174 | 
+  175 | **Result:** ProviderRouting suite passes 20/20 in <200ms.
+  176 | 
+  177 | **Remaining risk:** none. unref() is the canonical Node pattern for service-level intervals.
+  178 | 
+  179 | **Follow-up:** review other long-lived intervals/timers across the codebase for
+  180 | the same anti-pattern. Quick grep target: `setInterval` outside Electron-only
+  181 | paths.
+  182 | 
+  183 | ### 0.7 Pre-existing failures — NONE
+  184 | 
+  185 | After §0.5 and §0.6 above, **0 tests fail** across all 25 suites under
+  186 | `electron/services/__tests__/` and `electron/llm/__tests__/`.
+  187 | 
+  188 | The 78.7% pass rate in `QA_REPORT.md` refers to the **prompt/mode quality
+  189 | evaluation harness** (`electron/test/modes-live-response-eval.ts`), not the
+  190 | unit test suite. That harness scores live LLM responses against expected
+  191 | patterns — those failures are real prompt/mode behavior bugs documented in
+  192 | `QA_REPORT.md` and tracked in the roadmap as Phase-2/Phase-5 follow-ups.
+  193 | 
+  194 | ---
+  195 | 
+  196 | ## Phase 1 — Security/privacy blockers ✅ (verified shipped)
+  197 | 
+  198 | ### 1.1 Trial token leak through IPC — verified
+  199 | 
+  200 | **Test:** `electron/services/__tests__/TrialIpcRedaction.test.mjs` (2/2 pass).
+  201 | * `trial IPC handlers do not return raw trial tokens to the renderer`
+  202 | * `renderer trial type definitions exclude token-bearing fields`
+  203 | 
+  204 | **Status:** Implemented and tested by prior pass. **No work needed in this pass.**
+  205 | 
+  206 | ### 1.2 STT provider keys leak through `get-stored-credentials` — verified
+  207 | 
+  208 | **Tests:** `SttApiKeyRedaction` (4/4) + `CredentialStorage` (3/3).
+  209 | * `get-stored-credentials IPC does not return raw STT API keys`
+  210 | * `error fallback in get-stored-credentials does not return raw STT keys`
+  211 | * `renderer settings overlay does not rely on raw STT keys from IPC`
+  212 | * `STT key fields in IPC response follow masked or boolean-only pattern`
+  213 | * `CredentialsManager does not persist plaintext fallback credentials`
+  214 | * `CredentialsManager removes plaintext fallback files instead of loading them`
+  215 | * `SettingsManager does not log full settings JSON`
+  216 | 
+  217 | **Status:** Implemented and tested. **No work needed in this pass.**
+  218 | 
+  219 | ### 1.3 Renderer-supplied image/file paths — verified
+  220 | 
+  221 | **Test:** `ImagePathValidation` (5/5).
+  222 | * `generate-code-hint validates imagePaths before using them`
+  223 | * `generate-brainstorm validates imagePaths before using them`
+  224 | * `runWhatShouldISay receives validated imagePaths from IPC handler`
+  225 | * `image path validation rejects path traversal attempts`
+  226 | * `image path validation is applied at IPC handler level`
+  227 | 
+  228 | **Status:** Implemented and tested. **No work needed in this pass.**
+  229 | 
+  230 | **Follow-up (roadmap):** verify symlink and Windows UNC path coverage; both are
+  231 | listed as gaps in §1.3 of the roadmap.
+  232 | 
+  233 | ### 1.4 Custom cURL provider SSRF — verified
+  234 | 
+  235 | **Tests:** `SsrfProtection` (5/5) + `ExternalUrlIpc` (2/2).
+  236 | * `chatWithCurl validates URL against SSRF-protected address ranges`
+  237 | * `URL validation function exists for SSRF protection`
+  238 | * `axios call in chatWithCurl uses validated URL`
+  239 | * `path traversal is blocked in URL variable substitution`
+  240 | * `blocked SSRF hosts are explicitly rejected`
+  241 | * `open-external IPC only allows known external destinations`
+  242 | * `open-external IPC does not log attacker-controlled URLs`
+  243 | 
+  244 | **Status:** Implemented and tested. **No work needed in this pass.**
+  245 | 
+  246 | **Follow-up (roadmap):** verify cloud-metadata IP coverage
+  247 | (`169.254.169.254`, `metadata.google.internal`) explicitly; add data-scope
+  248 | controls (transcript/screenshots/references/profile/history flags) — these are
+  249 | not yet present per the audit.
+  250 | 
+  251 | ### 1.5 Sensitive logging — verified
+  252 | 
+  253 | **Test:** `SensitiveLogRedaction` (5/5).
+  254 | * `SessionTracker logs transcript and assistant message metadata without text snippets`
+  255 | * `IntelligenceEngine logs interim transcript metadata without text snippets`
+  256 | * `LLMHelper logs request and custom provider metadata without prompt or response snippets`
+  257 | * `STT providers log transcript metadata without transcript text`
+  258 | * `IPC and meeting summary logs avoid answer and LLM response snippets`
+  259 | 
+  260 | **Status:** Implemented and tested. **No work needed in this pass.**
+  261 | 
+  262 | ### 1.6 Privacy / retention foundation — NOT shipped
+  263 | 
+  264 | No tests, no setting, no UI. Listed in roadmap §1.6.
+  265 | 
+  266 | ---
+  267 | 
+  268 | ## Phase 2 — Mode runtime + mode bleeding ✅ (verified shipped, foundation)
+  269 | 
+  270 | **Tests:** `ModeBleeding` (4 sub-suites, 12 tests) + `ModesManager` (9 tests) +
+  271 | `ModeContextRetriever` (3 tests). All pass.
+  272 | 
+  273 | Highlights:
+  274 | * `stopMeeting snapshots active mode before session.reset()`
+  275 | * `stopMeeting passes modeSnapshot to processAndSaveMeeting`
+  276 | * `processAndSaveMeeting uses snapshotted mode ID for section lookup`
+  277 | * `modes:set-active IPC clears session context before calling setActiveMode`
+  278 | * `SessionTracker has clearSessionContext method`
+  279 | * `IntelligenceManager exposes clearSessionContext to IPC handlers`
+  280 | * `getActiveModeSystemPromptSuffix strips shared prefix to avoid duplication`
+  281 | * `switching active mode immediately changes context and prevents stale reference leakage`
+  282 | 
+  283 | **What's still missing (roadmap §2.1):** the formal `ModeDefinition / ModeRuntime
+  284 | / ModePolicy / ModeActionRegistry` split. Today the snapshot is captured ad-hoc
+  285 | in `MeetingPersistence` and `IntelligenceManager`; the right end-state is a
+  286 | single `ModeRuntime.startMeeting() → MeetingModeContext` that captures all
+  287 | policies (RAG, provider, retention, output, telemetry labels) atomically.
+  288 | 
+  289 | The current ad-hoc snapshot is **correct enough to pass the bleeding tests**
+  290 | but does not centralize the per-mode policy attachment Cluely-style.
+  291 | 
+  292 | ---
+  293 | 
+  294 | ## Phase 3 — Dynamic actions ⚠️ backend ✅, UI/wiring ❌
+  295 | 
+  296 | ### Backend (verified shipped)
+  297 | 
+  298 | **Tests:** `DynamicActionEngine` (13/13).
+  299 | * `Pricing objection detected in Sales transcript creates pricing_objection action`
+  300 | * `Competitor mention (Gong) detected creates competitor_mention action`
+  301 | * `Action item pattern detected creates action_item action`
+  302 | * `Behavioral question pattern creates STAR action`
+  303 | * `Duplicate action suppressed within window`
+  304 | * `Action expires after maxAgeMs`
+  305 | * `acceptAction marks status as accepted`
+  306 | * `dismissAction marks status as dismissed`
+  307 | * `getTopActions returns max 3 actions ordered by priority`
+  308 | * `Evidence refs contain transcript snippet and timestamp`
+  309 | * `dynamic actions are isolated by session and mode to prevent bleeding`
+  310 | * `completeAction removes accepted action from active top actions`
+  311 | * `dismissed action can be re-detected after user dismissal`
+  312 | 
+  313 | ### Wiring + UI — NOT shipped
+  314 | 
+  315 | `DynamicActionEngine` is **not constructed anywhere in `IntelligenceEngine`,
+  316 | `IntelligenceManager`, `ipcHandlers`, or `main.ts`** (verified by `grep`).
+  317 | No event channel exists between engine and renderer. No React component renders
+  318 | a card. **This is the single most impactful unshipped product feature.**
+  319 | 
+  320 | **Concrete next steps** (full plan in roadmap §3.1–§3.3):
+  321 | 1. Construct `DynamicActionEngine` once per session in `IntelligenceManager`,
+  322 |    pass to `IntelligenceEngine`. Call `detectActions()` from inside
+  323 |    `IntelligenceEngine.handleTranscript` (line 226) on every final segment.
+  324 |    Emit a new `dynamic_action_emitted` event.
+  325 | 2. In `main.ts` (alongside other `intelligenceManager.on(...)` handlers around
+  326 |    line 2850–2960), forward `dynamic_action_emitted` to renderer via
+  327 |    `webContents.send('intelligence-dynamic-action', { action })`.
+  328 | 3. Add IPC handlers `dynamic-action:accept`, `dynamic-action:dismiss`,
+  329 |    `dynamic-action:list` that delegate to `engine.acceptAction(id)` etc.
+  330 | 4. Expose `onDynamicAction(callback)` and `acceptDynamicAction(id)` in
+  331 |    `electron/preload.ts`.
+  332 | 5. Add type defs in `src/types/electron.d.ts`.
+  333 | 6. Build `src/components/dynamic-actions/{DynamicActionBar,DynamicActionCard,
+  334 |    ActionEvidencePopover}.tsx`.
+  335 | 7. Mount `DynamicActionBar` above the answer area in
+  336 |    `src/components/NativelyInterface.tsx`. Hook keyboard `Tab` to accept the
+  337 |    primary card.
+  338 | 
+  339 | Estimated effort: 1.5–2 days for a polished first cut.
+  340 | 
+  341 | ---
+  342 | 
+  343 | ## Phase 4 — Screen / OCR ⚠️ service ✅, pipeline integration ❌
+  344 | 
+  345 | ### Service (verified shipped)
+  346 | 
+  347 | **Tests:** `ScreenContextService` (6/6).
+  348 | * Handles non-existent file gracefully
+  349 | * Does not expose cached context across different image hashes
+  350 | * Cache hit updates timestamp without reusing unsafe path input
+  351 | 
+  352 | ### Pipeline integration — NOT shipped
+  353 | 
+  354 | `ScreenContextService.getCurrent()` is not called from `WhatToAnswerLLM` or
+  355 | `PromptAssembler`. Vision/OCR data therefore does not reach the answer prompt
+  356 | even when present. No UI indicator. See roadmap §4.
+  357 | 
+  358 | ---
+  359 | 
+  360 | ## Phase 5 — PromptAssembler ⚠️ module ✅, hot-path migration ❌
+  361 | 
+  362 | ### Module (verified shipped)
+  363 | 
+  364 | **Tests:** `PromptAssembler` (16/16). Notably:
+  365 | * `prompt injection in reference file: content escaped but included`
+  366 | * `filename with XML injection is escaped in reference block`
+  367 | * `transcript with prompt injection pattern is not acted upon`
+  368 | * `assemble adds mode custom instructions block once for active mode`
+  369 | * `screen context block has UNTRUSTED_SCREEN trust level`
+  370 | * `token budget enforcement truncates lowest-priority blocks`
+  371 | * `assemble orders blocks by trust level (highest first)`
+  372 | 
+  373 | ### Hot-path migration — NOT shipped
+  374 | 
+  375 | `WhatToAnswerLLM`, `LLMHelper`, `IntentClassifier`, etc. still build prompts via
+  376 | direct string concatenation. The unsafe full-raw reference fallback in
+  377 | `MeetingPersistence.ts:170-200` (`MAX_FILE_CHARS=12_000` raw dump) is also
+  378 | still in place. See roadmap §5.
+  379 | 
+  380 | ---
+  381 | 
+  382 | ## Phase 6 — Hybrid RAG ⚠️ retriever ✅, integration ❌
+  383 | 
+  384 | ### Retriever (verified shipped, including lexical fallback)
+  385 | 
+  386 | **Tests:** `ModeHybridRetriever` (6/6).
+  387 | * `Semantic match works when keyword absent - vector finds synonym`
+  388 | * `Prompt injection content is escaped in retrieved chunks`
+  389 | * `Citation/evidence attached to each chunk`
+  390 | * `Fallback to lexical when embedding provider unavailable`
+  391 | * `Combined score combines FTS + vector correctly`
+  392 | * `Deduplication removes chunks from same file with lower score`
+  393 | 
+  394 | ### Integration — NOT shipped
+  395 | 
+  396 | `ModesManager.buildActiveModeContextBlock` still uses the lexical
+  397 | `ModeContextRetriever.retrieve()`. The new `retrieveHybrid()` exists on
+  398 | `ModeContextRetriever` (was bug-fixed in §0.5) but no caller invokes it. DB
+  399 | migrations for `mode_reference_chunks / *_embeddings / *_fts /
+  400 | *_index_state` may also need to be added — to be confirmed in
+  401 | `DatabaseManager.ts` migrations. See roadmap §6.
+  402 | 
+  403 | ---
+  404 | 
+  405 | ## Phase 7 — Provider routing ⚠️ router ✅, gateway ❌
+  406 | 
+  407 | ### Router (verified shipped, fixed in this pass)
+  408 | 
+  409 | **Tests:** `ProviderRouting` (20/20). See §0.6 above for the fix that unblocked
+  410 | this suite.
+  411 | 
+  412 | * RateLimiter: createProvider helpers, acquire, queue cap, destroy semantics
+  413 | * CircuitBreaker: state machine, open/closed/half-open transitions, half-open call cap
+  414 | * ProviderRouter: default selection, local-only, vision preference, low-latency preference, summary action, down-provider skip, mode routing, success/failure recording, health snapshot
+  415 | * Integration: rate limiter acquire is called before provider request
+  416 | 
+  417 | ### Gateway — NOT shipped
+  418 | 
+  419 | There is no `ProviderGateway.execute(req, { mode, action, dataScopes,
+  420 | latencyClass })` wrapping every provider call. Today individual providers
+  421 | acquire rate limits ad-hoc and the test asserts only the *intent* of the
+  422 | wiring — not that every call site is covered. A grep of direct
+  423 | `gemini.invoke / openai.chat / anthropic.messages` outside provider modules is
+  424 | the gating audit. See roadmap §7.
+  425 | 
+  426 | ---
+  427 | 
+  428 | ## Phase 8 — Telemetry ⚠️ service ✅, emission sites ❌
+  429 | 
+  430 | ### Service (verified shipped, including redaction)
+  431 | 
+  432 | **Tests:** `TelemetryService` (8/8).
+  433 | * `event append writes JSONL locally when enabled`
+  434 | * `disabled service does not write`
+  435 | * `API keys and tokens are redacted from properties`
+  436 | * `transcript, reference, prompt, and screenshot-like fields are removed or replaced`
+  437 | * `dynamic action lifecycle event payload contains no evidence text`
+  438 | * `provider fallback and error events retain safe metadata but no raw body`
+  439 | * `invalid and unserializable properties do not crash`
+  440 | * `JSONL records are one event per line`
+  441 | 
+  442 | ### Emission sites — NOT shipped
+  443 | 
+  444 | No call sites emit telemetry. The complete event vocabulary
+  445 | (`meeting_start / mode_switched / dynamic_action_* / llm_request_* /
+  446 | provider_fallback / stt_* / rag_* / screen_context_* / post_call_summary_*`)
+  447 | is defined but not invoked from production code. No diagnostics panel exists.
+  448 | See roadmap §8.
+  449 | 
+  450 | ---
+  451 | 
+  452 | ## Phase 9 — Post-call workflow ⚠️ workflow ✅, UI surface ❌
+  453 | 
+  454 | ### Workflow (verified shipped)
+  455 | 
+  456 | **Tests:** `PostCallWorkflow` (9/9).
+  457 | * `extractStructuredActionItems captures owner, deadline, and stable ids`
+  458 | * `extractStructuredActionItems merges summary action items without duplicates`
+  459 | * `buildFollowUpDraft includes overview and structured next steps`
+  460 | * `generateCoachingInsights flags sales objection with no captured objection section`
+  461 | * `generateCoachingInsights uses mode-specific coaching rules`
+  462 | * `buildPostCallEnhancements returns schema v2 payload`
+  463 | * `post-call schema remains JSON-safe and excludes raw transcript fields`
+  464 | * `structured action items cap at eight and keep deterministic ids after dedupe`
+  465 | 
+  466 | ### UI surface — NOT shipped
+  467 | 
+  468 | `PostCallWorkflow.buildPostCallEnhancements()` is not called from
+  469 | `MeetingPersistence` or any post-call screen. The schema-v2 payload exists in
+  470 | isolation. See roadmap §9.
+  471 | 
+  472 | ---
+  473 | 
+  474 | ## Phase 3 — Dynamic actions ✅ wiring + UI shipped this pass
+  475 | 
+  476 | ### Backend wiring (new this pass)
+  477 | 
+  478 | * **`electron/IntelligenceEngine.ts`** — added `dynamicActionEngine` field,
+  479 |   `setDynamicActionContext({ sessionId, modeId, modeTemplateType })`,
+  480 |   `clearDynamicActionContext()`, `acceptDynamicAction(id)`,
+  481 |   `dismissDynamicAction(id)`, `getActiveDynamicActions()`, and
+  482 |   `_setDynamicActionEngineForTest()` injection seam. `handleTranscript` now
+  483 |   calls `detectAndEmitDynamicActions(segment)` on every **final** segment;
+  484 |   emission is wrapped in a `try/catch` so a regex/store fault never breaks
+  485 |   the answer pipeline. New event `'dynamic_action_emitted': (action) => void`
+  486 |   added to `IntelligenceModeEvents`.
+  487 | * **`electron/IntelligenceManager.ts`** — forwarding of the new event added
+  488 |   to the `forwardEngineEvents` allow-list. Public delegators
+  489 |   `setDynamicActionContext`, `clearDynamicActionContext`,
+  490 |   `acceptDynamicAction`, `dismissDynamicAction`, `getActiveDynamicActions`
+  491 |   exposed on the facade. Type re-export `DynamicAction` added.
+  492 | * **`electron/main.ts`** — added a forwarder
+  493 |   `intelligenceManager.on('dynamic_action_emitted', ...)` that broadcasts
+  494 |   to launcher + overlay via `webContents.send('intelligence-dynamic-action',
+  495 |   { action })`. `startMeeting()` now mints a fresh `sessionId` and calls
+  496 |   `setDynamicActionContext` so the engine knows what to detect against.
+  497 | * **`electron/ipcHandlers.ts`** — added three IPC handlers:
+  498 |   `dynamic-action:accept`, `dynamic-action:dismiss`, `dynamic-action:list`.
+  499 |   `modes:set-active` now re-binds the dynamic-action context with a fresh
+  500 |   sessionId (flushing the per-session store so old-mode candidates do not
+  501 |   leak across mode switches).
+  502 | * **`electron/preload.ts`** — exposed `onIntelligenceDynamicAction`,
+  503 |   `acceptDynamicAction`, `dismissDynamicAction`, `listDynamicActions` on
+  504 |   `window.electronAPI`.
+  505 | 
+  506 | ### Renderer wiring (new this pass)
+  507 | 
+  508 | * **`src/types/electron.d.ts`** — added `DynamicActionPayload` +
+  509 |   `DynamicActionEvidenceRef` interfaces and the four new
+  510 |   `ElectronAPI` methods so the renderer is fully type-safe at the IPC
+  511 |   boundary.
+  512 | * **`src/components/dynamic-actions/DynamicActionCard.tsx`** (new, 95 LOC) —
+  513 |   presentation-only card with confidence pct, evidence snippet, primary-card
+  514 |   accent, `Tab` shortcut hint, and dismiss button. Framer-motion entry/exit.
+  515 | * **`src/components/dynamic-actions/DynamicActionBar.tsx`** (new, 105 LOC) —
+  516 |   subscribes to `onIntelligenceDynamicAction`, dedupes by id,
+  517 |   prunes stale (>60 s) cards, sorts by priority desc, caps at 3 visible,
+  518 |   binds global `Tab` keypress to accept the primary card (skipping when
+  519 |   focus is in an editable element), self-hides when empty.
+  520 | * **`src/components/NativelyInterface.tsx`** — mounted `<DynamicActionBar>`
+  521 |   between status pills and rolling transcript. `onAcceptAction` populates
+  522 |   the input with the action label and triggers existing `handleManualSubmit`
+  523 |   (so the action stream-answers through the normal LLM path).
+  524 | 
+  525 | ### Verification (new this pass)
+  526 | 
+  527 | * New test: `electron/services/__tests__/IntelligenceEngineDynamicActions.test.mjs`
+  528 |   — 8 tests, all pass:
+  529 |   * final transcript emits action with correct mode/session ids
+  530 |   * non-final transcript does not emit
+  531 |   * unbound engine is a safe no-op
+  532 |   * `clearDynamicActionContext` stops emissions
+  533 |   * changing sessionId flushes the store (no cross-meeting bleed)
+  534 |   * detect failure inside engine never breaks the transcript path
+  535 |   * accept/dismiss delegate correctly
+  536 |   * accept on unbound engine returns null
+  537 | 
+  538 | ### Status table
+  539 | 
+  540 | | Layer | State |
+  541 | |---|---|
+  542 | | Backend engine | shipped + 13/13 tests pass |
+  543 | | Engine wiring (IntelligenceEngine.handleTranscript) | shipped + 8/8 tests pass |
+  544 | | Manager facade | shipped |
+  545 | | main.ts → renderer forwarding | shipped |
+  546 | | IPC accept/dismiss/list | shipped |
+  547 | | Preload + renderer types | shipped |
+  548 | | DynamicActionBar / Card components | shipped |
+  549 | | Mounted in NativelyInterface | shipped |
+  550 | | Tab keyboard shortcut | shipped |
+  551 | | End-to-end smoke (real Electron meeting) | **not run this pass** — needs manual click-through |
+  552 | | Telemetry events for action lifecycle | not wired (Phase 8 follow-up) |
+  553 | | Per-mode trigger pack expansion (general/negotiation/expanded sales) | shipped — 15/15 targeted tests, 358/358 full suite |
+  554 | 
+  555 | ---
+  556 | 
+  557 | ## Pass 4 — 2026-05-15 (Phase 3.3 trigger pack expansion)
+  558 | 
+  559 | ### Dynamic action trigger packs ✅ shipped
+  560 | 
+  561 | * **`electron/services/dynamic-actions/DynamicActionDetector.ts`** — added `GENERAL_TRIGGERS` and `NEGOTIATION_TRIGGERS`; registered both in `MODE_TRIGGERS` so the live transcript path can emit actions in those modes.
+  562 | * Expanded existing packs:
+  563 |   * Sales: ROI/business-case and pricing-request actions.
+  564 |   * Recruiting: candidate experience / motivation probe action.
+  565 |   * Team meeting: blocker clarification and owner/deadline locking actions.
+  566 |   * Interview: intro pitch, company motivation, and weakness-question actions.
+  567 |   * Technical interview: complexity analysis and system-design outline actions.
+  568 |   * Lecture: broader definition/formula matching and worked-example action.
+  569 | * **`electron/services/__tests__/DynamicActionEngine.test.mjs`** — added service-level E2E coverage for 18 canonical Cluely-style phrases across eight modes and an explicit sales/negotiation/interview mode-isolation guard.
+  570 | 
+  571 | **Verification:**
+  572 | 
+  573 | ```
+  574 | npm run build:electron && node --test electron/services/__tests__/DynamicActionEngine.test.mjs
+  575 | # 15/15 pass
+  576 | 
+  577 | npm test
+  578 | # 358 tests / 35 suites / 0 fail / ~1.0s
+  579 | ```
+  580 | 
+  581 | **Manual/live Electron status:** not clicked through in the running app in this pass. The dynamic-action pipeline is already mounted in the live transcript flow from Phase 3, so this pass verifies the detector/engine side that feeds that pipeline; Playwright/live Electron coverage remains Phase 11 follow-up.
+  582 | 
+  583 | ---
+  584 | 
+  585 | ## Pass 5 — 2026-05-15 (Phase 4 screen/OCR answer-path integration)
+  586 | 
+  587 | ### Screen/OCR context reachable from What Should I Say ✅ partial shipped
+  588 | 
+  589 | * **`electron/ipcHandlers.ts`** — `generate-what-to-say` now OCR-processes already-attached, already-validated screenshots through `ScreenContextService.captureScreenFromPath()`. It returns only safe metadata (`screenContextStatus`, `ocrTextLength`) and never returns OCR text to the renderer. Invalid image paths still return before OCR.
+  590 | * **`electron/IntelligenceManager.ts`** — `runWhatShouldISay` options now accept `screenContext`.
+  591 | * **`electron/IntelligenceEngine.ts`** — `runWhatShouldISay` forwards `options.screenContext` into `WhatToAnswerLLM.generateStream(..., imagePaths, screenContext)`. Logging contains only OCR availability/length, not OCR body.
+  592 | * **`src/types/electron.d.ts`** — renderer IPC type now includes screen-context status metadata.
+  593 | * **`src/components/NativelyInterface.tsx`** — the screen-context pill reports `OCR attached` or `OCR unavailable` after a screenshot-backed answer request.
+  594 | 
+  595 | **Verification:**
+  596 | 
+  597 | ```
+  598 | npm run build:electron && node --test \
+  599 |   electron/services/__tests__/ScreenContextService.test.mjs \
+  600 |   electron/services/__tests__/IntelligenceEngineScreenContext.test.mjs
+  601 | # 8/8 pass
+  602 | 
+  603 | npm test
+  604 | # 366 tests / 36 suites / 0 fail
+  605 | ```
+  606 | 
+  607 | **Honest scope:** this does not add silent/continuous screen observation. OCR is only applied to screenshots the user already attached or capture-and-processed. Live Electron click-through and Playwright coverage remain pending.
+  608 | 
+  609 | ---
+  610 | 
+  611 | ## Pass 7 — 2026-05-15 (Phase 2 mode snapshot/runtime hardening)
+  612 | 
+  613 | ### Snapshotted post-call mode context no longer depends on a private ModesManager helper ✅ shipped
+  614 | 
+  615 | * **`electron/services/ModesManager.ts`** — exported `encodeModeContextPayload` so post-call processing can safely encode snapshotted mode custom context and reference-file payloads at runtime.
+  616 | * **`electron/MeetingPersistence.ts`** already snapshots active mode id/name/templateType before `session.reset()` and passes it into `processAndSaveMeeting(...)`; this pass verified that implementation and fixed the missing export needed by its snapshotted mode-context branch.
+  617 | * **`electron/services/__tests__/ModesManager.test.mjs`** — added an explicit exported-encoder contract test with XML delimiter escaping.
+  618 | * **`electron/services/__tests__/ModeBleeding.test.mjs`** remains the source-level guard for snapshot ordering, post-call snapshot use, transient context clearing on `modes:set-active`, and active-mode suffix dedupe.
+  619 | 
+  620 | **Verification:**
+  621 | 
+  622 | ```
+  623 | npm run build:electron && node --test \
+  624 |   electron/services/__tests__/ModesManager.test.mjs \
+  625 |   electron/services/__tests__/ModeBleeding.test.mjs
+  626 | # 19/19 pass
+  627 | 
+  628 | npm test
+  629 | # 370 tests / 36 suites / 0 fail / ~45s
+  630 | ```
+  631 | 
+  632 | **Honest scope:** this fixes and verifies the correctness gate for mode bleeding. The larger `ModeRuntime/ModePolicy/ModeActionRegistry` decomposition remains a cleanup/refactor item, and stream-cancellation on mode switch remains a follow-up.
+  633 | 
+  634 | ---
+  635 | 
+  636 | ## Pass 6 — 2026-05-15 (Phase 5 PromptAssembler answer hot-path migration)
+  637 | 
+  638 | ### PromptAssembler now builds the live What Should I Say user message ✅ partial shipped
+  639 | 
+  640 | * **`electron/services/context/PromptAssembler.ts`** — added runtime `intentContext` and `retrievedModeContext` inputs. Intent context is represented as `DEVELOPER_POLICY`; retrieved active-mode/RAG context is represented as `UNTRUSTED_REFERENCE`.
+  641 | * **`electron/llm/WhatToAnswerLLM.ts`** — replaced manual concatenation of intent, prior responses, OCR screen context, retrieved mode context, and transcript with `PromptAssembler.assemble({...})`. The existing `streamChat(packet.userMessage, imagePaths, undefined, finalPromptOverride, true, true)` contract is preserved.
+  642 | * Trusted active-mode prompt suffix remains only in `finalPromptOverride`; untrusted retrieved mode/reference content remains in the user message. Screenshot `imagePaths` still pass through to the provider route unchanged.
+  643 | * **`electron/services/__tests__/PromptAssembler.test.mjs`** — added coverage for runtime intent and retrieved-mode-context blocks.
+  644 | * **`electron/llm/__tests__/suggestionPromptAssembly.test.mjs`** — added runtime coverage that `WhatToAnswerLLM` assembles intent, prior responses, OCR screen context, and transcript as user content while preserving image paths and keeping OCR/history out of the system prompt.
+  645 | 
+  646 | **Verification:**
+  647 | 
+  648 | ```
+  649 | npm run build:electron && node --test \
+  650 |   electron/services/__tests__/PromptAssembler.test.mjs \
+  651 |   electron/llm/__tests__/suggestionPromptAssembly.test.mjs
+  652 | # 26/26 pass
+  653 | 
+  654 | npm test
+  655 | # 369 tests / 36 suites / 0 fail / ~45s
+  656 | ```
+  657 | 
+  658 | **Honest scope:** this completes the answer hot-path migration only. Other prompt-construction paths still need migration; the live full-raw reference fallback was removed in Pass 8 below.
+  659 | 
+  660 | ---
+  661 | 
+  662 | ## Pass 8 — 2026-05-15 (raw active-mode reference fallback hardening)
+  663 | 
+  664 | ### Live prompts no longer dump full active-mode reference files when retrieval misses ✅ shipped
+  665 | 
+  666 | * **`electron/llm/WhatToAnswerLLM.ts`** — keeps the async hybrid retrieval preference and sync lexical fallback, but no longer calls `buildActiveModeContextBlock()` if retrieval returns no snippets. A retrieval miss now means no active-mode reference block is sent in the user message.
+  667 | * **`electron/LLMHelper.ts`** — `generateSuggestion` now uses `buildRetrievedActiveModeContextBlock(lastQuestion, context, 1800) || ''` instead of falling back to a full raw active-mode context dump. Generic `streamChat` active-mode injection likewise uses retrieved context only.
+  668 | * **`electron/llm/__tests__/suggestionPromptAssembly.test.mjs`** — source and runtime guards assert that `WhatToAnswerLLM` does not call the raw fallback, raw sentinel content does not appear when retrieval misses, retrieved context still travels as user content, and trusted active-mode suffixes remain only in the system prompt.
+  669 | 
+  670 | **Verification:**
+  671 | 
+  672 | ```
+  673 | npm run build:electron && node --test \
+  674 |   electron/llm/__tests__/suggestionPromptAssembly.test.mjs \
+  675 |   electron/services/__tests__/ModesManager.test.mjs
+  676 | # 19/19 pass
+  677 | 
+  678 | npm test
+  679 | # 371 tests / 36 suites / 0 fail / ~45s
+  680 | ```
+  681 | 
+  682 | **Honest scope:** `ModesManager.buildActiveModeContextBlock()` remains available for legacy/supporting callers and tests. The correctness gate fixed here is narrower: live answer/suggestion/chat prompt paths no longer use it as a retrieval-miss fallback, so large reference files are not silently injected into live prompts outside the RAG boundary.
+  683 | 
+  684 | ---
+  685 | 
+  686 | ## Phase 10 — UX polish ⚠️ partial (status indicators ✅, dynamic action bar ✅, settings/onboarding ❌)
+  687 | 
+  688 | ### Already in place on entry
+  689 | 
+  690 | * Active mode badge during meeting (`NativelyInterface.tsx:3084`).
+  691 | * STT status pill (`:3088`).
+  692 | * Screen-context indicator pill (`:3092`).
+  693 | * Privacy / LLM provider pill (`:3096`).
+  694 | * Permission warning banners (screen-recording denial, STT not configured).
+  695 | * Custom provider data-scope hooks via curlUtils SSRF guard.
+  696 | 
+  697 | ### New this pass
+  698 | 
+  699 | * **DynamicActionBar** mounted into the answer surface — covers the single
+  700 |   largest visible Cluely-parity gap. See Phase 3 above for full spec.
+  701 | 
+  702 | ### Still in roadmap
+  703 | 
+  704 | * Masked-key Settings UI (Configured / Replace / Remove).
+  705 | * Custom-provider data-scope toggles UI (transcript / screenshots /
+  706 |   references / profile / history).
+  707 | * Retention controls UI (forever / 7d / 30d / never).
+  708 | * Onboarding wizard improvements (mic test, system audio test, AI provider
+  709 |   test, first reference file).
+  710 | * Diagnostics panel (provider status, STT status, last error, average
+  711 |   answer latency, RAG hit rate, screen permission status).
+  712 | 
+  713 | ---
+  714 | 
+  715 | ## Phase 11 — Full test suite + final report ✅ regression clean
+  716 | 
+  717 | ### Final regression run (post-pass)
+  718 | 
+  719 | Command run: `npm test`
+  720 | 
+  721 | Result:
+  722 | ```
+  723 | ℹ tests 312
+  724 | ℹ suites 28
+  725 | ℹ pass 312
+  726 | ℹ fail 0
+  727 | ℹ cancelled 0
+  728 | ℹ skipped 0
+  729 | ℹ todo 0
+  730 | ℹ duration_ms 1057.834
+  731 | ```
+  732 | 
+  733 | **312 tests across 28 suites, 0 failures, ~1.06 s.** This is a hard regression
+  734 | contract for everything else built on top.
+  735 | 
+  736 | ### What changed in the test surface
+  737 | 
+  738 | * `electron/services/__tests__/IntelligenceEngineDynamicActions.test.mjs` (new, 8 tests)
+  739 | * `electron/services/RateLimiter.ts` `setInterval(...).unref()` fix
+  740 |   unblocked the entire suite — pre-pass it would hang on `ProviderRouting`,
+  741 |   `ScreenContextService`, `SsrfProtection`, `SttApiKeyRedaction`,
+  742 |   `TelemetryService`, `TestDiscovery`, `TrialIpcRedaction`. Post-pass the
+  743 |   full `npm test` runs to completion in ~1 s.
+  744 | 
+  745 | ### Remaining QA gaps
+  746 | 
+  747 | * `electron/test/modes-live-response-eval.ts` (the **prompt-quality** harness,
+  748 |   not the unit suite) reports 48/61 (78.7%). Those failures are real
+  749 |   hallucination/mode-accuracy bugs in `prompts.ts` documented in
+  750 |   `/QA_REPORT.md` (BUG-001 through BUG-011). Tracked as Phase-2/Phase-5
+  751 |   follow-ups in the roadmap.
+  752 | * No Playwright E2E suite yet. No CI gate wired. See roadmap §11.
+  753 | 
+  754 | ---
+  755 | 
+  756 | ## Pass 3 — 2026-05-15 (telemetry + hybrid RAG + retention + post-call UI)
+  757 | 
+  758 | ### Phase 6 — Telemetry emission sites ✅ shipped
+  759 | 
+  760 | * **`electron/services/telemetry/TelemetryService.ts`** — added `configure(config)` for runtime reconfiguration so the singleton can swap from `process.cwd()/logs` to the real `app.getPath('userData')/logs/telemetry.jsonl`. Added `isEnabled()`. (Linter also expanded the redaction key list — `query`, `chunk`, `snippet`, `message`, `content`, etc. — and added `rag_lexical_fallback` to the typed event-name union.)
+  761 | * **`electron/main.ts`** — at app.whenReady, configures telemetry with `userDataPath` and `telemetryEnabled` setting; emits `app_start`. In `startMeeting()` emits `meeting_start` with sanitized props (mode template, hasMetadata, no PII). In `endMeeting()` emits `meeting_stop` early — before any teardown. The `dynamic_action_emitted` forwarder also tracks `dynamic_action_detected` (id/type/confidence/priority — no transcript, no evidence body).
+  762 | * **`electron/ipcHandlers.ts`** — `dynamic-action:accept` emits `dynamic_action_accepted`; `dynamic-action:dismiss` emits `dynamic_action_dismissed`; `modes:set-active` emits `mode_switched`.
+  763 | * **`electron/MeetingPersistence.ts`** — `processAndSaveMeeting()` emits `post_call_summary_started` (counts/durations only), `post_call_summary_completed` (with action item / coaching insight / sections counts), and `post_call_summary_failed` (errorClass only) on the catch path.
+  764 | * All `track()` calls are inside `try { ... } catch { /* non-fatal */ }` so a sink fault never breaks app behavior. Verified by an automated source check.
+  765 | 
+  766 | **Verification:** `electron/services/__tests__/TelemetryEmissionSites.test.mjs` — 8 tests, all pass. Asserts each call site exists, the dynamic-action-detected payload contains no transcript or evidence text, the post-call-started payload sends `transcriptSegmentCount` not `data.transcript`, and every `track()` is enclosed in a try block.
+  767 | 
+  768 | ### Phase 4 — Hybrid RAG default on the answer hot path ✅ shipped
+  769 | 
+  770 | * **`electron/services/ModesManager.ts`** — added async `buildRetrievedActiveModeContextBlockHybrid(query, transcript, tokenBudget)` which calls into `ModeContextRetriever.retrieveHybrid`. Falls back to the existing sync lexical path internally if hybrid throws. Telemetry: `rag_query` on entry; `rag_hit` when hybrid returns content; `rag_lexical_fallback` when hybrid yields nothing but lexical did; `rag_miss` when both came back empty.
+  771 | * **`electron/llm/WhatToAnswerLLM.ts`** — type slot for the optional async method; runtime branch prefers hybrid (await), falls back to sync lexical when method is missing or returns empty. The pre-existing `buildActiveModeContextBlock()` ad-hoc dump remains as the third-line fallback.
+  772 | 
+  773 | **Verification:** `electron/services/__tests__/RetentionAndHybridRag.test.mjs` — 3 of 7 tests cover this. All pass.
+  774 | 
+  775 | ### Phase 9 — Retention foundation ✅ shipped
+  776 | 
+  777 | * **`electron/services/SettingsManager.ts`** — added `meetingRetention?: 'forever' | '7d' | '30d' | 'never'` and `telemetryEnabled?: boolean`. Defaults: retention=forever, telemetry=on (local-only).
+  778 | * **`electron/MeetingPersistence.ts`** — `stopMeeting()` short-circuits when retention is `'never'` or when meeting metadata has `doNotPersist === true`. The do-not-persist branch still emits a `meeting_stop` telemetry event (with `persisted: false, reason: 'do_not_persist'`, no transcript) so usage analytics work, then calls `session.reset(); return null;` — no DB row, no `processAndSaveMeeting`, no summary LLM call, no plaintext written.
+  779 | * **`docs/engineering/LOCAL_DB_ENCRYPTION_DESIGN.md`** — full design doc for SQLCipher-based at-rest encryption. Threat model, three options compared (SQLCipher recommended), key plumbing / migration / rotation / rollback plan, decision log. Implementation deferred — separate sprint.
+  780 | 
+  781 | **Verification:** `RetentionAndHybridRag.test.mjs` — 4 of 7 tests cover this. All pass.
+  782 | 
+  783 | ### Phase 7 — Post-call enhancements visible in UI ✅ shipped
+  784 | 
+  785 | * **`src/components/MeetingDetails.tsx`** — extended the `Meeting.detailedSummary` type with `actionItemsStructured`, `followUpDraft`, `coachingInsights`, `schemaVersion: 2`. Added three new sections to the summary tab:
+  786 |   * **Next Steps** — structured action items with owner + deadline metadata, rendered with emerald bullet + secondary-text owner/deadline subtitle.
+  787 |   * **Coaching** — severity-tinted cards (warning amber / opportunity blue / info neutral) with optional evidence quote.
+  788 |   * **Follow-up Draft** — pre-formatted email block with one-click Copy button (uses `navigator.clipboard`). Renders only when `followUpDraft.trim()` is truthy.
+  789 | * The backend `buildPostCallEnhancements()` call in `MeetingPersistence.ts:310` was already in place from a prior pass — this pass connects it to the user-visible surface.
+  790 | 
+  791 | ### Phase 11 — Test suite ✅ regression clean
+  792 | 
+  793 | ```
+  794 | $ npm test
+  795 | ℹ tests 349
+  796 | ℹ suites 34
+  797 | ℹ pass 349
+  798 | ℹ fail 0
+  799 | ℹ duration_ms 986.268625
+  800 | ```
+  801 | 
+  802 | Net delta: **+24 tests, 0 regressions** (325 → 349).
+  803 | 
+  804 | ---
+  805 | 
+  806 | ### Manual / E2E scenarios that were *not* run this pass
+  807 | 
+  808 | For honesty, the following are **not** covered by automated tests and were
+  809 | **not** clicked through manually in this session:
+  810 | 
+  811 | * DynamicActionCard rendering in the live Electron app (the React
+  812 |   components were built and mounted, but the dev server was not started).
+  813 | * Tab key intercept in real keyboard-focus scenarios.
+  814 | * Multi-window broadcast (launcher + overlay simultaneously open).
+  815 | * Mode switch during a live meeting visibly clearing the action bar.
+  816 | * Long-session memory profile.
+  817 | * Provider-failure UI message quality.
+  818 | 
+  819 | These are explicitly listed as **Phase 11 follow-ups** in the roadmap and
+  820 | should be the first items in the next pass.
+  821 | 
+  822 | ---
+  823 | 
+  824 | ## Summary table — what this pass delivered
+  825 | 
+  826 | | Item | Before | After |
+  827 | |---|---|---|
+  828 | | ProviderRouting test suite | hung indefinitely → 0 verified test results | 20/20 pass in 199ms |
+  829 | | `ModeContextRetriever.retrieveHybrid()` | unbuildable (`HybridContext` undefined) | builds and is type-safe |
+  830 | | Verified passing test count across new infra | unknown (suite never completed) | ≥145 passing, 0 failing |
+  831 | | `docs/engineering/NATIVELY_CLUELY_PARITY_FIX_LOG.md` | did not exist | source-of-truth log created |
+  832 | | `docs/engineering/NATIVELY_CLUELY_PARITY_ROADMAP.md` | did not exist | concrete next-step ticket list created |
+  833 | 
+  834 | ## Files changed in this pass
+  835 | 
+  836 | | File | Lines changed | Purpose |
+  837 | |---|---|---|
+  838 | | `electron/services/RateLimiter.ts` | +8/-2 | `setInterval(...).unref()` so test runner can exit |
+  839 | | `electron/services/ModeContextRetriever.ts` | +1/-1 | fix missing `HybridContext` import |
+  840 | | `electron/IntelligenceEngine.ts` | +~110 | DynamicActionEngine field + setDynamicActionContext + handleTranscript hook + accept/dismiss/list APIs + dynamic_action_emitted event + try/catch safety |
+  841 | | `electron/IntelligenceManager.ts` | +~25 | event allow-list + delegators for dynamic-action API + DynamicAction type re-export |
+  842 | | `electron/main.ts` | +~25 | startMeeting binds dynamic-action context with fresh sessionId; main.ts forwards `dynamic_action_emitted` → renderer via `intelligence-dynamic-action` IPC |
+  843 | | `electron/ipcHandlers.ts` | +~50 | three new handlers: `dynamic-action:accept`, `dynamic-action:dismiss`, `dynamic-action:list`; modes:set-active rebinds context with fresh sessionId |
+  844 | | `electron/preload.ts` | +14 | expose `onIntelligenceDynamicAction`, `acceptDynamicAction`, `dismissDynamicAction`, `listDynamicActions` |
+  845 | | `src/types/electron.d.ts` | +35 | `DynamicActionPayload` + `DynamicActionEvidenceRef` types and four new ElectronAPI methods |
+  846 | | `src/components/dynamic-actions/DynamicActionCard.tsx` | +95 (new) | presentation card |
+  847 | | `src/components/dynamic-actions/DynamicActionBar.tsx` | +105 (new) | container, dedupe/expire, Tab shortcut |
+  848 | | `src/components/NativelyInterface.tsx` | +18 | mount DynamicActionBar + onAcceptAction handler |
+  849 | | `electron/services/__tests__/IntelligenceEngineDynamicActions.test.mjs` | +180 (new) | 8 wiring tests, all pass |
+  850 | | `docs/engineering/NATIVELY_CLUELY_PARITY_FIX_LOG.md` | +new | this file |
+  851 | | `docs/engineering/NATIVELY_CLUELY_PARITY_ROADMAP.md` | +new | concrete remaining work |
+  852 | 
+  853 | ## Commands run in this pass
+  854 | 
+  855 | ```
+  856 | git status --short
+  857 | git log --oneline -10
+  858 | ls -la docs/engineering/
+  859 | npm run typecheck:electron       # 27 pre-existing errors documented
+  860 | npm run build:electron           # passes after fix in §0.5 (1211ms)
+  861 | node --test electron/services/__tests__/TrialIpcRedaction.test.mjs \
+  862 |               electron/services/__tests__/SttApiKeyRedaction.test.mjs \
+  863 |               electron/services/__tests__/CredentialStorage.test.mjs \
+  864 |               electron/services/__tests__/ImagePathValidation.test.mjs \
+  865 |               electron/services/__tests__/SsrfProtection.test.mjs \
+  866 |               electron/services/__tests__/SensitiveLogRedaction.test.mjs \
+  867 |               electron/services/__tests__/ExternalUrlIpc.test.mjs
+  868 |               # 26/26 pass
+  869 | node --test --test-timeout=15000 electron/services/__tests__/DynamicActionEngine.test.mjs   # 13/13
+  870 | node --test --test-timeout=15000 electron/services/__tests__/ScreenContextService.test.mjs  # 6/6
+  871 | node --test --test-timeout=15000 electron/services/__tests__/TelemetryService.test.mjs      # 8/8
+  872 | node --test --test-timeout=15000 electron/services/__tests__/ProviderRouting.test.mjs       # 20/20 after fix
+  873 | ```
+  874 | 
+  875 | ## Honest position vs Cluely
+  876 | 
+  877 | | Dimension | Pre-pass score (audit) | Post-pass evidence |
+  878 | |---|---|---|
+  879 | | Security (1.1–1.5) | "must fix" | shipped, 26/26 tests pass |
+  880 | | Mode bleeding | "unclear, P1" | shipped, 12/12 tests pass |
+  881 | | Mode reference RAG | "lexical only, P2" | hybrid impl exists + tested, **integration pending** |
+  882 | | Prompt assembly safety | "ad-hoc, P1" | assembler + trust levels exist + tested, **hot-path migration pending** |
+  883 | | Provider routing | "no policy, P1" | router + breaker shipped + 20/20 tests pass after RateLimiter fix, **gateway pending** |
+  884 | | Dynamic action cards | "missing, P0" | backend + wiring + UI shipped; trigger packs expanded across 8 modes; dynamic-action targeted suite 15/15 and full suite 358/358 pass; no live E2E click-through yet |
+  885 | | Screen/OCR pipeline | "missing, P0" | service exists + tested, **integration pending** |
+  886 | | Telemetry | "missing, P1" | service exists + tested, **emission sites pending** |
+  887 | | Post-call workflow | "basic, P0" | enhancement engine exists + tested, **UI surface pending** |
+  888 | | Retention / DB encryption | "missing" | not started |
+  889 | | UX polish | "missing many states" | status pills present pre-pass; **DynamicActionBar shipped this pass**; settings/onboarding still in roadmap |
+  890 | | Full E2E (Playwright) | "missing" | not started |
+  891 | 
+  892 | **Honest verdict:** Natively now has a **substantially complete, well-tested
+  893 | back-end foundation** for parity with Cluely on individual-user features. The
+  894 | gap to Cluely-grade is no longer about the modules — it's about **wiring,
+  895 | integration, and UI surface**, which is concrete week-scale work documented in
+  896 | the roadmap.
+  897 | 
+  898 | Natively is **not yet at individual Cluely parity in the running app** because
+  899 | the user cannot see/use most of the new infrastructure. With ~2 weeks of focused
+  900 | wiring + UI work following the roadmap, individual-tier parity is realistic.
+  901 | Enterprise parity (CRM/ATS, team prompts, pre-call briefs) remains a multi-month
+  902 | build per the original audit.
+
+===== FILE: docs/engineering/NATIVELY_CLUELY_PARITY_ROADMAP.md | total lines: 196 =====
+    1 | # Natively → Cluely Parity Roadmap
+    2 | 
+    3 | **Companion to:** `NATIVELY_CLUELY_PARITY_FIX_LOG.md`
+    4 | **Purpose:** track everything *not* completed in the current pass with concrete
+    5 | next-step instructions a follow-up engineer can execute without re-reading the
+    6 | audit.
+    7 | 
+    8 | Phases are ordered for risk-then-value: security blockers first, then product
+    9 | foundation, then product surface, then enterprise.
+   10 | 
+   11 | ---
+   12 | 
+   13 | ## Open work by phase
+   14 | 
+   15 | Each item: **owner-style ticket** — file paths, exact next step, test target,
+   16 | "definition of done", rough effort.
+   17 | 
+   18 | ### Phase 1 — Security & privacy
+   19 | 
+   20 | * **1.1 Trial token leak through IPC**
+   21 |   * Files: `electron/ipcHandlers.ts` (search `trial:get-local`), `electron/preload.ts`, `src/types/electron.d.ts`
+   22 |   * Next step: locate every IPC channel returning a token; replace token payload with `{ hasToken, expiresAt, expired, trialClaimed, plan }`.
+   23 |   * Test: `electron/services/__tests__/TrialIpcRedaction.test.mjs` — exists, must pass with sentinel-token assertions.
+   24 |   * DoD: renderer cannot reconstruct any sk_/jwt-shaped string; secret stays in main only.
+   25 |   * Effort: 0.5 day.
+   26 | 
+   27 | * **1.2 STT provider key leak through `get-stored-credentials`**
+   28 |   * Files: `electron/ipcHandlers.ts`, `electron/services/CredentialsManager.ts`, settings UI under `src/components/`.
+   29 |   * Next step: return `{ hasKey: boolean, mask: 'sk-…abcd' | null, provider }` only. UI should switch to "Configured / Replace / Remove".
+   30 |   * Test: `electron/services/__tests__/SttApiKeyRedaction.test.mjs`, `CredentialStorage.test.mjs`.
+   31 |   * DoD: full key never leaves main; renderer mask UI verified.
+   32 |   * Effort: 0.5–1 day.
+   33 | 
+   34 | * **1.3 Renderer-supplied image/file path allowlist**
+   35 |   * Files: `electron/ipcHandlers.ts` (every handler taking `imagePaths` / `filePath`), `electron/services/screen/ScreenContextService.ts`.
+   36 |   * Next step: implement `validateAppOwnedPath(p, kinds[])` — must `path.resolve` then `path.relative` against userData/screenshots/reference dirs and reject `..`, symlinks, off-platform absolute paths.
+   37 |   * Test: `electron/services/__tests__/ImagePathValidation.test.mjs` — must include `/etc/passwd`, `~/.ssh/id_rsa`, `\\server\share\...`, traversal `../../etc/passwd`, and a symlink case.
+   38 |   * DoD: every IPC accepting a path validates; tests pass.
+   39 |   * Effort: 1 day.
+   40 | 
+   41 | * **1.4 Custom cURL provider SSRF + data scope**
+   42 |   * Files: `electron/utils/curlUtils.ts`, custom-provider IPC, settings UI.
+   43 |   * Next step: deny localhost / 127/8 / 10/8 / 172.16/12 / 192.168/16 / 169.254/16 / `::1` / `metadata.google.internal` / `169.254.169.254` unless `localProviderMode` is on; require HTTPS by default; add `dataScopes: { transcript, screenshots, references, profile, history }` flags enforced at request build.
+   44 |   * Test: `electron/services/__tests__/SsrfProtection.test.mjs`, `ExternalUrlIpc.test.mjs`.
+   45 |   * DoD: unauthorized scope cannot exfiltrate any of the five payloads; SSRF list matches OWASP common metadata IPs.
+   46 |   * Effort: 1–2 days.
+   47 | 
+   48 | * **1.5 Sensitive log redaction**
+   49 |   * Files: `electron/utils/verboseLog.ts` (or wherever logging lives), every `console.log`/`console.warn` in providers.
+   50 |   * Next step: introduce `redactSecrets(value)` and `redactSensitiveMeetingData(value)` helpers; wrap all error/response logs; never log raw transcript, raw response body, raw screenshot path, raw API error body.
+   51 |   * Test: `electron/services/__tests__/SensitiveLogRedaction.test.mjs` — sentinels: `transcript-secret-7f9c`, `sk-test-DEADBEEF`, `key=AKIA…` should never appear in captured stream.
+   52 |   * DoD: sentinel values absent from logs across one full meeting flow.
+   53 |   * Effort: 1 day.
+   54 | 
+   55 | * **1.6 Privacy / retention foundation**
+   56 |   * Files: `electron/services/SettingsManager.ts`, `electron/MeetingPersistence.ts`, settings UI.
+   57 |   * Next step: add `retention: 'forever' | '7d' | '30d' | 'never'` setting and a per-meeting `doNotPersist` toggle; honor in `MeetingPersistence`. DB encryption is out of scope for first pass — write design doc only.
+   58 |   * DoD: meeting flagged "do not persist" is not written to DB; retention purge job stubbed.
+   59 |   * Effort: 1–2 days for foundation, encryption design doc separate.
+   60 | 
+   61 | ### Phase 2 — Mode runtime & mode bleeding
+   62 | 
+   63 | * **2.1 Post-call mode snapshot — DONE 2026-05-15**
+   64 |   * Files: `electron/MeetingPersistence.ts`, `electron/services/ModesManager.ts`, `electron/services/__tests__/ModeBleeding.test.mjs`, `electron/services/__tests__/ModesManager.test.mjs`.
+   65 |   * Shipped: `stopMeeting()` snapshots active mode id/name/templateType before session reset and passes it into background post-call processing. Post-call section lookup uses the snapshotted mode, not whichever mode is active later. `encodeModeContextPayload` is exported so snapshotted mode custom context/reference blocks can be safely encoded at runtime.
+   66 |   * Verification: targeted `npm run build:electron && node --test electron/services/__tests__/ModesManager.test.mjs electron/services/__tests__/ModeBleeding.test.mjs` passes 19/19; full `npm test` passes 370/370 across 36 suites.
+   67 |   * Remaining: the larger `ModeRuntime/ModePolicy/ModeActionRegistry` decomposition is still architectural cleanup, not required for the current mode-bleeding correctness gate.
+   68 | 
+   69 | * **2.2 Mode bleeding hardening — PARTIAL DONE 2026-05-15**
+   70 |   * Shipped: `modes:set-active` clears transient session context before switching active mode; `SessionTracker.clearSessionContext()` clears rolling context, assistant history, coding-question state, and interim buffers; `IntelligenceManager.clearSessionContext()` exposes the boundary to IPC.
+   71 |   * Verification: `ModeBleeding.test.mjs` covers post-call snapshot ordering, `processAndSaveMeeting` snapshot use, `modes:set-active` clearing order, and active-mode suffix dedupe.
+   72 |   * Remaining: add true stream-cancellation for in-flight LLM streams whose mode snapshot no longer matches the active mode once the stream reaches token-zero.
+   73 | 
+   74 | ### Phase 3 — Dynamic actions UI
+   75 | 
+   76 | * **3.1 IPC bridge for action lifecycle**
+   77 |   * Files: `electron/ipcHandlers.ts` (new channels: `dynamic-actions:on`, `dynamic-actions:accept`, `dynamic-actions:dismiss`, `dynamic-actions:list`), `electron/preload.ts`, `electron/IntelligenceEngine.ts` (call `DynamicActionEngine.detectActions` from transcript-update path), `src/types/electron.d.ts`.
+   78 |   * DoD: emitting a transcript line containing `expensive` while in sales mode produces a `pricing_objection` action visible to renderer.
+   79 |   * Test: extend `DynamicActionEngine.test.mjs` with an IPC integration spec; manual verify in dev.
+   80 |   * Effort: 1–2 days.
+   81 | 
+   82 | * **3.2 UI cards (DynamicActionBar / DynamicActionCard / ActionEvidencePopover)**
+   83 |   * Files: create `src/components/dynamic-actions/{DynamicActionBar,DynamicActionCard,ActionEvidencePopover}.tsx`; mount above answer area in `NativelyInterface.tsx`.
+   84 |   * Constraints: max 3 visible, dismiss button, primary card via Tab, evidence popover shows transcript snippet + speaker + timestamp.
+   85 |   * DoD: cards render, accept triggers `WhatToAnswerLLM` with `promptInstruction`, streamed answer appears in chat.
+   86 |   * Effort: 2 days.
+   87 | 
+   88 | * **3.3 Trigger pack expansion — DONE 2026-05-15**
+   89 |   * Files: `electron/services/dynamic-actions/DynamicActionDetector.ts`, `electron/services/__tests__/DynamicActionEngine.test.mjs`.
+   90 |   * Shipped: `general` and `negotiation` packs plus expanded sales, recruiting, team-meeting, interview, technical-interview, and lecture triggers.
+   91 |   * Verification: targeted `DynamicActionEngine.test.mjs` passes 15/15; full `npm test` passes 358/358. Tests assert 18 canonical phrases across modes plus negotiation/sales/interview isolation.
+   92 |   * Remaining follow-up: regex packs are still supervised heuristics, not LLM-classified triggers; keep the roadmap risk note for future classifier work.
+   93 | 
+   94 | ### Phase 4 — Screen / OCR context
+   95 | 
+   96 | * **4.1 Pipeline integration — PARTIAL DONE 2026-05-15**
+   97 |   * Files: `electron/services/screen/ScreenContextService.ts`, `electron/ipcHandlers.ts`, `electron/IntelligenceEngine.ts`, `electron/IntelligenceManager.ts`, `electron/llm/WhatToAnswerLLM.ts`.
+   98 |   * Shipped: validated attached screenshots in `generate-what-to-say` are OCR-processed via `ScreenContextService.captureScreenFromPath()` and passed to `WhatToAnswerLLM.generateStream(..., screenContext)` as untrusted screen evidence. Existing vision `imagePaths` path remains intact.
+   99 |   * Verification: `IntelligenceEngineScreenContext.test.mjs` proves `runWhatShouldISay` passes screenContext while preserving imagePaths; `ScreenContextService.test.mjs` still passes; full `npm test` passes 366/366.
+  100 |   * Remaining: no automatic background screen capture, no OCR progress streaming, no provider-specific non-vision image stripping, and no live Electron click-through yet.
+  101 | 
+  102 | * **4.2 UI indicator**
+  103 |   * Files: `src/components/NativelyInterface.tsx`.
+  104 |   * Next step: small chip "Screen context: available / stale / unavailable / permission-missing"; manual "Use current screen" button.
+  105 |   * Effort: 0.5 day.
+  106 | 
+  107 | ### Phase 5 — PromptAssembler on the hot path
+  108 | 
+  109 | * **Answer hot path — DONE 2026-05-15**
+  110 |   * Files: `electron/llm/WhatToAnswerLLM.ts`, `electron/LLMHelper.ts`, `electron/services/context/PromptAssembler.ts`, `electron/services/__tests__/PromptAssembler.test.mjs`, `electron/llm/__tests__/suggestionPromptAssembly.test.mjs`.
+  111 |   * Shipped: `WhatToAnswerLLM.generateStream()` now routes runtime intent, prior assistant responses, OCR screen context, retrieved mode context, and transcript through `PromptAssembler.assemble({...})`. The trusted active-mode suffix remains only in the system prompt override; retrieved RAG/reference context remains user-message content; `imagePaths` passthrough is preserved.
+  112 |   * Hardening: live answer, suggestion, and generic chat mode-injection paths now use retrieval-only active-mode context. When retrieval misses, they pass no reference block instead of falling back to `ModesManager.buildActiveModeContextBlock()` and dumping full raw reference files into prompts.
+  113 |   * Verification: targeted PromptAssembler migration tests pass 26/26; targeted raw-fallback hardening tests pass 19/19 via `npm run build:electron && node --test electron/llm/__tests__/suggestionPromptAssembly.test.mjs electron/services/__tests__/ModesManager.test.mjs`; full `npm test` passes 371/371 across 36 suites.
+  114 |   * Remaining: migrate other prompt-construction call sites (`IntentClassifier`, summarizers/planners where applicable) behind the same trust-boundary model. `buildActiveModeContextBlock()` remains as a legacy/supporting API, but not as a live answer/suggestion fallback.
+  115 | 
+  116 | ### Phase 6 — Hybrid RAG for mode files
+  117 | 
+  118 | * **6.1 Schema migration**
+  119 |   * Files: `electron/db/DatabaseManager.ts` migrations.
+  120 |   * Tables: `mode_reference_chunks`, `mode_reference_embeddings` (vec0), `mode_reference_chunk_fts` (FTS5), `mode_reference_index_state` (file_id, file_hash, indexed_at, chunk_count).
+  121 |   * DoD: schema present + migrated on startup.
+  122 |   * Effort: 0.5 day.
+  123 | 
+  124 | * **6.2 Index lifecycle**
+  125 |   * Files: `electron/services/modes/ModeHybridRetriever.ts` (already drafted), wire into `ModesManager.addReferenceFile / updateReferenceFile / deleteReferenceFile`.
+  126 |   * DoD: file added → chunks/embeddings indexed; file updated → stale index invalidated; file deleted → all chunks gone.
+  127 |   * Test: `ModeHybridRetriever.test.mjs` (exists) — add `update invalidates stale chunks` and `delete prunes` tests.
+  128 |   * Effort: 1 day.
+  129 | 
+  130 | * **6.3 Replace `ModeContextRetriever.retrieve()` callers with `retrieveHybrid()`**
+  131 |   * Files: `electron/services/ModesManager.ts:buildActiveModeContextBlock`, anywhere else lexical retrieval is used.
+  132 |   * DoD: hybrid is default; lexical falls back only when embedding provider unavailable; flag in telemetry distinguishes `rag_hit_hybrid` vs `rag_hit_lexical`.
+  133 |   * Effort: 1 day.
+  134 | 
+  135 | ### Phase 7 — Provider routing & rate-limit hardening
+  136 | 
+  137 | * Files: `electron/llm/ProviderRouter.ts` (exists), `electron/services/RateLimiter.ts`, every provider call site (`LLMHelper`, `WhatToAnswerLLM`, `IntelligenceEngine`, `MeetingPersistence`, `ConversationSummarizer`, `IntentClassifier`, `PlannerDecision`).
+  138 | * Next step: wrap every provider request in `ProviderGateway.execute(req, { mode, action, dataScopes, latencyClass })` that enforces rate limit + retry + telemetry + redacted error path. Local-only mode must short-circuit before any cloud SDK is called.
+  139 | * Test: `ProviderRouting.test.mjs` (exists, 293 LOC) — verify it covers fallback, rate-limit acquire, local-only block.
+  140 | * DoD: grep for direct `gemini.invoke / openai.chat / anthropic.messages` anywhere outside provider modules → 0 results.
+  141 | * Effort: 2–3 days.
+  142 | 
+  143 | ### Phase 8 — Telemetry
+  144 | 
+  145 | * Files: `electron/services/telemetry/TelemetryService.ts` (exists), every lifecycle site (meeting start/stop, mode select, action lifecycle, LLM start/first-token/complete, provider fallback, STT lifecycle, RAG hit/miss, screen capture, post-call summary).
+  146 | * Next step: emit events at all sites listed in §promptfix Phase 8; add diagnostics panel under Settings → Diagnostics with provider/STT health, average answer latency, RAG hit rate, screen permission status.
+  147 | * Test: `TelemetryService.test.mjs` (exists) — extend with "no sentinel transcript / API key in any emitted event".
+  148 | * DoD: a 5-minute synthetic meeting produces a JSONL trail with all expected event types and zero sensitive payload.
+  149 | * Effort: 2 days.
+  150 | 
+  151 | ### Phase 9 — Post-call workflow & coaching
+  152 | 
+  153 | * Files: `electron/services/post-call/PostCallWorkflow.ts` (exists), `electron/MeetingPersistence.ts`, post-call UI under `src/components/`.
+  154 | * Next step: notes schema with stable section IDs (not titles), action items with owner/deadline parsed from transcript, follow-up email template per mode, coaching insights per mode (sales: missed discovery; recruiting: missing follow-up; interview: vague answer; team: action item missing owner).
+  155 | * Test: `PostCallWorkflow.test.mjs` (exists, 128 LOC) — extend with "stop in sales mode, switch to lecture, summary still uses sales schema" and "action item owner extracted".
+  156 | * Effort: 2–3 days.
+  157 | 
+  158 | ### Phase 10 — UX polish
+  159 | 
+  160 | * Active mode badge during meeting, dynamic action bar, screen/STT/provider/privacy chips, masked-key settings, custom-provider data-scope UI, retention controls, onboarding wizard improvements (mic test, system audio test, AI provider test, first reference file).
+  161 | * Effort: 3–4 days.
+  162 | 
+  163 | ### Phase 11 — Test suite & E2E
+  164 | 
+  165 | * See `promptfix.md` Phase 11 for the 68 numbered scenarios. Most have a unit test stub already; the missing ones are the long-session and full E2E flows (Playwright). Build a `node --test` quality gate plus a Playwright `e2e/` directory.
+  166 | * Effort: 3–4 days.
+  167 | 
+  168 | ---
+  169 | 
+  170 | ## Cross-cutting pre-existing TS errors to clean up
+  171 | 
+  172 | Listed for triage — none block the test runner today but should be cleared before
+  173 | declaring Phase 11 done.
+  174 | 
+  175 | | File | Error | Fix |
+  176 | |---|---|---|
+  177 | | `electron/ipcHandlers.ts:3557` | `dialog.showOpenDialog` typed as `string[]` | most likely a stale `@types/electron` resolution; cast result to `Electron.OpenDialogReturnValue` or import `dialog` directly from `electron` typings. |
+  178 | | `electron/MeetingPersistence.ts:154-166` | implicit `any` on `m` | annotate `m: Mode` from `ModesManager`. |
+  179 | | `electron/test/erp-1hour-real.test.ts:274` | `PromptTier` vs literal `'error'` | update enum or remove dead branch. |
+  180 | | `electron/test/erp-3hour-stress.test.ts` | `boolean` vs `string\|number`, missing `description` field | update test fixtures. |
+  181 | | `electron/test/input-fuzzing.test.ts:222` | missing `sqlInjection` | extend object literal. |
+  182 | | `electron/test/modes-live-response-eval.ts:701` | `PromptModule` cast | tighten the interface or use `unknown` step. |
+  183 | 
+  184 | ---
+  185 | 
+  186 | ## Risks called out
+  187 | 
+  188 | * **Submodules `natively-api` and `premium`:** modified on entry, untouched here.
+  189 |   Any parity work that touches the hosted API contract will need a coordinated
+  190 |   submodule bump.
+  191 | * **macOS-only assumptions** in screen/audio paths — Windows parity will need
+  192 |   separate verification before declaring Phase 4 / 10 done.
+  193 | * **DB encryption** deferred to a design doc; do not declare full Phase 1 done
+  194 |   until that doc exists and is reviewed.
+  195 | * **Trigger packs** are partially-supervised regex; LLM-classified triggers
+  196 |   (Cluely-style) remain a follow-up.
+
+===== FILE: docs/engineering/SCREENSHOT_ANALYSIS_CALL_GRAPH.md | total lines: 272 =====
+    1 | # Screenshot / Screen Analysis Call Graph
+    2 | 
+    3 | **Audit date:** 2026-05-15
+    4 | **Commit:** `43ae233d7148` (HEAD on `main`)
+    5 | **Build status:** `npm run build:electron` → green (1145 ms)
+    6 | **Test status:** `npm test` → 453/453 pass (45.4 s)
+    7 | 
+    8 | This document traces every runtime path from a UI click / keyboard shortcut
+    9 | through the Electron main process, into the LLM provider, and back to the UI.
+   10 | File paths and **line numbers** below are absolute references in the committed
+   11 | tree; every claim is grounded in code, not inference.
+   12 | 
+   13 | ---
+   14 | 
+   15 | ## Module surface
+   16 | 
+   17 | | File | Role |
+   18 | |---|---|
+   19 | | `electron/ScreenshotHelper.ts:400-811` | Owns the on-disk screenshot queues, takes screenshots via `desktopCapturer`, validates TCC permission |
+   20 | | `electron/CropperWindowHelper.ts:1-634` | Borderless transparent BrowserWindow that lets the user select an `Electron.Rectangle` for cropping |
+   21 | | `electron/services/screen/ScreenContextService.ts:1-164` | Wraps `ScreenshotHelper` and runs **Tesseract.js** OCR; computes perceptual + quick image hash; caches OCR text for 5 min |
+   22 | | `electron/services/screen/ImageHashService.ts:1-71` | `sharp` 16×16 grayscale → average-hash; MD5 of first 8 KB as fallback |
+   23 | | `electron/services/context/PromptAssembler.ts:263-287` | Wraps OCR text in `<screen_context trust_level="untrusted_visual_evidence">` block |
+   24 | | `electron/services/context/TrustLevels.ts:28` | Declares `UNTRUSTED_SCREEN` trust level |
+   25 | | `electron/llm/WhatToAnswerLLM.ts:40-205` | `generateStream(transcript, temporal, intent, imagePaths, screenContext, promptInstruction)` |
+   26 | | `electron/LLMHelper.ts:1198-2526` | Per-provider multimodal dispatch (Gemini, OpenAI, Claude, Groq, Ollama, Codex CLI, Natively, custom cURL) |
+   27 | | `electron/llm/ProviderRouter.ts:87-162` | `routeLLMProviders({capability:'vision', multimodal:true, …})` — six providers declared vision-capable |
+   28 | | `electron/llm/modelCapabilities.ts:75-108` | `supportsImages` lookup (Ollama family regex; cloud whitelist) |
+   29 | | `electron/IntelligenceEngine.ts:506-1081` | Orchestrates `runWhatShouldISay`, `runCodeHint`, `runBrainstorm` |
+   30 | | `electron/ipcHandlers.ts:255-2680` | All renderer-exposed IPC channels (`take-screenshot`, `delete-screenshot`, `generate-what-to-say`, …) |
+   31 | | `electron/utils/curlUtils.ts:253-302` | `validateImagePath(imagePath, userDataPath)` — **see Phase 3 for a real bug here** |
+   32 | 
+   33 | ---
+   34 | 
+   35 | ## Path A — Manual screenshot, then attach to the chat
+   36 | 
+   37 | ```
+   38 | src/hooks/useShortcuts.ts:65 ⌘+H
+   39 |   → src/components/NativelyInterface.tsx:2575 isShortcutPressed('takeScreenshot')
+   40 |     → handlers.takeScreenshot()  (NativelyInterface.tsx:2493)
+   41 |       → window.electronAPI.takeScreenshot()       (preload.ts:397)
+   42 |         → ipcMain.invoke "take-screenshot"        (ipcHandlers.ts:266)
+   43 |           → appState.takeScreenshot()              (main.ts:3346)
+   44 |             → screenshotHelper.takeScreenshot(display)   (ScreenshotHelper.ts:604)
+   45 |               → captureWithDesktopCapturer(outputPath, undefined, preferred)
+   46 |                                                    (ScreenshotHelper.ts:437)
+   47 |                 ├── assertScreenRecordingPermission()   (ScreenshotHelper.ts:31)
+   48 |                 ├── desktopCapturer.getSources({types:['screen']})
+   49 |                 └── fs.writeFile(outputPath, image.toPNG())
+   50 |               → screenshotQueue.push(path) [FIFO cap MAX_SCREENSHOTS=5]
+   51 |           → appState.getImagePreview(path)         (main.ts:3368 → ScreenshotHelper.ts:766)
+   52 |             └── data:image/png;base64,<…>
+   53 |           ← { path, preview }
+   54 |         ← { path, preview }
+   55 |       → setAttachedContext([...prev, {path, preview}])  (NativelyInterface.tsx:1001)
+   56 | ```
+   57 | 
+   58 | Tray menu accelerator does the same via `globalShortcut.register` registered
+   59 | in `main.ts:3492`.
+   60 | 
+   61 | Storage: `app.getPath('userData')/screenshots/<uuid>.png` (queue dir) or
+   62 | `app.getPath('userData')/extra_screenshots/` (solutions view).
+   63 | 
+   64 | The path is then surfaced to the user as `attachedContext`, but **no OCR is
+   65 | performed yet**.
+   66 | 
+   67 | ---
+   68 | 
+   69 | ## Path B — Selective screenshot via cropper
+   70 | 
+   71 | ```
+   72 | src/hooks/useShortcuts.ts                          ⌘+Shift+H
+   73 |   → handlers.takeSelectiveScreenshot()             (NativelyInterface.tsx:2505)
+   74 |     → window.electronAPI.takeSelectiveScreenshot() (preload.ts:398)
+   75 |       → ipcMain.invoke "take-selective-screenshot" (ipcHandlers.ts:277)
+   76 |         → appState.takeSelectiveScreenshot()       (main.ts:3352)
+   77 |           → cropperWindowHelper.captureSelection() (CropperWindowHelper.ts)
+   78 |             └── waits for ipc 'cropper:confirmed' with Electron.Rectangle
+   79 |           → screenshotHelper.takeSelectiveScreenshot(rect)
+   80 |                                                    (ScreenshotHelper.ts:666)
+   81 |             ├── isMultiDisplaySelection(rect)      (ScreenshotHelper.ts:277)
+   82 |             │     ├─ no → captureWithDesktopCapturer(outputPath, rect)
+   83 |             │     └─ yes → captureStitchedDesktopArea(outputPath, rect)
+   84 |             │            └── getDisplaysIntersectingSelection → stitchImages
+   85 |             └── screenshotQueue.push(selective-<uuid>.png)
+   86 |         ← { path, preview }
+   87 |       ← attachment to chat
+   88 | ```
+   89 | 
+   90 | ---
+   91 | 
+   92 | ## Path C — Capture-and-process (one-shot global shortcut)
+   93 | 
+   94 | This is the **only** path today that does an automatic OCR + LLM round-trip in
+   95 | one user action.
+   96 | 
+   97 | ```
+   98 | global shortcut 'general:capture-and-process'      (main.ts:428)
+   99 |   → mainWindow.webContents.send('capture-and-process', { path, preview })
+  100 |                                                    (main.ts:441)
+  101 |   → preload subscription onCaptureAndProcess       (preload.ts:424)
+  102 |   → NativelyInterface handler [implicit via attachment + manual submit flow]
+  103 |     ... still uses the same Path E to actually run OCR+LLM.
+  104 | ```
+  105 | 
+  106 | The handler logic in `NativelyInterface.tsx` lines 2003 and 2037 sends the
+  107 | attachment to a Gemini chat with a hard-coded "analyze this screenshot in
+  108 | context of what the user said" prompt — this goes through the
+  109 | `streamGeminiChat` IPC, *not* through the OCR pipeline.
+  110 | 
+  111 | ---
+  112 | 
+  113 | ## Path D — "What should I say" with attached screenshot (OCR pipeline)
+  114 | 
+  115 | This is the **only** path that uses `ScreenContextService` + Tesseract OCR.
+  116 | 
+  117 | ```
+  118 | NativelyInterface.tsx:1499  handleWhatToSay()
+  119 |   └── currentAttachments = attachedContext + pendingCaptureRef
+  120 |   └── window.electronAPI.generateWhatToSay(question, paths, options)
+  121 |         (preload.ts:781)
+  122 |     → ipcMain.invoke "generate-what-to-say"        (ipcHandlers.ts:2528)
+  123 |       ├── if imagePaths?
+  124 |       │     validateImagePath(p, userData)         (curlUtils.ts:253)  *** see Phase 3
+  125 |       │     screenContextService.captureScreenFromPath(latestImagePath)
+  126 |       │       (ipcHandlers.ts:2553-2557)
+  127 |       │       → ImageHashService.computeHash(sharp 16×16 → avg-hash)
+  128 |       │       → ocrCache.get(hash) [TTL 5 min] → hit/miss
+  129 |       │       → Tesseract.recognize(path, 'eng')   (ScreenContextService.ts:122)
+  130 |       │       → return { ocrText, imagePath, timestamp, hash }
+  131 |       │     screenContextStatus = ocrText ? 'available' : 'not_available'
+  132 |       │
+  133 |       └── intelligenceManager.runWhatShouldISay(q, 0.8, imagePaths,
+  134 |             { screenContext, promptInstruction, skipCooldown })
+  135 |             (IntelligenceManager.ts:149)
+  136 |         → engine.runWhatShouldISay(...)            (IntelligenceEngine.ts:506)
+  137 |           ├── classifyIntent(...)
+  138 |           ├── buildTemporalContext(...)
+  139 |           └── whatToAnswerLLM.generateStream(
+  140 |                 preparedTranscript, temporal, intent,
+  141 |                 imagePaths,    ← raw screenshot paths
+  142 |                 screenContext, ← {ocrText, hash, imagePath, ts}
+  143 |                 promptInstruction)
+  144 |               (WhatToAnswerLLM.ts:40-205)
+  145 |             ├── PromptAssembler.assemble({ screenContext, transcript, … })
+  146 |             │   → buildScreenContextBlock                 (PromptAssembler.ts:263)
+  147 |             │     wraps OCR text in <screen_context trust_level="untrusted_visual_evidence">
+  148 |             └── llmHelper.streamChat(packet.userMessage,
+  149 |                                     imagePaths, ...)
+  150 |                 (LLMHelper.ts:streamChat → streamChatWithGemini etc.)
+  151 |               → per-provider: see Path F
+  152 |     ← { answer, question, screenContextStatus, ocrTextLength }
+  153 |   → setScreenContextStatus(result.screenContextStatus)
+  154 |        (NativelyInterface.tsx:1537)
+  155 | ```
+  156 | 
+  157 | Net effect: **OCR text + raw image bytes are both sent** to the model. OCR text
+  158 | goes in the prompt as untrusted screen evidence; image goes in the multimodal
+  159 | payload (for providers that support it). For non-vision providers, only the
+  160 | OCR text reaches the model.
+  161 | 
+  162 | ---
+  163 | 
+  164 | ## Path E — Code hint / Brainstorm (image-only, no OCR)
+  165 | 
+  166 | ```
+  167 | NativelyInterface.tsx:1644  handleCodeHint()
+  168 |   └── window.electronAPI.generateCodeHint(paths, problemStatement)
+  169 |                                                    (preload.ts:783)
+  170 |     → ipcMain.invoke "generate-code-hint"          (ipcHandlers.ts:2605)
+  171 |       ├── resolvedImagePaths = imagePaths.length>0 ? imagePaths : screenshotQueue
+  172 |       ├── if explicit imagePaths → validateImagePath(p, userData)  *** see Phase 3
+  173 |       │   (queue-derived paths bypass validation — they're already trusted)
+  174 |       └── intelligenceManager.runCodeHint(resolvedImagePaths, problemStatement)
+  175 |         → engine.runCodeHint(imagePaths, ?)        (IntelligenceEngine.ts:1005)
+  176 |           ├── question source priority:
+  177 |           │    1. explicit problemStatement
+  178 |           │    2. session.getDetectedCodingQuestion()
+  179 |           │    3. last 180 s of transcript
+  180 |           └── codeHintLLM.generateStream(imagePaths, question, source, transcript)
+  181 |               → LLMHelper-based provider call (see Path F)
+  182 |                 **No ScreenContextService call. No OCR. Pure image-to-model.**
+  183 | ```
+  184 | 
+  185 | `generate-brainstorm` is identical apart from `brainstormLLM` (`ipcHandlers.ts:2643`,
+  186 | `IntelligenceEngine.ts:1087`).
+  187 | 
+  188 | `Queue.tsx:289-297` also calls `generateCodeHint()` / `generateBrainstorm()`
+  189 | with `undefined` so the IPC handler uses the server-side queue directly.
+  190 | 
+  191 | ---
+  192 | 
+  193 | ## Path F — LLM dispatch (multimodal payload)
+  194 | 
+  195 | `LLMHelper.streamChat(...)` chooses based on:
+  196 | - `MULTIMODAL_REQUEST_OVERRIDE` (`process.env`)
+  197 | - active provider + model id
+  198 | - `ProviderRouter.routeLLMProviders({ capability:'vision', multimodal:true, …})`
+  199 | - `assertProviderDataScopes(provider, ['transcript','screenshots'], policy)`
+  200 |   — the scope policy gate (see `LLMHelper.ts:112-122`)
+  201 | 
+  202 | The full multimodal dispatch table is in
+  203 | `SCREENSHOT_ANALYSIS_PROVIDER_MATRIX.md`. Common shape:
+  204 | 
+  205 | ```
+  206 | streamWithNatively       → multipart with base64-PNG (Sharp resized to ≤768px)
+  207 | streamWithGeminiModel    → inline_data { mime_type, data: base64 } via google-genai
+  208 | streamWithOpenaiMultimodal → message.content[].type='image_url' with data: URI
+  209 | streamWithClaudeMultimodal → message.content[].type='image', source=base64
+  210 | generateWithGroqMultimodal → image_url part, llama-4-scout-17b model
+  211 | callOllama(prompt, path)   → messages[].images: [base64] (single image)
+  212 | chatWithCurl(message, sys, imagePath?) → custom cURL body; image appended only
+  213 |                                           when `multimodal=true` is configured
+  214 | generateWithCodexCli     → Codex CLI via OpenAI compatibility layer
+  215 | ```
+  216 | 
+  217 | ---
+  218 | 
+  219 | ## Path G — Dynamic screen action (declared but not wired to OCR)
+  220 | 
+  221 | ```
+  222 | SessionTracker emits transcript turn
+  223 |   → IntelligenceEngine.processTranscriptForDynamicActions()
+  224 |     → DynamicActionDetector.detectTriggers({ transcript, mode })
+  225 |       → trigger.type='screen_coding_problem'       (DynamicActionDetector.ts:273)
+  226 |         patterns: /screen|visible|shown|popup|error message|output|on screen/i
+  227 |         label: 'Answer from screen'
+  228 |         promptInstruction:
+  229 |           'A coding problem is visible on the screen. Read the visible
+  230 |            problem carefully and provide a solution.'
+  231 |   → 'dynamic-action-detected' IPC → renderer chip
+  232 |   → user accepts the chip
+  233 |     → window.electronAPI.acceptDynamicAction(...)
+  234 |       → 'dynamic-action-accepted' IPC
+  235 |         → handleWhatToSay(promptInstruction)       (NativelyInterface.tsx:1499)
+  236 |           → generateWhatToSay(question=undefined, paths=undefined, {promptInstruction})
+  237 | ```
+  238 | 
+  239 | **Critical gap:** when the user accepts an "Answer from screen" chip,
+  240 | `handleWhatToSay` is called with `paths=undefined`. The IPC handler then takes
+  241 | the no-imagePaths branch (`ipcHandlers.ts:2534`) and **never invokes
+  242 | `ScreenContextService`**. The dynamic action whispers "the user said
+  243 | 'on screen'" but the model receives no screen evidence. Half-built.
+  244 | 
+  245 | ---
+  246 | 
+  247 | ## Storage & lifecycle of screenshot files
+  248 | 
+  249 | | File | Birthplace | Lifetime | Cleanup |
+  250 | |---|---|---|---|
+  251 | | `userData/screenshots/<uuid>.png` | `ScreenshotHelper.takeScreenshot` | FIFO queue cap = 5 | Auto-shift on overflow (`ScreenshotHelper.ts:622`); manual `delete-screenshot` (IPC `ipcHandlers.ts:255`); `clearQueues()` on session reset |
+  252 | | `userData/screenshots/selective-<uuid>.png` | `takeSelectiveScreenshot` | Same FIFO | Same |
+  253 | | `userData/extra_screenshots/<uuid>.png` | `takeScreenshot` when `view='solutions'` | FIFO cap = 5 | Same |
+  254 | 
+  255 | `delete-screenshot` IPC handler (`ipcHandlers.ts:255`) enforces
+  256 | `resolved.startsWith(userDataDir + path.sep)` and rejects anything outside.
+  257 | 
+  258 | ---
+  259 | 
+  260 | ## Summary of trigger surfaces
+  261 | 
+  262 | | Surface | Trigger | Path | OCR? | Vision? |
+  263 | |---|---|---|---|---|
+  264 | | Tray menu "Take Screenshot" | mouse | A | no | no (attach only) |
+  265 | | ⌘+H global shortcut | key | A | no | no |
+  266 | | ⌘+Shift+H (selective) | key | B | no | no |
+  267 | | `general:capture-and-process` global shortcut | key | C | no | yes (manual Gemini chat) |
+  268 | | "What should I say" button (with attachment) | mouse | D | **yes (Tesseract)** | yes (if provider supports) |
+  269 | | "Code hint" button | mouse | E | no | yes (raw image) |
+  270 | | "Brainstorm" button | mouse | E | no | yes (raw image) |
+  271 | | Dynamic action chip "Answer from screen" | mouse | G | **no — half-built** | no |
+  272 | | Queue page "Solve" button (`Queue.tsx:289`) | mouse | E | no | yes (raw image, queue fallback) |
+
+===== FILE: docs/engineering/SCREENSHOT_ANALYSIS_CURRENT_BEHAVIOR.md | total lines: 114 =====
+    1 | # Current Screen-Analysis Behavior
+    2 | 
+    3 | **Audit date:** 2026-05-15
+    4 | **Commit:** `43ae233d7148`
+    5 | **Method:** read the entire chain end-to-end; supplemented by a runtime probe
+    6 | of `validateImagePath` (output captured in
+    7 | [`SCREENSHOT_ANALYSIS_SECURITY_AUDIT.md`](./SCREENSHOT_ANALYSIS_SECURITY_AUDIT.md)).
+    8 | 
+    9 | ---
+   10 | 
+   11 | ## 1. Is traditional OCR used?
+   12 | 
+   13 | **Answer: yes — but only on one path.**
+   14 | 
+   15 | Evidence:
+   16 | - `electron/services/screen/ScreenContextService.ts:117-134` —
+   17 |   ```
+   18 |   private async runOCR(imagePath: string): Promise<string> {
+   19 |       const Tesseract = await import('tesseract.js');
+   20 |       …
+   21 |       const result = await Tesseract.recognize(imagePath, 'eng', { logger: … });
+   22 |       return result.data.text.trim();
+   23 |   }
+   24 |   ```
+   25 | - `package.json:242` declares `"tesseract.js": "^5.0.5"`.
+   26 | - It is invoked from exactly one runtime site:
+   27 |   `electron/ipcHandlers.ts:2553-2557` — inside the `generate-what-to-say`
+   28 |   handler, only when the renderer passes `imagePaths`.
+   29 | - Tests `electron/services/__tests__/ScreenContextService.test.mjs` (6 tests)
+   30 |   cover cache behavior, but **stub out `runOCR`**, so real Tesseract correctness
+   31 |   is never exercised in CI.
+   32 | - `electron/services/__tests__/IntelligenceEngineScreenContext.test.mjs:39-73`
+   33 |   proves the `runWhatShouldISay → WhatToAnswerLLM → PromptAssembler` chain
+   34 |   preserves `screenContext` and `imagePaths` together.
+   35 | 
+   36 | Runtime path: 4 (screenshot → vision OCR extraction → structured context →
+   37 | final LLM) — but only when `imagePaths` is supplied to `generate-what-to-say`,
+   38 | which is gated by the validation bug below.
+   39 | 
+   40 | ## 2. Is vision LLM used to extract OCR?
+   41 | 
+   42 | **Answer: no.**
+   43 | 
+   44 | Evidence:
+   45 | - The only OCR engine called by name in production code is `tesseract.js`
+   46 |   (`ScreenContextService.ts:118`).
+   47 | - `LLMHelper.extractProblemFromImages` (`LLMHelper.ts:782-794`) and
+   48 |   `LLMHelper.analyzeImageFiles` (`LLMHelper.ts:945-952`) call
+   49 |   `generateWithVisionFallback` with the raw image and a generic
+   50 |   "describe this image" prompt; **they do not return structured OCR text** —
+   51 |   they return the model's free-form answer.
+   52 | - `generateRollingScript` (`LLMHelper.ts:820-858`) emits a structured JSON
+   53 |   "interview script" from a screenshot but is **referenced by zero IPC
+   54 |   handlers** — orphaned code path.
+   55 | 
+   56 | ## 3. Is the screenshot sent directly to the answer model?
+   57 | 
+   58 | **Answer: yes.**
+   59 | 
+   60 | Evidence:
+   61 | - `IntelligenceEngine.runWhatShouldISay` forwards `imagePaths` into
+   62 |   `whatToAnswerLLM.generateStream(..., imagePaths, screenContext, …)`
+   63 |   (`IntelligenceEngine.ts:614`).
+   64 | - `WhatToAnswerLLM.generateStream` forwards them into
+   65 |   `llmHelper.streamChat(packet.userMessage, imagePaths, ...)`
+   66 |   (`WhatToAnswerLLM.ts:163`).
+   67 | - `LLMHelper.streamChat` dispatches to provider-specific multimodal builders
+   68 |   (e.g. `streamWithOpenaiMultimodal` `LLMHelper.ts:2519`,
+   69 |   `streamWithClaudeMultimodal` `:2526`, `streamWithNatively` `:2513`,
+   70 |   `callOllama` with `imagePaths?.[0]` `:2484`).
+   71 | - For `runCodeHint` and `runBrainstorm`, `imagePaths` are forwarded the same
+   72 |   way **but without** a `screenContext` — so it is image-only, not
+   73 |   image-plus-OCR.
+   74 | 
+   75 | ## 4. Is structured screen context generated?
+   76 | 
+   77 | **Answer: partial.**
+   78 | 
+   79 | Evidence:
+   80 | - The `ScreenContext` shape (`ScreenContextService.ts:7-13`):
+   81 |   ```ts
+   82 |   interface ScreenContext {
+   83 |     ocrText: string;
+   84 |     imagePath: string;
+   85 |     activeWindowTitle?: string;   // declared but never populated
+   86 |     timestamp: number;
+   87 |     hash: string;
+   88 |   }
+   89 |   ```
+   90 | - There is **no structured extraction** of code blocks, error messages,
+   91 |   tables, or the active window title. The OCR result is a single
+   92 |   unstructured string.
+   93 | - `activeWindowTitle` is declared as optional but **never set anywhere** in
+   94 |   the codebase (grep yields zero assignments).
+   95 | - `PromptAssembler.buildScreenContextBlock` (`PromptAssembler.ts:263-287`)
+   96 |   wraps the OCR string in an XML envelope; it does not parse code/tables.
+   97 | 
+   98 | ## 5. What is the real pipeline today?
+   99 | 
+  100 | The product is **option 5: partial — multiple paths**.
+  101 | 
+  102 | | Trigger | Pipeline | Status |
+  103 | |---|---|---|
+  104 | | "What should I say" with attachment | Screenshot → Tesseract OCR (cached) → `<screen_context>` block + raw image to LLM | **wired but blocked by validateImagePath bug on macOS** |
+  105 | | "Code hint" / "Brainstorm" with attachment or queue | Screenshot → raw image to LLM (no OCR, no screen-context block) | works on queue fallback; renderer-supplied paths blocked by same validation bug |
+  106 | | `general:capture-and-process` shortcut | Screenshot → Gemini chat with "analyze this image" prompt | works; uses the standalone `gemini-chat-stream` IPC, **does not touch `ScreenContextService`** |
+  107 | | Dynamic action "Answer from screen" | Adds promptInstruction text only; **no screenshot, no OCR** | label is misleading; chip claims to read the screen but no screen capture happens |
+  108 | 
+  109 | **Bottom line:** Tesseract OCR + structured screen-context block exists and is
+  110 | wired into the highest-trust answer path, but a `/Users/` prefix bug in
+  111 | `validateImagePath` (see Phase 3 audit) silently breaks it on macOS whenever
+  112 | the user attaches a screenshot from the renderer. The fallback paths (Code
+  113 | Hint / Brainstorm via the screenshot queue) skip OCR entirely and send the raw
+  114 | image to a vision LLM, which is a strictly weaker pipeline.
+

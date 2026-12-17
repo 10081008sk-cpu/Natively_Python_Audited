@@ -1,0 +1,1741 @@
+===== FILE: dist-electron/electron/audio/LocalWhisperSTT - Backup.js | total lines: 1130 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __esm = (fn, res) => function __init() {
+    8 |   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // electron/audio/whisper/inferenceConfig.ts
+   33 | var inferenceConfig_exports = {};
+   34 | __export(inferenceConfig_exports, {
+   35 |   buildWorkerInitMessage: () => buildWorkerInitMessage,
+   36 |   resolveInferenceConfig: () => resolveInferenceConfig
+   37 | });
+   38 | function buildWorkerInitMessage(modelId) {
+   39 |   const { getModelsDir: getModelsDir2 } = (init_modelManager(), __toCommonJS(modelManager_exports));
+   40 |   const { executionProviders, dtype } = resolveInferenceConfig();
+   41 |   return {
+   42 |     type: "init",
+   43 |     modelId,
+   44 |     cacheDir: getModelsDir2(),
+   45 |     executionProviders,
+   46 |     dtype
+   47 |   };
+   48 | }
+   49 | function resolveInferenceConfig() {
+   50 |   const { platform, arch } = process;
+   51 |   if (platform === "darwin" && arch === "arm64") {
+   52 |     return { executionProviders: ["coreml", "cpu"], dtype: "fp32" };
+   53 |   }
+   54 |   if (platform === "win32") {
+   55 |     return { executionProviders: ["dml", "cpu"], dtype: WHISPER_SAFE_DTYPE };
+   56 |   }
+   57 |   return { executionProviders: ["cpu"], dtype: WHISPER_SAFE_DTYPE };
+   58 | }
+   59 | var WHISPER_SAFE_DTYPE;
+   60 | var init_inferenceConfig = __esm({
+   61 |   "electron/audio/whisper/inferenceConfig.ts"() {
+   62 |     WHISPER_SAFE_DTYPE = {
+   63 |       encoder_model: "fp32",
+   64 |       decoder_model: "q8",
+   65 |       decoder_model_merged: "q8",
+   66 |       decoder_with_past_model: "q8"
+   67 |     };
+   68 |   }
+   69 | });
+   70 | 
+   71 | // electron/audio/whisper/modelManager.ts
+   72 | var modelManager_exports = {};
+   73 | __export(modelManager_exports, {
+   74 |   configureTransformersCache: () => configureTransformersCache,
+   75 |   deleteModel: () => deleteModel,
+   76 |   getAvailableModels: () => getAvailableModels,
+   77 |   getModelsDir: () => getModelsDir,
+   78 |   isModelCached: () => isModelCached
+   79 | });
+   80 | function getModelsDir() {
+   81 |   const { app: app3 } = require("electron");
+   82 |   return import_path.default.join(app3.getPath("userData"), "whisper-models");
+   83 | }
+   84 | function configureTransformersCache() {
+   85 |   new Function('return import("@huggingface/transformers")')().then(({ env }) => {
+   86 |     env.cacheDir = getModelsDir();
+   87 |     env.allowRemoteModels = true;
+   88 |   }).catch(() => {
+   89 |   });
+   90 | }
+   91 | function modelIdToCacheDir(modelId) {
+   92 |   return modelId;
+   93 | }
+   94 | function dtypeForFile(file, dtype) {
+   95 |   if (typeof dtype === "string") return dtype;
+   96 |   return dtype[file] ?? "fp32";
+   97 | }
+   98 | function onnxFilename(basename, dt) {
+   99 |   return `${basename}${DTYPE_SUFFIX[dt] ?? ""}.onnx`;
+  100 | }
+  101 | function expectedOnnxFiles(dtype) {
+  102 |   const enc = onnxFilename("encoder_model", dtypeForFile("encoder_model", dtype));
+  103 |   const merged = onnxFilename("decoder_model_merged", dtypeForFile("decoder_model_merged", dtype));
+  104 |   const split = [
+  105 |     onnxFilename("decoder_model", dtypeForFile("decoder_model", dtype)),
+  106 |     onnxFilename("decoder_with_past_model", dtypeForFile("decoder_with_past_model", dtype))
+  107 |   ];
+  108 |   return { encoder: enc, decoderOptions: [[merged], split] };
+  109 | }
+  110 | function isModelCached(modelId, dtype) {
+  111 |   const cacheDir = getModelsDir();
+  112 |   const modelDir = import_path.default.join(cacheDir, modelIdToCacheDir(modelId));
+  113 |   if (!import_fs.default.existsSync(modelDir)) return false;
+  114 |   if (!dtype) {
+  115 |     try {
+  116 |       return import_fs.default.readdirSync(modelDir).length > 0;
+  117 |     } catch {
+  118 |       return false;
+  119 |     }
+  120 |   }
+  121 |   const onnxDir = import_path.default.join(modelDir, "onnx");
+  122 |   if (!import_fs.default.existsSync(onnxDir)) return false;
+  123 |   const { encoder, decoderOptions } = expectedOnnxFiles(dtype);
+  124 |   if (!import_fs.default.existsSync(import_path.default.join(onnxDir, encoder))) return false;
+  125 |   return decoderOptions.some((opt) => opt.every((f) => import_fs.default.existsSync(import_path.default.join(onnxDir, f))));
+  126 | }
+  127 | function getAvailableModels() {
+  128 |   let dtype;
+  129 |   try {
+  130 |     const { resolveInferenceConfig: resolveInferenceConfig2 } = (init_inferenceConfig(), __toCommonJS(inferenceConfig_exports));
+  131 |     dtype = resolveInferenceConfig2().dtype;
+  132 |   } catch {
+  133 |     dtype = void 0;
+  134 |   }
+  135 |   return MODEL_CATALOG.map((m) => ({
+  136 |     ...m,
+  137 |     status: isModelCached(m.id, dtype) ? "available" : "missing"
+  138 |   }));
+  139 | }
+  140 | function deleteModel(modelId) {
+  141 |   const cacheDir = getModelsDir();
+  142 |   const modelDir = import_path.default.join(cacheDir, modelIdToCacheDir(modelId));
+  143 |   if (import_fs.default.existsSync(modelDir)) {
+  144 |     import_fs.default.rmSync(modelDir, { recursive: true, force: true });
+  145 |     console.log(`[modelManager] Deleted model: ${modelId}`);
+  146 |   }
+  147 | }
+  148 | var import_path, import_fs, MODEL_CATALOG, DTYPE_SUFFIX;
+  149 | var init_modelManager = __esm({
+  150 |   "electron/audio/whisper/modelManager.ts"() {
+  151 |     import_path = __toESM(require("path"));
+  152 |     import_fs = __toESM(require("fs"));
+  153 |     MODEL_CATALOG = [
+  154 |       // ── Moonshine — streaming-native ASR. ~100× lower latency than Whisper Large v3.
+  155 |       //     Encoder caching + decoder state reuse. English-only. Best choice for live use.
+  156 |       { id: "onnx-community/moonshine-tiny-ONNX", name: "Moonshine Tiny", sizeMb: 26, speed: "very-fast", accuracy: "good", multilingual: false, status: "missing", streaming: true },
+  157 |       { id: "onnx-community/moonshine-base-ONNX", name: "Moonshine Base", sizeMb: 60, speed: "very-fast", accuracy: "very-high", multilingual: false, status: "missing", streaming: true },
+  158 |       // ── Distil-Whisper — same architecture as Whisper, distilled to 1/2 layers,
+  159 |       //     ~6× faster CPU/GPU at near-equivalent WER. English-only.
+  160 |       { id: "distil-whisper/distil-small.en", name: "Distil Small EN", sizeMb: 164, speed: "very-fast", accuracy: "high", multilingual: false, status: "missing", distilled: true },
+  161 |       { id: "distil-whisper/distil-medium.en", name: "Distil Medium EN", sizeMb: 383, speed: "fast", accuracy: "very-high", multilingual: false, status: "missing", distilled: true },
+  162 |       { id: "distil-whisper/distil-large-v3", name: "Distil Large v3", sizeMb: 731, speed: "medium", accuracy: "very-high", multilingual: false, status: "missing", distilled: true },
+  163 |       { id: "distil-whisper/distil-large-v2", name: "Distil Large v2", sizeMb: 731, speed: "medium", accuracy: "very-high", multilingual: false, status: "missing", distilled: true },
+  164 |       // ── Whisper Large v3 Turbo — 6× faster than Large v3, multilingual.
+  165 |       { id: "onnx-community/whisper-large-v3-turbo-ONNX", name: "Whisper Large v3 Turbo", sizeMb: 1031, speed: "medium", accuracy: "very-high", multilingual: true, status: "missing" },
+  166 |       // ── Standard Whisper
+  167 |       { id: "Xenova/whisper-tiny.en", name: "Tiny English", sizeMb: 39, speed: "very-fast", accuracy: "decent", multilingual: false, status: "missing" },
+  168 |       { id: "Xenova/whisper-tiny", name: "Tiny Multilingual", sizeMb: 74, speed: "very-fast", accuracy: "decent", multilingual: true, status: "missing" },
+  169 |       { id: "Xenova/whisper-base.en", name: "Base English", sizeMb: 142, speed: "fast", accuracy: "good", multilingual: false, status: "missing" },
+  170 |       { id: "Xenova/whisper-base", name: "Base Multilingual", sizeMb: 145, speed: "fast", accuracy: "good", multilingual: true, status: "missing" },
+  171 |       { id: "Xenova/whisper-small.en", name: "Small English", sizeMb: 244, speed: "medium", accuracy: "high", multilingual: false, status: "missing" },
+  172 |       { id: "Xenova/whisper-small", name: "Small Multilingual", sizeMb: 466, speed: "medium", accuracy: "high", multilingual: true, status: "missing" },
+  173 |       { id: "Xenova/whisper-medium.en", name: "Medium English", sizeMb: 1500, speed: "slow", accuracy: "very-high", multilingual: false, status: "missing", requiresAppleSilicon: true },
+  174 |       { id: "Xenova/whisper-medium", name: "Medium Multilingual", sizeMb: 1530, speed: "slow", accuracy: "very-high", multilingual: true, status: "missing", requiresAppleSilicon: true }
+  175 |     ];
+  176 |     DTYPE_SUFFIX = {
+  177 |       fp32: "",
+  178 |       fp16: "_fp16",
+  179 |       int8: "_int8",
+  180 |       uint8: "_uint8",
+  181 |       q8: "_quantized",
+  182 |       q4: "_q4",
+  183 |       q4f16: "_q4f16",
+  184 |       bnb4: "_bnb4"
+  185 |     };
+  186 |   }
+  187 | });
+  188 | 
+  189 | // electron/audio/LocalWhisperSTT - Backup.ts
+  190 | var LocalWhisperSTT_Backup_exports = {};
+  191 | __export(LocalWhisperSTT_Backup_exports, {
+  192 |   LocalWhisperSTT: () => LocalWhisperSTT
+  193 | });
+  194 | module.exports = __toCommonJS(LocalWhisperSTT_Backup_exports);
+  195 | var import_events = require("events");
+  196 | var import_worker_threads2 = require("worker_threads");
+  197 | var import_path4 = __toESM(require("path"));
+  198 | var import_electron2 = require("electron");
+  199 | 
+  200 | // electron/audio/whisper/audioResampler.ts
+  201 | function resampleToF32(chunk, inputSampleRate) {
+  202 |   const TARGET_RATE = 16e3;
+  203 |   const inputSamples = chunk.byteLength / 2;
+  204 |   const input = new Float32Array(inputSamples);
+  205 |   for (let i = 0; i < inputSamples; i++) {
+  206 |     input[i] = chunk.readInt16LE(i * 2) / 32768;
+  207 |   }
+  208 |   if (inputSampleRate === TARGET_RATE) {
+  209 |     return input;
+  210 |   }
+  211 |   const ratio = inputSampleRate / TARGET_RATE;
+  212 |   const outputLength = Math.round(inputSamples / ratio);
+  213 |   const output = new Float32Array(outputLength);
+  214 |   for (let i = 0; i < outputLength; i++) {
+  215 |     const srcPos = i * ratio;
+  216 |     const srcIdx = Math.floor(srcPos);
+  217 |     const frac = srcPos - srcIdx;
+  218 |     const s0 = input[srcIdx] ?? 0;
+  219 |     const s1 = input[srcIdx + 1] ?? s0;
+  220 |     output[i] = s0 + frac * (s1 - s0);
+  221 |   }
+  222 |   return output;
+  223 | }
+  224 | 
+  225 | // electron/audio/whisper/vadProcessor.ts
+  226 | var WINDOW_SIZE = 480;
+  227 | var RMS_THRESHOLD = 8e-3;
+  228 | var HANGOVER_FRAMES = 10;
+  229 | var MIN_SPEECH_FRAMES = 4;
+  230 | var MAX_SPEECH_MS = 15e3;
+  231 | function rms(samples, start, end) {
+  232 |   let sum = 0;
+  233 |   for (let i = start; i < end; i++) {
+  234 |     sum += samples[i] * samples[i];
+  235 |   }
+  236 |   return Math.sqrt(sum / (end - start));
+  237 | }
+  238 | var VadProcessor = class {
+  239 |   buffer = [];
+  240 |   speechBuffer = [];
+  241 |   hangoverCount = 0;
+  242 |   inSpeech = false;
+  243 |   speechFrameCount = 0;
+  244 |   speechDurationMs = 0;
+  245 |   // Monotonic counter incremented every time a new speech segment opens.
+  246 |   // Allows callers to detect segment transitions even when push() opens-and-
+  247 |   // closes (or closes-and-reopens) within a single buffer — boolean
+  248 |   // edge-detection on isInSpeech() can miss those cases.
+  249 |   segmentIdCounter = 0;
+  250 |   push(samples) {
+  251 |     const segments = [];
+  252 |     let input = samples;
+  253 |     if (this.buffer.length > 0) {
+  254 |       const totalLen = this.buffer.reduce((acc, f) => acc + f.length, 0) + samples.length;
+  255 |       const merged = new Float32Array(totalLen);
+  256 |       let pos = 0;
+  257 |       for (const f of this.buffer) {
+  258 |         merged.set(f, pos);
+  259 |         pos += f.length;
+  260 |       }
+  261 |       merged.set(samples, pos);
+  262 |       input = merged;
+  263 |       this.buffer = [];
+  264 |     }
+  265 |     let offset = 0;
+  266 |     while (offset + WINDOW_SIZE <= input.length) {
+  267 |       const window = input.subarray(offset, offset + WINDOW_SIZE);
+  268 |       offset += WINDOW_SIZE;
+  269 |       const energy = rms(window, 0, window.length);
+  270 |       const isSpeech = energy >= RMS_THRESHOLD;
+  271 |       if (isSpeech) {
+  272 |         this.hangoverCount = HANGOVER_FRAMES;
+  273 |         if (!this.inSpeech) {
+  274 |           this.inSpeech = true;
+  275 |           this.speechFrameCount = 0;
+  276 |           this.speechDurationMs = 0;
+  277 |           this.speechBuffer = [];
+  278 |           this.segmentIdCounter++;
+  279 |         }
+  280 |       }
+  281 |       if (this.inSpeech) {
+  282 |         this.speechBuffer.push(window.slice());
+  283 |         this.speechFrameCount++;
+  284 |         this.speechDurationMs += 30;
+  285 |         if (!isSpeech) {
+  286 |           this.hangoverCount--;
+  287 |         }
+  288 |         if (this.speechDurationMs >= MAX_SPEECH_MS) {
+  289 |           const seg = this.buildSegment();
+  290 |           if (seg) segments.push(seg);
+  291 |           this.resetSpeech();
+  292 |         } else if (this.hangoverCount <= 0) {
+  293 |           if (this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+  294 |             const seg = this.buildSegment();
+  295 |             if (seg) segments.push(seg);
+  296 |           }
+  297 |           this.resetSpeech();
+  298 |         }
+  299 |       }
+  300 |     }
+  301 |     if (offset < input.length) {
+  302 |       this.buffer.push(input.subarray(offset).slice());
+  303 |     }
+  304 |     return segments;
+  305 |   }
+  306 |   /**
+  307 |    * Returns the audio accumulated in the currently-open speech segment
+  308 |    * WITHOUT closing it. Used by the streaming inference loop to run
+  309 |    * partial Whisper passes while the user is still speaking.
+  310 |    * Returns null when no segment is open or the buffer is empty.
+  311 |    *
+  312 |    * IMPORTANT: the returned `samples` Float32Array is freshly allocated
+  313 |    * and OWNED by the caller — they may transfer / mutate it freely. (No
+  314 |    * caching today; if a cache is reintroduced, callers must `.slice()`
+  315 |    * before any postMessage transfer to avoid detaching the cached buffer.)
+  316 |    */
+  317 |   peekOpenSegment() {
+  318 |     if (!this.inSpeech || this.speechBuffer.length === 0) return null;
+  319 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  320 |     if (totalLen === 0) return null;
+  321 |     const combined = new Float32Array(totalLen);
+  322 |     let pos = 0;
+  323 |     for (const frame of this.speechBuffer) {
+  324 |       combined.set(frame, pos);
+  325 |       pos += frame.length;
+  326 |     }
+  327 |     return { samples: combined, durationMs: this.speechDurationMs };
+  328 |   }
+  329 |   /**
+  330 |    * Soft-commit: emits the currently-open segment as a closed segment AND
+  331 |    * carries the last ~SOFT_COMMIT_TAIL_FRAMES (300ms) of audio forward so
+  332 |    * the next segment has acoustic context across the cut. Without the tail
+  333 |    * keep, Whisper's first words on the post-commit segment frequently miss
+  334 |    * because there's no audio overlap and no decoder conditioning.
+  335 |    */
+  336 |   softCommit() {
+  337 |     if (!this.inSpeech) return null;
+  338 |     const seg = this.buildSegment();
+  339 |     const TAIL_FRAMES = Math.min(10, this.speechBuffer.length);
+  340 |     const tail = TAIL_FRAMES > 0 ? this.speechBuffer.slice(-TAIL_FRAMES) : [];
+  341 |     this.resetSpeech();
+  342 |     if (tail.length > 0) {
+  343 |       this.inSpeech = true;
+  344 |       this.speechBuffer = tail;
+  345 |       this.speechFrameCount = tail.length;
+  346 |       this.speechDurationMs = tail.length * 30;
+  347 |       this.hangoverCount = HANGOVER_FRAMES;
+  348 |       this.segmentIdCounter++;
+  349 |     }
+  350 |     return seg;
+  351 |   }
+  352 |   isInSpeech() {
+  353 |     return this.inSpeech;
+  354 |   }
+  355 |   /**
+  356 |    * Monotonic id of the currently-open speech segment. Increments each time
+  357 |    * a new segment opens. Stable while a segment is open; equals the most
+  358 |    * recent open's id immediately after that segment closes (until the next
+  359 |    * one opens). Use this to detect "the open segment is no longer the same
+  360 |    * one we were tracking" without relying on isInSpeech() boolean edges.
+  361 |    */
+  362 |   currentSegmentId() {
+  363 |     return this.segmentIdCounter;
+  364 |   }
+  365 |   flush() {
+  366 |     const segments = [];
+  367 |     if (this.inSpeech && this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+  368 |       const seg = this.buildSegment();
+  369 |       if (seg) segments.push(seg);
+  370 |     }
+  371 |     this.resetSpeech();
+  372 |     this.buffer = [];
+  373 |     return segments;
+  374 |   }
+  375 |   reset() {
+  376 |     this.resetSpeech();
+  377 |     this.buffer = [];
+  378 |   }
+  379 |   buildSegment() {
+  380 |     if (this.speechBuffer.length === 0) return null;
+  381 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  382 |     const combined = new Float32Array(totalLen);
+  383 |     let pos = 0;
+  384 |     for (const frame of this.speechBuffer) {
+  385 |       combined.set(frame, pos);
+  386 |       pos += frame.length;
+  387 |     }
+  388 |     return { samples: combined, durationMs: this.speechDurationMs };
+  389 |   }
+  390 |   resetSpeech() {
+  391 |     this.inSpeech = false;
+  392 |     this.hangoverCount = 0;
+  393 |     this.speechFrameCount = 0;
+  394 |     this.speechDurationMs = 0;
+  395 |     this.speechBuffer = [];
+  396 |   }
+  397 | };
+  398 | 
+  399 | // electron/audio/whisper/hallucinationFilter.ts
+  400 | var EXACT_BLOCKS = /* @__PURE__ */ new Set([
+  401 |   "[music]",
+  402 |   "[applause]",
+  403 |   "[inaudible]",
+  404 |   "[blank_audio]",
+  405 |   "[silence]",
+  406 |   "(music)",
+  407 |   "(upbeat music)",
+  408 |   "(sad music)",
+  409 |   "(dramatic music)",
+  410 |   "(laughing)",
+  411 |   "(laughter)",
+  412 |   "(laughs)",
+  413 |   "(chuckles)",
+  414 |   "(clicks)",
+  415 |   "(clicking)",
+  416 |   "(clapping)",
+  417 |   "(gunshot)",
+  418 |   "(explosion)",
+  419 |   "(funky music)",
+  420 |   "(speaking in foreign language)",
+  421 |   "(foreign language)",
+  422 |   "thank you for watching",
+  423 |   "thanks for watching",
+  424 |   "you",
+  425 |   "bye",
+  426 |   "...",
+  427 |   ".",
+  428 |   "[music]",
+  429 |   "happy new year",
+  430 |   "subscribe",
+  431 |   "like and subscribe"
+  432 | ]);
+  433 | var BRACKET_TOKEN_RE = /^\[.*\]$/;
+  434 | var PAREN_TOKEN_RE = /^\(.*\)$/;
+  435 | var FOREIGN_SCRIPT_RE = /[\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF]/;
+  436 | function filterHallucination(text) {
+  437 |   const trimmed = text.trim();
+  438 |   if (trimmed.length < 2) return "";
+  439 |   const lower = trimmed.toLowerCase();
+  440 |   if (EXACT_BLOCKS.has(lower)) return "";
+  441 |   if (BRACKET_TOKEN_RE.test(trimmed)) return "";
+  442 |   if (PAREN_TOKEN_RE.test(trimmed)) return "";
+  443 |   if (FOREIGN_SCRIPT_RE.test(trimmed)) return "";
+  444 |   return trimmed;
+  445 | }
+  446 | 
+  447 | // electron/audio/LocalWhisperSTT - Backup.ts
+  448 | init_modelManager();
+  449 | 
+  450 | // electron/audio/whisper/modelPreloader.ts
+  451 | var import_worker_threads = require("worker_threads");
+  452 | var import_path2 = __toESM(require("path"));
+  453 | init_inferenceConfig();
+  454 | var ModelPreloader = class {
+  455 |   warmWorker = null;
+  456 |   warmModelId = null;
+  457 |   loadingWorker = null;
+  458 |   pendingModelId = null;
+  459 |   loading = false;
+  460 |   /**
+  461 |    * Warm up a worker for the given model ID.
+  462 |    * Safe to call multiple times — no-ops if already warm or loading for the same model.
+  463 |    * Cancels an in-progress load if a different model is requested.
+  464 |    */
+  465 |   preload(modelId) {
+  466 |     if (this.warmModelId === modelId && this.warmWorker) return;
+  467 |     if (this.pendingModelId === modelId && this.loading) return;
+  468 |     if (this.loadingWorker) {
+  469 |       this.loadingWorker.terminate();
+  470 |       this.loadingWorker = null;
+  471 |     }
+  472 |     if (this.warmWorker) {
+  473 |       this.warmWorker.terminate();
+  474 |       this.warmWorker = null;
+  475 |       this.warmModelId = null;
+  476 |     }
+  477 |     this.loading = true;
+  478 |     this.pendingModelId = modelId;
+  479 |     console.log(`[ModelPreloader] Warming worker for ${modelId}...`);
+  480 |     const workerPath = import_path2.default.join(__dirname, "whisperWorker.js");
+  481 |     const w = new import_worker_threads.Worker(workerPath);
+  482 |     this.loadingWorker = w;
+  483 |     w.on("message", (msg) => {
+  484 |       if (msg.type === "ready") {
+  485 |         console.log(`[ModelPreloader] Worker warm for ${modelId}`);
+  486 |         this.warmWorker = w;
+  487 |         this.loadingWorker = null;
+  488 |         this.warmModelId = modelId;
+  489 |         this.pendingModelId = null;
+  490 |         this.loading = false;
+  491 |       } else if (msg.type === "error") {
+  492 |         console.warn(`[ModelPreloader] Worker init failed: ${msg.message}`);
+  493 |         w.terminate();
+  494 |         this.loadingWorker = null;
+  495 |         this.pendingModelId = null;
+  496 |         this.loading = false;
+  497 |       }
+  498 |     });
+  499 |     w.on("error", (err) => {
+  500 |       console.warn("[ModelPreloader] Worker error:", err.message);
+  501 |       this.loadingWorker = null;
+  502 |       this.pendingModelId = null;
+  503 |       this.loading = false;
+  504 |     });
+  505 |     w.postMessage(buildWorkerInitMessage(modelId));
+  506 |   }
+  507 |   /**
+  508 |    * Hand off the warm worker to a caller and clear the cache.
+  509 |    * Returns null if no warm worker is available for that model ID.
+  510 |    */
+  511 |   takeWarmWorker(modelId) {
+  512 |     if (this.warmModelId === modelId && this.warmWorker) {
+  513 |       const w = this.warmWorker;
+  514 |       this.warmWorker = null;
+  515 |       this.warmModelId = null;
+  516 |       console.log(`[ModelPreloader] Handing off warm worker for ${modelId}`);
+  517 |       return w;
+  518 |     }
+  519 |     return null;
+  520 |   }
+  521 |   isWarm(modelId) {
+  522 |     return this.warmModelId === modelId && this.warmWorker !== null;
+  523 |   }
+  524 |   terminate() {
+  525 |     this.loadingWorker?.terminate();
+  526 |     this.loadingWorker = null;
+  527 |     this.warmWorker?.terminate();
+  528 |     this.warmWorker = null;
+  529 |     this.warmModelId = null;
+  530 |     this.pendingModelId = null;
+  531 |     this.loading = false;
+  532 |   }
+  533 | };
+  534 | var modelPreloader = new ModelPreloader();
+  535 | 
+  536 | // electron/services/SettingsManager.ts
+  537 | var import_electron = require("electron");
+  538 | var import_fs2 = __toESM(require("fs"));
+  539 | var import_path3 = __toESM(require("path"));
+  540 | var VALID_SCREEN_UNDERSTANDING_MODES = ["vision_first", "vision_only", "private_vision"];
+  541 | var LEGACY_SCREEN_MODE_MIGRATION = {
+  542 |   auto: "vision_first",
+  543 |   balanced: "vision_first",
+  544 |   best: "vision_first",
+  545 |   fast: "vision_first",
+  546 |   ocr_only: "vision_first",
+  547 |   private: "private_vision"
+  548 | };
+  549 | var SettingsManager = class _SettingsManager {
+  550 |   static instance;
+  551 |   settings = {};
+  552 |   settingsPath;
+  553 |   constructor() {
+  554 |     if (!import_electron.app.isReady()) {
+  555 |       throw new Error("[SettingsManager] Cannot initialize before app.whenReady()");
+  556 |     }
+  557 |     this.settingsPath = import_path3.default.join(import_electron.app.getPath("userData"), "settings.json");
+  558 |     this.loadSettings();
+  559 |   }
+  560 |   static getInstance() {
+  561 |     if (!_SettingsManager.instance) {
+  562 |       _SettingsManager.instance = new _SettingsManager();
+  563 |     }
+  564 |     return _SettingsManager.instance;
+  565 |   }
+  566 |   get(key) {
+  567 |     return this.settings[key];
+  568 |   }
+  569 |   set(key, value) {
+  570 |     this.settings[key] = value;
+  571 |     this.saveSettings();
+  572 |   }
+  573 |   // Resolved screen-understanding mode with default and runtime validation.
+  574 |   // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+  575 |   getScreenUnderstandingMode() {
+  576 |     const stored = this.settings.screenUnderstandingMode;
+  577 |     if (stored && VALID_SCREEN_UNDERSTANDING_MODES.includes(stored)) {
+  578 |       return stored;
+  579 |     }
+  580 |     return "vision_first";
+  581 |   }
+  582 |   setScreenUnderstandingMode(mode) {
+  583 |     if (!VALID_SCREEN_UNDERSTANDING_MODES.includes(mode)) {
+  584 |       throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+  585 |     }
+  586 |     this.settings.screenUnderstandingMode = mode;
+  587 |     this.saveSettings();
+  588 |   }
+  589 |   getTechnicalInterviewVisionFirst() {
+  590 |     return this.settings.technicalInterviewVisionFirst !== false;
+  591 |   }
+  592 |   loadSettings() {
+  593 |     try {
+  594 |       if (import_fs2.default.existsSync(this.settingsPath)) {
+  595 |         const data = import_fs2.default.readFileSync(this.settingsPath, "utf8");
+  596 |         try {
+  597 |           const parsed = JSON.parse(data);
+  598 |           if (typeof parsed === "object" && parsed !== null) {
+  599 |             this.settings = parsed;
+  600 |             this.migrateLegacySettings();
+  601 |             console.log("[SettingsManager] Settings loaded successfully", { keys: Object.keys(this.settings).length });
+  602 |           } else {
+  603 |             throw new Error("Settings JSON is not a valid object");
+  604 |           }
+  605 |         } catch (parseError) {
+  606 |           console.error("[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:", parseError);
+  607 |           this.settings = {};
+  608 |         }
+  609 |         console.log("[SettingsManager] Settings loaded");
+  610 |       }
+  611 |     } catch (e) {
+  612 |       console.error("[SettingsManager] Failed to read settings file:", e);
+  613 |       this.settings = {};
+  614 |     }
+  615 |   }
+  616 |   // Normalize legacy screen-understanding mode values written by older builds.
+  617 |   // Runs once on load; rewrites settings.json if any migration was applied.
+  618 |   migrateLegacySettings() {
+  619 |     const raw = this.settings.screenUnderstandingMode;
+  620 |     if (!raw) return;
+  621 |     if (VALID_SCREEN_UNDERSTANDING_MODES.includes(raw)) return;
+  622 |     const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  623 |     if (migrated) {
+  624 |       console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" \u2192 "${migrated}" (OCR runtime path removed)`);
+  625 |       this.settings.screenUnderstandingMode = migrated;
+  626 |       this.saveSettings();
+  627 |     } else {
+  628 |       console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" \u2014 defaulting to vision_first`);
+  629 |       this.settings.screenUnderstandingMode = "vision_first";
+  630 |       this.saveSettings();
+  631 |     }
+  632 |   }
+  633 |   saveSettings() {
+  634 |     try {
+  635 |       const tmpPath = this.settingsPath + ".tmp";
+  636 |       import_fs2.default.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  637 |       import_fs2.default.renameSync(tmpPath, this.settingsPath);
+  638 |     } catch (e) {
+  639 |       console.error("[SettingsManager] Failed to save settings:", e);
+  640 |     }
+  641 |   }
+  642 | };
+  643 | 
+  644 | // electron/audio/LocalWhisperSTT - Backup.ts
+  645 | var LocalWhisperSTT = class _LocalWhisperSTT extends import_events.EventEmitter {
+  646 |   modelId;
+  647 |   inputSampleRate = 48e3;
+  648 |   language = null;
+  649 |   contextPrompt = "";
+  650 |   contextPromptSentToWorker = "";
+  651 |   static PROMPT_MAX_CHARS = 8e3;
+  652 |   // Telemetry & Tracking Boundaries
+  653 |   trackedSegmentId = 0;
+  654 |   segmentOpenedAt = 0;
+  655 |   firstPartialEmittedForSegment = 0;
+  656 |   firstPartialLatencies = [];
+  657 |   finalLatencies = [];
+  658 |   static LATENCY_WINDOW = 100;
+  659 |   static LATENCY_LOG_EVERY = 20;
+  660 |   static LATENCY_MAX_MS = 6e4;
+  661 |   latencyLogCounter = 0;
+  662 |   channelLabel = "";
+  663 |   worker = null;
+  664 |   vad = null;
+  665 |   isActive = false;
+  666 |   taskCounter = 0;
+  667 |   workerReady = false;
+  668 |   isDrainingFinals = false;
+  669 |   drainingFinalsInFlight = 0;
+  670 |   pendingAudio = [];
+  671 |   gapFlushTimer = null;
+  672 |   static GAP_FLUSH_MS = 400;
+  673 |   workerTerminateTimer = null;
+  674 |   // Streaming Thread Loop State Configs
+  675 |   streamingTimer = null;
+  676 |   streamingIntervalBaseMs;
+  677 |   streamingMinAudioMs;
+  678 |   skipAgreement;
+  679 |   static STREAMING_INTERVAL_MAX_MS = 12e3;
+  680 |   static MAX_SEGMENT_MS = 14e3;
+  681 |   streamingStallCount = 0;
+  682 |   streamingNextDelayMs = 0;
+  683 |   lastPartialText = "";
+  684 |   lastEmittedText = "";
+  685 |   streamingTaskInFlight = false;
+  686 |   streamingTaskId = null;
+  687 |   constructor() {
+  688 |     super();
+  689 |     this.modelId = "Xenova/whisper-base";
+  690 |     configureTransformersCache();
+  691 |     const settingsInstance = SettingsManager.getInstance();
+  692 |     const rawLanguageSetting = settingsInstance.get("sttLanguage") || settingsInstance.get("audio.sttLanguage") || "auto";
+  693 |     const langStr = String(rawLanguageSetting).toLowerCase();
+  694 |     if (langStr.includes("hi") || langStr.includes("hindi")) {
+  695 |       this.language = "hindi";
+  696 |     } else if (langStr.includes("mr") || langStr.includes("marathi")) {
+  697 |       this.language = "marathi";
+  698 |     } else if (langStr.includes("en") || langStr.includes("english")) {
+  699 |       this.language = "english";
+  700 |     }
+  701 |     console.log(`[LocalWhisperSTT] Streaming profile initialized. Language Mapped to: ${this.language || "auto-detect"}`);
+  702 |     this.streamingIntervalBaseMs = 3500;
+  703 |     this.streamingMinAudioMs = 1200;
+  704 |     this.skipAgreement = true;
+  705 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  706 |   }
+  707 |   static resolveStreamingProfile(modelId) {
+  708 |     if (modelId.toLowerCase().includes("moonshine")) {
+  709 |       return { intervalMs: 750, minAudioMs: 400, skipAgreement: true };
+  710 |     }
+  711 |     return { intervalMs: 3500, minAudioMs: 1200, skipAgreement: true };
+  712 |   }
+  713 |   setSampleRate(rate) {
+  714 |     this.inputSampleRate = rate;
+  715 |   }
+  716 |   setAudioChannelCount(_count) {
+  717 |   }
+  718 |   setRecognitionLanguage(key) {
+  719 |     const langStr = String(key).toLowerCase();
+  720 |     if (langStr.includes("hi") || langStr.includes("hindi")) {
+  721 |       this.language = "hindi";
+  722 |     } else if (langStr.includes("mr") || langStr.includes("marathi")) {
+  723 |       this.language = "marathi";
+  724 |     } else if (langStr.includes("en") || langStr.includes("english")) {
+  725 |       this.language = "english";
+  726 |     } else {
+  727 |       this.language = null;
+  728 |     }
+  729 |   }
+  730 |   setCredentials(_credPath) {
+  731 |   }
+  732 |   setChannel(label) {
+  733 |     this.channelLabel = (label ?? "").trim();
+  734 |   }
+  735 |   setContext(prompt) {
+  736 |     let trimmed = (prompt ?? "").trim();
+  737 |     if (trimmed.length > _LocalWhisperSTT.PROMPT_MAX_CHARS) {
+  738 |       trimmed = trimmed.slice(0, _LocalWhisperSTT.PROMPT_MAX_CHARS);
+  739 |     }
+  740 |     this.contextPrompt = trimmed;
+  741 |     this.maybePushPromptToWorker();
+  742 |   }
+  743 |   maybePushPromptToWorker() {
+  744 |     if (!this.worker || !this.workerReady) return;
+  745 |     if (this.contextPrompt === this.contextPromptSentToWorker) return;
+  746 |     this.worker.postMessage({ type: "setPrompt", prompt: this.contextPrompt });
+  747 |     this.contextPromptSentToWorker = this.contextPrompt;
+  748 |   }
+  749 |   start() {
+  750 |     if (this.isActive) return;
+  751 |     this.isDrainingFinals = false;
+  752 |     this.drainingFinalsInFlight = 0;
+  753 |     this.isActive = true;
+  754 |     this.vad = new VadProcessor();
+  755 |     this.spawnWorker();
+  756 |     this.startStreamingLoop();
+  757 |   }
+  758 |   stop() {
+  759 |     if (!this.isActive) return;
+  760 |     this.isActive = false;
+  761 |     this.stopStreamingLoop();
+  762 |     if (this.gapFlushTimer) {
+  763 |       clearTimeout(this.gapFlushTimer);
+  764 |       this.gapFlushTimer = null;
+  765 |     }
+  766 |     if (this.vad) {
+  767 |       const segs = this.vad.flush();
+  768 |       this.vad = null;
+  769 |       this.isDrainingFinals = true;
+  770 |       segs.forEach((s) => this.dispatchFinal(s.samples));
+  771 |     }
+  772 |     this.resetAgreementState();
+  773 |     if (this.firstPartialLatencies.length > 0 || this.finalLatencies.length > 0) {
+  774 |       this.logLatencySummary();
+  775 |     }
+  776 |     this.firstPartialLatencies = [];
+  777 |     this.finalLatencies = [];
+  778 |     this.segmentOpenedAt = 0;
+  779 |     this.firstPartialEmittedForSegment = 0;
+  780 |     this.trackedSegmentId = 0;
+  781 |     this.latencyLogCounter = 0;
+  782 |     const w = this.worker;
+  783 |     if (w) {
+  784 |       const shouldKeepWorkerForFinals = this.isDrainingFinals && (this.pendingAudio.length > 0 || this.drainingFinalsInFlight > 0);
+  785 |       if (shouldKeepWorkerForFinals) return;
+  786 |       console.log("[LocalWhisperSTT] Flushing memory context: terminating worker thread.");
+  787 |       w.terminate();
+  788 |       this.worker = null;
+  789 |       this.pendingAudio = [];
+  790 |       this.audioBuffer = [];
+  791 |     }
+  792 |   }
+  793 |   write(chunk) {
+  794 |     if (!this.isActive || !this.vad) return;
+  795 |     const f32 = resampleToF32(chunk, this.inputSampleRate);
+  796 |     const segs = this.vad.push(f32);
+  797 |     segs.forEach((s) => this.dispatchFinal(s.samples));
+  798 |     const open = this.vad.peekOpenSegment();
+  799 |     if (open && open.durationMs >= _LocalWhisperSTT.MAX_SEGMENT_MS) {
+  800 |       const committed = this.vad.softCommit();
+  801 |       if (committed) this.dispatchFinal(committed.samples);
+  802 |     }
+  803 |     if (this.vad.isInSpeech()) {
+  804 |       const id = this.vad.currentSegmentId();
+  805 |       if (id !== this.trackedSegmentId) {
+  806 |         this.trackedSegmentId = id;
+  807 |         this.segmentOpenedAt = performance.now();
+  808 |         this.firstPartialEmittedForSegment = 0;
+  809 |       }
+  810 |     }
+  811 |     if (this.gapFlushTimer) clearTimeout(this.gapFlushTimer);
+  812 |     this.gapFlushTimer = setTimeout(() => {
+  813 |       this.gapFlushTimer = null;
+  814 |       if (this.isActive && this.vad) {
+  815 |         const pending = this.vad.flush();
+  816 |         pending.forEach((s) => this.dispatchFinal(s.samples));
+  817 |       }
+  818 |     }, _LocalWhisperSTT.GAP_FLUSH_MS);
+  819 |   }
+  820 |   finalize() {
+  821 |     if (!this.isActive || !this.vad) return;
+  822 |     const segs = this.vad.flush();
+  823 |     segs.forEach((s) => this.dispatchFinal(s.samples));
+  824 |   }
+  825 |   /* ──────────────── Streaming inference loop ──────────────── */
+  826 |   startStreamingLoop() {
+  827 |     if (this.streamingTimer) return;
+  828 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  829 |     this.streamingStallCount = 0;
+  830 |     this.scheduleNextStreamingTick();
+  831 |   }
+  832 |   scheduleNextStreamingTick() {
+  833 |     if (!this.isActive) return;
+  834 |     this.streamingTimer = setTimeout(() => {
+  835 |       this.streamingTimer = null;
+  836 |       try {
+  837 |         this.streamingTick();
+  838 |       } catch (e) {
+  839 |         console.warn("[LocalWhisperSTT] streamingTick threw, continuing loop:", e);
+  840 |         this.recordStreamingStall();
+  841 |       }
+  842 |       this.scheduleNextStreamingTick();
+  843 |     }, this.streamingNextDelayMs);
+  844 |   }
+  845 |   stopStreamingLoop() {
+  846 |     if (this.streamingTimer) {
+  847 |       clearTimeout(this.streamingTimer);
+  848 |       this.streamingTimer = null;
+  849 |     }
+  850 |     this.streamingTaskInFlight = false;
+  851 |     this.streamingTaskId = null;
+  852 |     this.streamingStallCount = 0;
+  853 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  854 |   }
+  855 |   streamingTick() {
+  856 |     if (!this.isActive || !this.vad || !this.workerReady || !this.worker) {
+  857 |       this.recordStreamingStall();
+  858 |       return;
+  859 |     }
+  860 |     if (!this.vad.isInSpeech()) {
+  861 |       this.recordStreamingStall();
+  862 |       return;
+  863 |     }
+  864 |     if (this.streamingTaskInFlight) {
+  865 |       this.recordStreamingStall();
+  866 |       return;
+  867 |     }
+  868 |     const open = this.vad.peekOpenSegment();
+  869 |     if (!open || open.durationMs < this.streamingMinAudioMs) {
+  870 |       this.recordStreamingStall();
+  871 |       return;
+  872 |     }
+  873 |     this.streamingStallCount = 0;
+  874 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  875 |     this.streamingTaskInFlight = true;
+  876 |     const taskId = `s${++this.taskCounter}`;
+  877 |     this.streamingTaskId = taskId;
+  878 |     const copy = open.samples.slice();
+  879 |     this.worker.postMessage(
+  880 |       { type: "transcribe", taskId, audio: copy, language: this.language, streaming: true },
+  881 |       [copy.buffer]
+  882 |     );
+  883 |   }
+  884 |   recordStreamingStall() {
+  885 |     this.streamingStallCount++;
+  886 |     if (this.streamingStallCount >= 3) {
+  887 |       this.streamingNextDelayMs = Math.min(
+  888 |         _LocalWhisperSTT.STREAMING_INTERVAL_MAX_MS,
+  889 |         this.streamingNextDelayMs * 2
+  890 |       );
+  891 |     }
+  892 |   }
+  893 |   handleStreamingPartial(text) {
+  894 |     this.streamingTaskInFlight = false;
+  895 |     this.streamingStallCount = 0;
+  896 |     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  897 |     const cleaned = filterHallucination(text);
+  898 |     if (!cleaned) return;
+  899 |     if (this.skipAgreement) {
+  900 |       if (cleaned !== this.lastEmittedText) {
+  901 |         this.lastEmittedText = cleaned;
+  902 |         this.recordFirstPartialLatencyOnce();
+  903 |         this.emit("transcript", {
+  904 |           text: cleaned.trim(),
+  905 |           isFinal: false,
+  906 |           final: false,
+  907 |           confidence: 0.7,
+  908 |           speaker: this.channelLabel === "mic" ? "user" : "interviewer"
+  909 |         });
+  910 |       }
+  911 |       return;
+  912 |     }
+  913 |     if (this.lastPartialText === "") {
+  914 |       this.lastPartialText = cleaned;
+  915 |       return;
+  916 |     }
+  917 |     const agreed = this.longestCommonPrefix(this.lastPartialText, cleaned);
+  918 |     this.lastPartialText = cleaned;
+  919 |     if (agreed.length > this.lastEmittedText.length) {
+  920 |       this.lastEmittedText = agreed;
+  921 |       this.recordFirstPartialLatencyOnce();
+  922 |       this.emit("transcript", {
+  923 |         text: this.lastEmittedText.trim(),
+  924 |         isFinal: false,
+  925 |         final: false,
+  926 |         confidence: 0.7,
+  927 |         speaker: this.channelLabel === "mic" ? "user" : "interviewer"
+  928 |       });
+  929 |     }
+  930 |   }
+  931 |   recordFirstPartialLatencyOnce() {
+  932 |     if (this.segmentOpenedAt > 0 && this.firstPartialEmittedForSegment !== this.trackedSegmentId) {
+  933 |       const dt = performance.now() - this.segmentOpenedAt;
+  934 |       if (dt > 0 && dt < _LocalWhisperSTT.LATENCY_MAX_MS) {
+  935 |         this.recordLatency(this.firstPartialLatencies, dt);
+  936 |       }
+  937 |       this.firstPartialEmittedForSegment = this.trackedSegmentId;
+  938 |     }
+  939 |   }
+  940 |   recordLatency(arr, ms) {
+  941 |     arr.push(ms);
+  942 |     if (arr.length > _LocalWhisperSTT.LATENCY_WINDOW) arr.shift();
+  943 |     this.latencyLogCounter++;
+  944 |     if (this.latencyLogCounter >= _LocalWhisperSTT.LATENCY_LOG_EVERY) {
+  945 |       this.latencyLogCounter = 0;
+  946 |       this.logLatencySummary();
+  947 |     }
+  948 |   }
+  949 |   percentile(sorted, p) {
+  950 |     if (sorted.length === 0) return 0;
+  951 |     const idx = Math.min(sorted.length - 1, Math.floor(p / 100 * sorted.length));
+  952 |     return Math.round(sorted[idx]);
+  953 |   }
+  954 |   logLatencySummary() {
+  955 |     const fp = [...this.firstPartialLatencies].sort((a, b) => a - b);
+  956 |     const fn = [...this.finalLatencies].sort((a, b) => a - b);
+  957 |     const fmt = (s) => s.length === 0 ? "n=0" : `n=${s.length} p50=${this.percentile(s, 50)}ms p95=${this.percentile(s, 95)}ms p99=${this.percentile(s, 99)}ms`;
+  958 |     const channelTag = this.channelLabel ? `:${this.channelLabel}` : "";
+  959 |     console.log(`[LocalWhisperSTT/${this.modelId.split("/").pop()}${channelTag}] latency \xB7 first-partial: ${fmt(fp)} \xB7 final: ${fmt(fn)}`);
+  960 |   }
+  961 |   getLatencyStats() {
+  962 |     const fp = [...this.firstPartialLatencies].sort((a, b) => a - b);
+  963 |     const fn = [...this.finalLatencies].sort((a, b) => a - b);
+  964 |     return {
+  965 |       firstPartial: { count: fp.length, p50: this.percentile(fp, 50), p95: this.percentile(fp, 95), p99: this.percentile(fp, 99) },
+  966 |       final: { count: fn.length, p50: this.percentile(fn, 50), p95: this.percentile(fn, 95), p99: this.percentile(fn, 99) }
+  967 |     };
+  968 |   }
+  969 |   longestCommonPrefix(a, b) {
+  970 |     if (!a || !b) return "";
+  971 |     const len = Math.min(a.length, b.length);
+  972 |     let i = 0;
+  973 |     while (i < len && a[i] === b[i]) i++;
+  974 |     if (i < a.length && /\S/.test(a[i]) && i > 0 && /\S/.test(a[i - 1])) {
+  975 |       while (i > 0 && /\S/.test(a[i - 1])) i--;
+  976 |     }
+  977 |     return a.slice(0, i);
+  978 |   }
+  979 |   resetAgreementState() {
+  980 |     this.lastPartialText = "";
+  981 |     this.lastEmittedText = "";
+  982 |     this.streamingTaskId = null;
+  983 |   }
+  984 |   dispatchFinal(audio) {
+  985 |     if (!this.worker) return;
+  986 |     this.resetAgreementState();
+  987 |     this.streamingTaskInFlight = false;
+  988 |     if (!this.workerReady) {
+  989 |       const MAX_PENDING = 500;
+  990 |       if (this.pendingAudio.length < MAX_PENDING) {
+  991 |         this.pendingAudio.push(audio.slice());
+  992 |       } else {
+  993 |         console.warn("[LocalWhisperSTT] Pending queue full \u2014 dropping oldest segment");
+  994 |         this.pendingAudio.shift();
+  995 |         this.pendingAudio.push(audio.slice());
+  996 |       }
+  997 |       return;
+  998 |     }
+  999 |     if (this.isDrainingFinals) {
+ 1000 |       this.drainingFinalsInFlight++;
+ 1001 |     }
+ 1002 |     this.sendTranscribe(audio, false);
+ 1003 |   }
+ 1004 |   sendTranscribe(audio, streaming) {
+ 1005 |     if (!this.worker) return;
+ 1006 |     const taskId = `${streaming ? "s" : "t"}${++this.taskCounter}`;
+ 1007 |     const copy = audio.slice();
+ 1008 |     this.worker.postMessage(
+ 1009 |       { type: "transcribe", taskId, audio: copy, language: this.language, streaming },
+ 1010 |       [copy.buffer]
+ 1011 |     );
+ 1012 |   }
+ 1013 |   spawnWorker() {
+ 1014 |     const warm = modelPreloader.takeWarmWorker(this.modelId);
+ 1015 |     if (warm) {
+ 1016 |       console.log(`[LocalWhisperSTT] Using preloaded warm worker for ${this.modelId}`);
+ 1017 |       this.worker = warm;
+ 1018 |       this.workerReady = true;
+ 1019 |       this.attachWorkerListeners();
+ 1020 |       this.flushPending();
+ 1021 |     } else {
+ 1022 |       console.log(`[LocalWhisperSTT] Cold-starting worker for ${this.modelId}`);
+ 1023 |       const workerPath = import_electron2.app.isPackaged ? import_path4.default.join(process.resourcesPath, "app.asar.unpacked", "electron", "audio", "whisper", "whisperWorker.mjs") : import_path4.default.join(__dirname, "whisper", "whisperWorker.mjs");
+ 1024 |       this.worker = new import_worker_threads2.Worker(workerPath);
+ 1025 |       this.attachWorkerListeners();
+ 1026 |       const initMsg = {
+ 1027 |         type: "init",
+ 1028 |         modelId: this.modelId,
+ 1029 |         cacheDir: "E:/Project/resources/models"
+ 1030 |       };
+ 1031 |       this.worker.postMessage(initMsg);
+ 1032 |     }
+ 1033 |   }
+ 1034 |   attachWorkerListeners() {
+ 1035 |     if (!this.worker) return;
+ 1036 |     this.worker.on("message", (msg) => {
+ 1037 |       if (msg.type === "ready") {
+ 1038 |         this.workerReady = true;
+ 1039 |         this.flushPending();
+ 1040 |         return;
+ 1041 |       }
+ 1042 |       if (!this.isActive && !(this.isDrainingFinals && msg.type === "result")) return;
+ 1043 |       if (msg.type === "partial") {
+ 1044 |         if (msg.taskId !== this.streamingTaskId) {
+ 1045 |           this.streamingTaskInFlight = false;
+ 1046 |           return;
+ 1047 |         }
+ 1048 |         this.handleStreamingPartial(msg.text);
+ 1049 |       } else if (msg.type === "result") {
+ 1050 |         const text = filterHallucination(msg.text);
+ 1051 |         if (text) {
+ 1052 |           if (this.segmentOpenedAt > 0) {
+ 1053 |             const dt = performance.now() - this.segmentOpenedAt;
+ 1054 |             if (dt > 0 && dt < _LocalWhisperSTT.LATENCY_MAX_MS) {
+ 1055 |               this.recordLatency(this.finalLatencies, dt);
+ 1056 |             }
+ 1057 |           }
+ 1058 |           this.emit("transcript", { text, isFinal: true, final: true, confidence: 0.9, speaker: this.channelLabel === "mic" ? "user" : "interviewer" });
+ 1059 |         }
+ 1060 |         this.segmentOpenedAt = 0;
+ 1061 |         if (this.isDrainingFinals) {
+ 1062 |           this.drainingFinalsInFlight = Math.max(0, this.drainingFinalsInFlight - 1);
+ 1063 |           if (this.drainingFinalsInFlight === 0 && this.worker) {
+ 1064 |             this.beginWorkerTermination(this.worker);
+ 1065 |           }
+ 1066 |         }
+ 1067 |       } else if (msg.type === "error") {
+ 1068 |         console.error("[LocalWhisperSTT] Worker error:", msg.message);
+ 1069 |         if (this.isDrainingFinals && msg.taskId?.startsWith("t")) {
+ 1070 |           this.drainingFinalsInFlight = Math.max(0, this.drainingFinalsInFlight - 1);
+ 1071 |           if (this.drainingFinalsInFlight === 0 && this.worker) {
+ 1072 |             this.beginWorkerTermination(this.worker);
+ 1073 |           }
+ 1074 |         }
+ 1075 |         if (msg.taskId && msg.taskId === this.streamingTaskId) {
+ 1076 |           this.streamingTaskInFlight = false;
+ 1077 |           this.streamingTaskId = null;
+ 1078 |           this.streamingStallCount = 0;
+ 1079 |           this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+ 1080 |         }
+ 1081 |         if (msg.message.includes("Failed to load model")) {
+ 1082 |           this.emit("error", new Error(
+ 1083 |             "Local Whisper model not found. Please download a model in Settings \u2192 Audio."
+ 1084 |           ));
+ 1085 |         }
+ 1086 |       }
+ 1087 |     });
+ 1088 |     this.worker.on("error", (err) => this.emit("error", err));
+ 1089 |   }
+ 1090 |   flushPending() {
+ 1091 |     this.maybePushPromptToWorker();
+ 1092 |     const queued = this.pendingAudio.splice(0);
+ 1093 |     queued.forEach((audio) => this.sendTranscribe(audio, false));
+ 1094 |     if (this.isDrainingFinals && queued.length === 0 && this.drainingFinalsInFlight === 0 && this.worker) {
+ 1095 |       this.beginWorkerTermination(this.worker);
+ 1096 |     }
+ 1097 |   }
+ 1098 |   beginWorkerTermination(w) {
+ 1099 |     if (this.workerTerminateTimer) {
+ 1100 |       clearTimeout(this.workerTerminateTimer);
+ 1101 |       this.workerTerminateTimer = null;
+ 1102 |     }
+ 1103 |     w.removeAllListeners("message");
+ 1104 |     w.removeAllListeners("error");
+ 1105 |     w.terminate();
+ 1106 |     this.worker = null;
+ 1107 |     this.workerReady = false;
+ 1108 |     this.isDrainingFinals = false;
+ 1109 |     this.drainingFinalsInFlight = 0;
+ 1110 |     this.contextPromptSentToWorker = "";
+ 1111 |   }
+ 1112 |   scheduleWorkerTermination() {
+ 1113 |     const t = setTimeout(() => {
+ 1114 |       if (!this.worker) return;
+ 1115 |       this.worker.removeAllListeners("message");
+ 1116 |       this.worker.removeAllListeners("error");
+ 1117 |       this.workerTerminateTimer = null;
+ 1118 |       this.worker.terminate();
+ 1119 |       this.worker = null;
+ 1120 |       this.workerReady = false;
+ 1121 |     }, 5e3);
+ 1122 |     t.unref?.();
+ 1123 |     this.workerTerminateTimer = t;
+ 1124 |   }
+ 1125 | };
+ 1126 | // Annotate the CommonJS export names for ESM import in node:
+ 1127 | 0 && (module.exports = {
+ 1128 |   LocalWhisperSTT
+ 1129 | });
+ 1130 | //# sourceMappingURL=LocalWhisperSTT - Backup.js.map
+
+===== FILE: dist-electron/electron/audio/LocalWhisperSTT - backup2.js | total lines: 607 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/audio/LocalWhisperSTT - backup2.ts
+   30 | var LocalWhisperSTT_backup2_exports = {};
+   31 | __export(LocalWhisperSTT_backup2_exports, {
+   32 |   LocalWhisperSTT: () => LocalWhisperSTT
+   33 | });
+   34 | module.exports = __toCommonJS(LocalWhisperSTT_backup2_exports);
+   35 | var import_events = require("events");
+   36 | var import_child_process = require("child_process");
+   37 | var import_path2 = __toESM(require("path"));
+   38 | var import_fs2 = __toESM(require("fs"));
+   39 | var import_electron2 = require("electron");
+   40 | 
+   41 | // electron/audio/whisper/audioResampler.ts
+   42 | function resampleToF32(chunk, inputSampleRate) {
+   43 |   const TARGET_RATE = 16e3;
+   44 |   const inputSamples = chunk.byteLength / 2;
+   45 |   const input = new Float32Array(inputSamples);
+   46 |   for (let i = 0; i < inputSamples; i++) {
+   47 |     input[i] = chunk.readInt16LE(i * 2) / 32768;
+   48 |   }
+   49 |   if (inputSampleRate === TARGET_RATE) {
+   50 |     return input;
+   51 |   }
+   52 |   const ratio = inputSampleRate / TARGET_RATE;
+   53 |   const outputLength = Math.round(inputSamples / ratio);
+   54 |   const output = new Float32Array(outputLength);
+   55 |   for (let i = 0; i < outputLength; i++) {
+   56 |     const srcPos = i * ratio;
+   57 |     const srcIdx = Math.floor(srcPos);
+   58 |     const frac = srcPos - srcIdx;
+   59 |     const s0 = input[srcIdx] ?? 0;
+   60 |     const s1 = input[srcIdx + 1] ?? s0;
+   61 |     output[i] = s0 + frac * (s1 - s0);
+   62 |   }
+   63 |   return output;
+   64 | }
+   65 | 
+   66 | // electron/audio/whisper/vadProcessor.ts
+   67 | var WINDOW_SIZE = 480;
+   68 | var RMS_THRESHOLD = 8e-3;
+   69 | var HANGOVER_FRAMES = 10;
+   70 | var MIN_SPEECH_FRAMES = 4;
+   71 | var MAX_SPEECH_MS = 15e3;
+   72 | function rms(samples, start, end) {
+   73 |   let sum = 0;
+   74 |   for (let i = start; i < end; i++) {
+   75 |     sum += samples[i] * samples[i];
+   76 |   }
+   77 |   return Math.sqrt(sum / (end - start));
+   78 | }
+   79 | var VadProcessor = class {
+   80 |   buffer = [];
+   81 |   speechBuffer = [];
+   82 |   hangoverCount = 0;
+   83 |   inSpeech = false;
+   84 |   speechFrameCount = 0;
+   85 |   speechDurationMs = 0;
+   86 |   // Monotonic counter incremented every time a new speech segment opens.
+   87 |   // Allows callers to detect segment transitions even when push() opens-and-
+   88 |   // closes (or closes-and-reopens) within a single buffer — boolean
+   89 |   // edge-detection on isInSpeech() can miss those cases.
+   90 |   segmentIdCounter = 0;
+   91 |   push(samples) {
+   92 |     const segments = [];
+   93 |     let input = samples;
+   94 |     if (this.buffer.length > 0) {
+   95 |       const totalLen = this.buffer.reduce((acc, f) => acc + f.length, 0) + samples.length;
+   96 |       const merged = new Float32Array(totalLen);
+   97 |       let pos = 0;
+   98 |       for (const f of this.buffer) {
+   99 |         merged.set(f, pos);
+  100 |         pos += f.length;
+  101 |       }
+  102 |       merged.set(samples, pos);
+  103 |       input = merged;
+  104 |       this.buffer = [];
+  105 |     }
+  106 |     let offset = 0;
+  107 |     while (offset + WINDOW_SIZE <= input.length) {
+  108 |       const window = input.subarray(offset, offset + WINDOW_SIZE);
+  109 |       offset += WINDOW_SIZE;
+  110 |       const energy = rms(window, 0, window.length);
+  111 |       const isSpeech = energy >= RMS_THRESHOLD;
+  112 |       if (isSpeech) {
+  113 |         this.hangoverCount = HANGOVER_FRAMES;
+  114 |         if (!this.inSpeech) {
+  115 |           this.inSpeech = true;
+  116 |           this.speechFrameCount = 0;
+  117 |           this.speechDurationMs = 0;
+  118 |           this.speechBuffer = [];
+  119 |           this.segmentIdCounter++;
+  120 |         }
+  121 |       }
+  122 |       if (this.inSpeech) {
+  123 |         this.speechBuffer.push(window.slice());
+  124 |         this.speechFrameCount++;
+  125 |         this.speechDurationMs += 30;
+  126 |         if (!isSpeech) {
+  127 |           this.hangoverCount--;
+  128 |         }
+  129 |         if (this.speechDurationMs >= MAX_SPEECH_MS) {
+  130 |           const seg = this.buildSegment();
+  131 |           if (seg) segments.push(seg);
+  132 |           this.resetSpeech();
+  133 |         } else if (this.hangoverCount <= 0) {
+  134 |           if (this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+  135 |             const seg = this.buildSegment();
+  136 |             if (seg) segments.push(seg);
+  137 |           }
+  138 |           this.resetSpeech();
+  139 |         }
+  140 |       }
+  141 |     }
+  142 |     if (offset < input.length) {
+  143 |       this.buffer.push(input.subarray(offset).slice());
+  144 |     }
+  145 |     return segments;
+  146 |   }
+  147 |   /**
+  148 |    * Returns the audio accumulated in the currently-open speech segment
+  149 |    * WITHOUT closing it. Used by the streaming inference loop to run
+  150 |    * partial Whisper passes while the user is still speaking.
+  151 |    * Returns null when no segment is open or the buffer is empty.
+  152 |    *
+  153 |    * IMPORTANT: the returned `samples` Float32Array is freshly allocated
+  154 |    * and OWNED by the caller — they may transfer / mutate it freely. (No
+  155 |    * caching today; if a cache is reintroduced, callers must `.slice()`
+  156 |    * before any postMessage transfer to avoid detaching the cached buffer.)
+  157 |    */
+  158 |   peekOpenSegment() {
+  159 |     if (!this.inSpeech || this.speechBuffer.length === 0) return null;
+  160 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  161 |     if (totalLen === 0) return null;
+  162 |     const combined = new Float32Array(totalLen);
+  163 |     let pos = 0;
+  164 |     for (const frame of this.speechBuffer) {
+  165 |       combined.set(frame, pos);
+  166 |       pos += frame.length;
+  167 |     }
+  168 |     return { samples: combined, durationMs: this.speechDurationMs };
+  169 |   }
+  170 |   /**
+  171 |    * Soft-commit: emits the currently-open segment as a closed segment AND
+  172 |    * carries the last ~SOFT_COMMIT_TAIL_FRAMES (300ms) of audio forward so
+  173 |    * the next segment has acoustic context across the cut. Without the tail
+  174 |    * keep, Whisper's first words on the post-commit segment frequently miss
+  175 |    * because there's no audio overlap and no decoder conditioning.
+  176 |    */
+  177 |   softCommit() {
+  178 |     if (!this.inSpeech) return null;
+  179 |     const seg = this.buildSegment();
+  180 |     const TAIL_FRAMES = Math.min(10, this.speechBuffer.length);
+  181 |     const tail = TAIL_FRAMES > 0 ? this.speechBuffer.slice(-TAIL_FRAMES) : [];
+  182 |     this.resetSpeech();
+  183 |     if (tail.length > 0) {
+  184 |       this.inSpeech = true;
+  185 |       this.speechBuffer = tail;
+  186 |       this.speechFrameCount = tail.length;
+  187 |       this.speechDurationMs = tail.length * 30;
+  188 |       this.hangoverCount = HANGOVER_FRAMES;
+  189 |       this.segmentIdCounter++;
+  190 |     }
+  191 |     return seg;
+  192 |   }
+  193 |   isInSpeech() {
+  194 |     return this.inSpeech;
+  195 |   }
+  196 |   /**
+  197 |    * Monotonic id of the currently-open speech segment. Increments each time
+  198 |    * a new segment opens. Stable while a segment is open; equals the most
+  199 |    * recent open's id immediately after that segment closes (until the next
+  200 |    * one opens). Use this to detect "the open segment is no longer the same
+  201 |    * one we were tracking" without relying on isInSpeech() boolean edges.
+  202 |    */
+  203 |   currentSegmentId() {
+  204 |     return this.segmentIdCounter;
+  205 |   }
+  206 |   flush() {
+  207 |     const segments = [];
+  208 |     if (this.inSpeech && this.speechFrameCount >= MIN_SPEECH_FRAMES) {
+  209 |       const seg = this.buildSegment();
+  210 |       if (seg) segments.push(seg);
+  211 |     }
+  212 |     this.resetSpeech();
+  213 |     this.buffer = [];
+  214 |     return segments;
+  215 |   }
+  216 |   reset() {
+  217 |     this.resetSpeech();
+  218 |     this.buffer = [];
+  219 |   }
+  220 |   buildSegment() {
+  221 |     if (this.speechBuffer.length === 0) return null;
+  222 |     const totalLen = this.speechBuffer.reduce((acc, f) => acc + f.length, 0);
+  223 |     const combined = new Float32Array(totalLen);
+  224 |     let pos = 0;
+  225 |     for (const frame of this.speechBuffer) {
+  226 |       combined.set(frame, pos);
+  227 |       pos += frame.length;
+  228 |     }
+  229 |     return { samples: combined, durationMs: this.speechDurationMs };
+  230 |   }
+  231 |   resetSpeech() {
+  232 |     this.inSpeech = false;
+  233 |     this.hangoverCount = 0;
+  234 |     this.speechFrameCount = 0;
+  235 |     this.speechDurationMs = 0;
+  236 |     this.speechBuffer = [];
+  237 |   }
+  238 | };
+  239 | 
+  240 | // electron/audio/whisper/hallucinationFilter.ts
+  241 | var EXACT_BLOCKS = /* @__PURE__ */ new Set([
+  242 |   "[music]",
+  243 |   "[applause]",
+  244 |   "[inaudible]",
+  245 |   "[blank_audio]",
+  246 |   "[silence]",
+  247 |   "(music)",
+  248 |   "(upbeat music)",
+  249 |   "(sad music)",
+  250 |   "(dramatic music)",
+  251 |   "(laughing)",
+  252 |   "(laughter)",
+  253 |   "(laughs)",
+  254 |   "(chuckles)",
+  255 |   "(clicks)",
+  256 |   "(clicking)",
+  257 |   "(clapping)",
+  258 |   "(gunshot)",
+  259 |   "(explosion)",
+  260 |   "(funky music)",
+  261 |   "(speaking in foreign language)",
+  262 |   "(foreign language)",
+  263 |   "thank you for watching",
+  264 |   "thanks for watching",
+  265 |   "you",
+  266 |   "bye",
+  267 |   "...",
+  268 |   ".",
+  269 |   "[music]",
+  270 |   "happy new year",
+  271 |   "subscribe",
+  272 |   "like and subscribe"
+  273 | ]);
+  274 | var BRACKET_TOKEN_RE = /^\[.*\]$/;
+  275 | var PAREN_TOKEN_RE = /^\(.*\)$/;
+  276 | var FOREIGN_SCRIPT_RE = /[\u0600-\u06FF\u0400-\u04FF\u4E00-\u9FFF\u3040-\u30FF]/;
+  277 | function filterHallucination(text) {
+  278 |   const trimmed = text.trim();
+  279 |   if (trimmed.length < 2) return "";
+  280 |   const lower = trimmed.toLowerCase();
+  281 |   if (EXACT_BLOCKS.has(lower)) return "";
+  282 |   if (BRACKET_TOKEN_RE.test(trimmed)) return "";
+  283 |   if (PAREN_TOKEN_RE.test(trimmed)) return "";
+  284 |   if (FOREIGN_SCRIPT_RE.test(trimmed)) return "";
+  285 |   return trimmed;
+  286 | }
+  287 | 
+  288 | // electron/services/SettingsManager.ts
+  289 | var import_electron = require("electron");
+  290 | var import_fs = __toESM(require("fs"));
+  291 | var import_path = __toESM(require("path"));
+  292 | var VALID_SCREEN_UNDERSTANDING_MODES = ["vision_first", "vision_only", "private_vision"];
+  293 | var LEGACY_SCREEN_MODE_MIGRATION = {
+  294 |   auto: "vision_first",
+  295 |   balanced: "vision_first",
+  296 |   best: "vision_first",
+  297 |   fast: "vision_first",
+  298 |   ocr_only: "vision_first",
+  299 |   private: "private_vision"
+  300 | };
+  301 | var SettingsManager = class _SettingsManager {
+  302 |   static instance;
+  303 |   settings = {};
+  304 |   settingsPath;
+  305 |   constructor() {
+  306 |     if (!import_electron.app.isReady()) {
+  307 |       throw new Error("[SettingsManager] Cannot initialize before app.whenReady()");
+  308 |     }
+  309 |     this.settingsPath = import_path.default.join(import_electron.app.getPath("userData"), "settings.json");
+  310 |     this.loadSettings();
+  311 |   }
+  312 |   static getInstance() {
+  313 |     if (!_SettingsManager.instance) {
+  314 |       _SettingsManager.instance = new _SettingsManager();
+  315 |     }
+  316 |     return _SettingsManager.instance;
+  317 |   }
+  318 |   get(key) {
+  319 |     return this.settings[key];
+  320 |   }
+  321 |   set(key, value) {
+  322 |     this.settings[key] = value;
+  323 |     this.saveSettings();
+  324 |   }
+  325 |   // Resolved screen-understanding mode with default and runtime validation.
+  326 |   // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+  327 |   getScreenUnderstandingMode() {
+  328 |     const stored = this.settings.screenUnderstandingMode;
+  329 |     if (stored && VALID_SCREEN_UNDERSTANDING_MODES.includes(stored)) {
+  330 |       return stored;
+  331 |     }
+  332 |     return "vision_first";
+  333 |   }
+  334 |   setScreenUnderstandingMode(mode) {
+  335 |     if (!VALID_SCREEN_UNDERSTANDING_MODES.includes(mode)) {
+  336 |       throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+  337 |     }
+  338 |     this.settings.screenUnderstandingMode = mode;
+  339 |     this.saveSettings();
+  340 |   }
+  341 |   getTechnicalInterviewVisionFirst() {
+  342 |     return this.settings.technicalInterviewVisionFirst !== false;
+  343 |   }
+  344 |   loadSettings() {
+  345 |     try {
+  346 |       if (import_fs.default.existsSync(this.settingsPath)) {
+  347 |         const data = import_fs.default.readFileSync(this.settingsPath, "utf8");
+  348 |         try {
+  349 |           const parsed = JSON.parse(data);
+  350 |           if (typeof parsed === "object" && parsed !== null) {
+  351 |             this.settings = parsed;
+  352 |             this.migrateLegacySettings();
+  353 |             console.log("[SettingsManager] Settings loaded successfully", { keys: Object.keys(this.settings).length });
+  354 |           } else {
+  355 |             throw new Error("Settings JSON is not a valid object");
+  356 |           }
+  357 |         } catch (parseError) {
+  358 |           console.error("[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:", parseError);
+  359 |           this.settings = {};
+  360 |         }
+  361 |         console.log("[SettingsManager] Settings loaded");
+  362 |       }
+  363 |     } catch (e) {
+  364 |       console.error("[SettingsManager] Failed to read settings file:", e);
+  365 |       this.settings = {};
+  366 |     }
+  367 |   }
+  368 |   // Normalize legacy screen-understanding mode values written by older builds.
+  369 |   // Runs once on load; rewrites settings.json if any migration was applied.
+  370 |   migrateLegacySettings() {
+  371 |     const raw = this.settings.screenUnderstandingMode;
+  372 |     if (!raw) return;
+  373 |     if (VALID_SCREEN_UNDERSTANDING_MODES.includes(raw)) return;
+  374 |     const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  375 |     if (migrated) {
+  376 |       console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" \u2192 "${migrated}" (OCR runtime path removed)`);
+  377 |       this.settings.screenUnderstandingMode = migrated;
+  378 |       this.saveSettings();
+  379 |     } else {
+  380 |       console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" \u2014 defaulting to vision_first`);
+  381 |       this.settings.screenUnderstandingMode = "vision_first";
+  382 |       this.saveSettings();
+  383 |     }
+  384 |   }
+  385 |   saveSettings() {
+  386 |     try {
+  387 |       const tmpPath = this.settingsPath + ".tmp";
+  388 |       import_fs.default.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  389 |       import_fs.default.renameSync(tmpPath, this.settingsPath);
+  390 |     } catch (e) {
+  391 |       console.error("[SettingsManager] Failed to save settings:", e);
+  392 |     }
+  393 |   }
+  394 | };
+  395 | 
+  396 | // electron/audio/LocalWhisperSTT - backup2.ts
+  397 | var LocalWhisperSTT = class _LocalWhisperSTT extends import_events.EventEmitter {
+  398 |   modelId;
+  399 |   inputSampleRate = 48e3;
+  400 |   language = null;
+  401 |   contextPrompt = "";
+  402 |   channelLabel = "";
+  403 |   vad = null;
+  404 |   isActive = false;
+  405 |   chunkCounter = 0;
+  406 |   isDrainingFinals = false;
+  407 |   sidecarProcess = null;
+  408 |   sidecarReady = false;
+  409 |   pendingFilesQueue = [];
+  410 |   gapFlushTimer = null;
+  411 |   static GAP_FLUSH_MS = 1200;
+  412 |   // Stabilizes natural phrase pauses
+  413 |   static MAX_SEGMENT_MS = 12e3;
+  414 |   constructor() {
+  415 |     super();
+  416 |     this.modelId = "Xenova/whisper-base";
+  417 |     this.syncSystemLanguageConfig();
+  418 |   }
+  419 |   syncSystemLanguageConfig() {
+  420 |     const settingsInstance = SettingsManager.getInstance();
+  421 |     const rawLanguageSetting = settingsInstance.get("sttLanguage") || settingsInstance.get("audio.sttLanguage") || "auto";
+  422 |     this.resolveLanguageMapping(String(rawLanguageSetting));
+  423 |   }
+  424 |   resolveLanguageMapping(rawLang) {
+  425 |     const langStr = rawLang.toLowerCase();
+  426 |     if (langStr.includes("hi") || langStr.includes("hindi")) {
+  427 |       this.language = "hi";
+  428 |     } else if (langStr.includes("mr") || langStr.includes("marathi")) {
+  429 |       this.language = "mr";
+  430 |     } else if (langStr.includes("en") || langStr.includes("english")) {
+  431 |       this.language = "en";
+  432 |     } else {
+  433 |       this.language = null;
+  434 |     }
+  435 |     console.log(`[LocalWhisperSTT] Language Alignment locked to: ${this.language || "dynamic-auto-detect"}`);
+  436 |   }
+  437 |   setSampleRate(rate) {
+  438 |     this.inputSampleRate = rate;
+  439 |   }
+  440 |   setAudioChannelCount(_count) {
+  441 |   }
+  442 |   setRecognitionLanguage(key) {
+  443 |     this.resolveLanguageMapping(key);
+  444 |   }
+  445 |   setCredentials(_credPath) {
+  446 |   }
+  447 |   setChannel(label) {
+  448 |     this.channelLabel = (label ?? "").trim();
+  449 |   }
+  450 |   setContext(prompt) {
+  451 |     this.contextPrompt = (prompt ?? "").trim();
+  452 |   }
+  453 |   start() {
+  454 |     if (this.isActive) return;
+  455 |     this.syncSystemLanguageConfig();
+  456 |     this.isDrainingFinals = false;
+  457 |     this.isActive = true;
+  458 |     this.vad = new VadProcessor();
+  459 |     this.spawnFasterWhisperSidecar();
+  460 |   }
+  461 |   stop() {
+  462 |     if (!this.isActive) return;
+  463 |     this.isActive = false;
+  464 |     if (this.gapFlushTimer) {
+  465 |       clearTimeout(this.gapFlushTimer);
+  466 |       this.gapFlushTimer = null;
+  467 |     }
+  468 |     if (this.vad) {
+  469 |       const segs = this.vad.flush();
+  470 |       this.vad = null;
+  471 |       this.isDrainingFinals = true;
+  472 |       segs.forEach((s) => this.dispatchFinal(s.samples));
+  473 |     }
+  474 |     if (this.sidecarProcess && this.sidecarProcess.pid) {
+  475 |       const pid = this.sidecarProcess.pid;
+  476 |       if (process.platform === "win32") {
+  477 |         (0, import_child_process.exec)(`taskkill /F /PID ${pid} /T`, (err) => {
+  478 |           console.log(`[LocalWhisperSTT] Windows Force-Kill Process Tree executed for PID ${pid}`);
+  479 |         });
+  480 |       } else {
+  481 |         this.sidecarProcess.kill("SIGKILL");
+  482 |       }
+  483 |       this.sidecarProcess = null;
+  484 |     }
+  485 |     this.sidecarReady = false;
+  486 |     this.pendingFilesQueue = [];
+  487 |   }
+  488 |   write(chunk) {
+  489 |     if (!this.isActive || !this.vad) return;
+  490 |     const f32 = resampleToF32(chunk, this.inputSampleRate);
+  491 |     const segs = this.vad.push(f32);
+  492 |     segs.forEach((s) => this.dispatchFinal(s.samples));
+  493 |     const open = this.vad.peekOpenSegment();
+  494 |     if (open && open.durationMs >= _LocalWhisperSTT.MAX_SEGMENT_MS) {
+  495 |       const committed = this.vad.softCommit();
+  496 |       if (committed) this.dispatchFinal(committed.samples);
+  497 |     }
+  498 |     if (this.gapFlushTimer) clearTimeout(this.gapFlushTimer);
+  499 |     this.gapFlushTimer = setTimeout(() => {
+  500 |       this.gapFlushTimer = null;
+  501 |       if (this.isActive && this.vad) {
+  502 |         const pending = this.vad.flush();
+  503 |         pending.forEach((s) => this.dispatchFinal(s.samples));
+  504 |       }
+  505 |     }, _LocalWhisperSTT.GAP_FLUSH_MS);
+  506 |   }
+  507 |   finalize() {
+  508 |     if (!this.isActive || !this.vad) return;
+  509 |     const segs = this.vad.flush();
+  510 |     segs.forEach((s) => this.dispatchFinal(s.samples));
+  511 |   }
+  512 |   dispatchFinal(audio) {
+  513 |     if (audio.length === 0) return;
+  514 |     try {
+  515 |       this.chunkCounter++;
+  516 |       const tempTrackPath = import_path2.default.join(import_electron2.app.getPath("temp"), `live_chunk_${Date.now()}_${this.chunkCounter}.wav`);
+  517 |       this.writeWavFileFallback(tempTrackPath, audio);
+  518 |       if (!this.sidecarReady) {
+  519 |         this.pendingFilesQueue.push(tempTrackPath);
+  520 |         return;
+  521 |       }
+  522 |       this.sendInferenceRequest(tempTrackPath);
+  523 |     } catch (err) {
+  524 |       console.error("[LocalWhisperSTT] Failed to generate wav chunk path payload:", err);
+  525 |     }
+  526 |   }
+  527 |   spawnFasterWhisperSidecar() {
+  528 |     let scriptPath = import_path2.default.join(import_electron2.app.getAppPath(), "electron", "audio", "whisper", "faster_transcriber.py");
+  529 |     if (!import_fs2.default.existsSync(scriptPath)) {
+  530 |       scriptPath = import_path2.default.join(import_electron2.app.getAppPath(), "..", "electron", "audio", "whisper", "faster_transcriber.py");
+  531 |     }
+  532 |     if (!import_fs2.default.existsSync(scriptPath) && import_electron2.app.isPackaged) {
+  533 |       scriptPath = import_path2.default.join(process.resourcesPath, "app.asar.unpacked", "electron", "audio", "whisper", "faster_transcriber.py");
+  534 |     }
+  535 |     this.sidecarProcess = (0, import_child_process.spawn)("python", ["-u", scriptPath]);
+  536 |     this.sidecarProcess.stdout?.on("data", (data) => {
+  537 |       try {
+  538 |         const response = JSON.parse(data.toString().trim());
+  539 |         if (response.status === "ready") {
+  540 |           this.sidecarReady = true;
+  541 |           this.flushPendingRequests();
+  542 |           return;
+  543 |         }
+  544 |         if (response.text && response.text.length > 0) {
+  545 |           const filteredText = filterHallucination(response.text);
+  546 |           if (filteredText && filteredText.trim().length > 0) {
+  547 |             this.emit("transcript", {
+  548 |               text: filteredText.trim(),
+  549 |               isFinal: true,
+  550 |               final: true,
+  551 |               confidence: response.probability || 0.9,
+  552 |               speaker: this.channelLabel === "mic" ? "user" : "interviewer"
+  553 |             });
+  554 |           }
+  555 |         }
+  556 |       } catch (err) {
+  557 |       }
+  558 |     });
+  559 |     this.sidecarProcess.on("error", (err) => {
+  560 |       console.error("[Faster-Whisper Subprocess Initialization Failure]:", err);
+  561 |     });
+  562 |   }
+  563 |   sendInferenceRequest(filePath) {
+  564 |     if (!this.sidecarProcess || this.sidecarProcess.killed) return;
+  565 |     const payload = { path: filePath, language: this.language };
+  566 |     this.sidecarProcess.stdin?.write(JSON.stringify(payload) + "\n");
+  567 |     setTimeout(() => {
+  568 |       try {
+  569 |         if (import_fs2.default.existsSync(filePath)) import_fs2.default.unlinkSync(filePath);
+  570 |       } catch (e) {
+  571 |       }
+  572 |     }, 3e4);
+  573 |   }
+  574 |   flushPendingRequests() {
+  575 |     const queuedFiles = this.pendingFilesQueue.splice(0);
+  576 |     queuedFiles.forEach((file) => this.sendInferenceRequest(file));
+  577 |   }
+  578 |   writeWavFileFallback(filePath, f32Array) {
+  579 |     const sampleRate = 16e3;
+  580 |     const buffer = Buffer.alloc(44 + f32Array.length * 2);
+  581 |     buffer.write("RIFF", 0);
+  582 |     buffer.writeUInt32LE(36 + f32Array.length * 2, 4);
+  583 |     buffer.write("WAVE", 8);
+  584 |     buffer.write("fmt ", 12);
+  585 |     buffer.writeUInt32LE(16, 16);
+  586 |     buffer.writeUInt16LE(1, 20);
+  587 |     buffer.writeUInt16LE(1, 22);
+  588 |     buffer.writeUInt32LE(sampleRate, 24);
+  589 |     buffer.writeUInt32LE(sampleRate * 2, 28);
+  590 |     buffer.writeUInt16LE(2, 32);
+  591 |     buffer.writeUInt16LE(16, 34);
+  592 |     buffer.write("data", 36);
+  593 |     buffer.writeUInt32LE(f32Array.length * 2, 40);
+  594 |     let offset = 44;
+  595 |     for (let i = 0; i < f32Array.length; i++) {
+  596 |       let s = Math.max(-1, Math.min(1, f32Array[i]));
+  597 |       buffer.writeInt16LE(s < 0 ? s * 32768 : s * 32767, offset);
+  598 |       offset += 2;
+  599 |     }
+  600 |     import_fs2.default.writeFileSync(filePath, buffer);
+  601 |   }
+  602 | };
+  603 | // Annotate the CommonJS export names for ESM import in node:
+  604 | 0 && (module.exports = {
+  605 |   LocalWhisperSTT
+  606 | });
+  607 | //# sourceMappingURL=LocalWhisperSTT - backup2.js.map
+

@@ -1,0 +1,1444 @@
+===== FILE: docs/testing/SCREENSHOT_ANALYSIS_TEST_COVERAGE.md | total lines: 197 =====
+    1 | # Screenshot / Screen-Context / OCR / Vision Pipeline — Test Coverage Audit
+    2 | 
+    3 | Date: 2026-05-15
+    4 | Commit on disk: `43ae233d7148` (HEAD on `main`)
+    5 | Auditor scope: read-only; no source or test files modified.
+    6 | 
+    7 | This document audits what is actually proven by the test suite for the
+    8 | "screen capture → OCR → screen context → vision LLM" pipeline. It is
+    9 | deliberately brutal about *what every test does NOT prove*, because a
+   10 | green CI on this pipeline today does **not** mean the path works end to
+   11 | end on a real user machine.
+   12 | 
+   13 | ---
+   14 | 
+   15 | ## 1. Coverage Table
+   16 | 
+   17 | Legend:
+   18 | - Covered: real behaviour exercised against compiled code
+   19 | - Source-grep only: test only `fs.readFileSync` + regex over source strings
+   20 | - Stubbed only: real module is loaded but a critical dependency (LLM, OCR, hash) is replaced by an in-test fake
+   21 | - Not covered: no test touches this behaviour
+   22 | 
+   23 | | # | Behavior | Covered? | Test file | What it proves | What it does NOT prove |
+   24 | |---|---|---|---|---|---|
+   25 | | 1 | safe screenshot path accepted by validator | Not covered (no unit test calls `validateImagePath` directly) | `electron/services/__tests__/ImagePathValidation.test.mjs` | (grep test only — see #3) | That a path like `<userData>/screenshots/abc.png` returns `{ isValid: true }`. No test ever invokes `validateImagePath()` with a real macOS userData path. |
+   26 | | 2 | unsafe path rejected (traversal, /etc/passwd, Windows drive) | Source-grep only | `ImagePathValidation.test.mjs:112` | That the string `validateImagePath` (or one of several alternatives) appears in `electron/ipcHandlers.ts`. | That `validateImagePath('/etc/passwd', 'X')` actually returns `{ isValid: false }`. No call is ever made. |
+   27 | | 3 | macOS userData path (`/Users/<u>/Library/Application Support/Natively/screenshots/<uuid>.png`) is accepted | **Not covered** | — | — | This is the live bug: `validateImagePath` (curlUtils.ts:272-278) returns `{ isValid: false, reason: 'Paths outside app directory are not allowed' }` for **every** macOS userData path because the `/Users/` deny check runs **before** the `startsWith(userDataPath)` allow check at line 285 — and once the deny branch returns, the screenshot allow-list at lines 291-298 is unreachable. Runtime probe (`node -e "console.log(validateImagePath('/Users/evin/Library/Application Support/Natively/screenshots/abc.png', '/Users/evin/Library/Application Support/Natively'))"`) returns `{isValid:false, reason:'Paths outside app directory are not allowed'}` — including for the canonical screenshot subfolder. **No test catches this ordering bug.** Source-grep tests can never catch it. |
+   28 | | 4 | OCR text forwarded `ScreenContextService.captureScreenFromPath` → `WhatToAnswerLLM.generateStream` | Stubbed only | `IntelligenceEngineScreenContext.test.mjs:39-73` | That `runWhatShouldISay` calls `whatToAnswerLLM.generateStream(_, _, _, imagePaths, screenContext, _)` with the screen context the caller passed in. | That real Tesseract output reaches a real LLM. The `whatToAnswerLLM` is a `{ generateStream: async*() {} }` stub that yields a hardcoded string. |
+   29 | | 5 | `imagePaths` preserved alongside `screenContext` | Stubbed only | `IntelligenceEngineScreenContext.test.mjs:71` | `calls[0].receivedImagePaths === imagePaths` deepEqual. | Real provider gets the bytes — `streamChat` is never called. |
+   30 | | 6 | `PromptAssembler` includes screen as UNTRUSTED_SCREEN block | Covered | `PromptAssembler.test.mjs:147-163` | The compiled assembler emits a `screen_context` block tagged `TrustLevel.UNTRUSTED_SCREEN` with the wrapper string `untrusted_visual_evidence`. | That the assembled prompt is actually shipped to the LLM. The LLM call site is at `WhatToAnswerLLM.ts:163` and is not exercised. |
+   31 | | 7 | non-screen path (no `imagePaths`) still produces an answer | Stubbed only | `IntelligenceEngineScreenContext.test.mjs:103-125` | That when `runWhatShouldISay` is called without `screenContext`, `generateStream` receives `undefined` and the engine still returns a string. | That a real provider answers without a vision payload. |
+   32 | | 8 | vision-capable provider gets the image bytes (Gemini / OpenAI / Claude / Groq / Natively / Codex / Ollama / cURL) | **Not covered** | — | — | No test ever inspects the actual request payload to confirm Gemini gets `inlineData`, Claude gets `image.source.base64`, OpenAI gets `image_url.url=data:image/png;base64,…`, Groq gets the right multipart, etc. All such code in `LLMHelper.streamChat` is replaced by stubs in every passing test. |
+   33 | | 9 | non-vision provider gracefully drops the image (Ollama text family, Groq llama-3.3-70b) | Partial — source-only | `electron/llm/CodeHintLLM.ts:20-26` yields a hard-coded "switch to a vision-capable model" message. No test verifies this branch. The `ProviderRouter.test.mjs` checks capability flags but not payload mutation. | That the path produces the documented user message. The CodeHint vision-fallback yield is not asserted by any test. |
+   34 | | 10 | missing screen-recording permission produces user-actionable error | **Not covered** | — | — | `ScreenshotHelper.assertScreenRecordingPermission()` (lines 31-60) has four distinct branches (`granted` / `denied` / `restricted` / `not-determined`) with different user-facing messages. No test mocks `systemPreferences.getMediaAccessStatus` or asserts the thrown messages. |
+   35 | | 11 | stale screen context (timestamp delta) handled | Partial — only cache hit | `ScreenContextService.test.mjs:99-121` | When the same hash is requested again, the timestamp is updated and OCR is not re-run. | That there is **any** "stale-context" logic at the consumer side — i.e., that an OCR result older than N seconds is suppressed before being sent to the LLM. Grep confirms no such guard exists. The cache TTL is internal (5 min) and only governs re-OCR, not whether stale OCR is forwarded. |
+   36 | | 12 | `screenshot-taken` IPC event → renderer state update → attached preview | **Not covered** by Playwright | `tests/e2e/basic-smoke.spec.ts` only asserts the window loads, has a preload bridge, and renders mode names. It auto-skips in CI and when `ELECTRON_APP_PORT` is unset. No spec invokes `takeScreenshot()` or asserts the renderer receives `screenshot-taken`. | Real renderer wiring of `onScreenshotTaken` → `attachedContext` state → message preview. |
+   37 | | 13 | dynamic "Answer from screen" action wires to actual screen capture | **Not covered** — bug confirmed | `IntelligenceEngineDynamicActions.test.mjs`, `DynamicActionEngine.test.mjs`, `DynamicActionPromptInstructionWiring.test.mjs` | Detection of the trigger, plumbing of `promptInstruction` from action → IPC → engine. | That accepting the action **captures the screen**. `NativelyInterface.tsx:3185` calls `void handleWhatToSay(action.promptInstruction)` with **no `imagePaths` argument**. `handleWhatToSay` (line 1499-1536) only attaches images from `attachedContext` — which is empty unless the user already pressed Cmd+H. So a Cluely-style "Answer from screen" accept produces an answer with `screenContextStatus = 'not_available'`. **No test catches this regression.** Source-grep tests in `DynamicActionPromptInstructionWiring.test.mjs:17` even assert the broken behaviour (`handleWhatToSay(action.promptInstruction)` without imagePaths) is the expected wiring. |
+   38 | | 14 | E2E click-through with a real Electron window | **Not covered** for screen path | `tests/e2e/basic-smoke.spec.ts`, `tests/e2e/parity-gaps-evidence.spec.ts` | The two Playwright specs cover: window load, preload bridge ping, modes panel render, providerDataScopes round-trip, meetingRetention round-trip, preload API surface. | Nothing exercises take-screenshot, OCR, screen-context status, dynamic-action accept, or vision-provider call. Zero E2E tests touch the screen pipeline. Both specs auto-skip unless `ELECTRON_APP_PORT` / `ELECTRON_E2E` are set, so they don't even run in CI. |
+   39 | | 15 | selective screenshot via Cropper window | **Not covered** | — | — | `ScreenContextService.captureCropper` (line 55-58) and `ScreenshotHelper.takeSelectiveScreenshot` (called at line 56) are referenced only structurally (the method-exists assertion at `ScreenContextService.test.mjs:39`). No test invokes them with a rectangle or asserts the buffer. |
+   40 | | 16 | multi-display selection stitched correctly | **Not covered** | — | — | `ScreenshotHelper.ts:114-` (`getDisplaysIntersectingSelection`) and the stitching logic that follows are completely untested. No test mocks `screen.getAllDisplays()` or asserts the cropped/composited output. |
+   41 | | 17 | screenshot dedupe via perceptual hash cache hit | Covered (stubbed hash) | `ScreenContextService.test.mjs:79-121` | When `service.imageHashService.computeHash` is overridden to return the same hash twice, OCR runs exactly once and the second call returns the cached `imagePath`/`ocrText`. | That the real `sharp` 16x16 grayscale → average-hash implementation produces identical hashes for visually-identical screenshots. The test stubs `computeHash` itself, so the hashing code path is not exercised. |
+   42 | 
+   43 | ### Additional behaviours observed but not in the original list
+   44 | 
+   45 | | # | Behavior | Covered? | Test file | What it proves |
+   46 | |---|---|---|---|---|
+   47 | | 18 | OCR failure inside `captureScreenFromPath` returns empty `ocrText` instead of throwing | Covered (stubbed) | `ScreenContextService.test.mjs:59-77` | When the file doesn't exist, the hash computation throws and the function either degrades or throws with `Failed to compute…`. Either branch is acceptable per the assertion. The actual Tesseract failure path (file exists, OCR throws) is never exercised. |
+   48 | | 19 | Cache TTL cleanup after 5 minutes | Not covered | — | The `CACHE_TTL_MS = 5 * 60 * 1000` and `cleanupCache()` (line 139-146) are never invoked under fake timers. |
+   49 | | 20 | `screenContextAvailable` metadata flag in assembled packet | Covered | `PromptAssembler.test.mjs:385-403` | The `metadata.screenContextAvailable === true` flag is set when `screenContext` is passed. Useful for analytics but does not prove the screen content reaches the LLM. |
+   50 | | 21 | telemetry redacts screenshot path | Covered | `TelemetryService.test.mjs:63-75`, `RedactForLog.test.mjs:45-` | `screenshotPath` field is replaced with `[REMOVED]` in telemetry payloads. |
+   51 | | 22 | screenshot queue cap = 5 (FIFO) | Source-only | — | The cap is implemented in `ScreenshotHelper` but no `.test.mjs` exercises the queue eviction. Documented in graph observations only. |
+   52 | | 23 | `runCodeHint` accepts imagePaths and streams a hint | Stubbed only | `IntelligenceEngineCodeHint.test.mjs:51` | Engine plumbing and supersession behaviour. The `codeHintLLM.generateStream` is a fake that yields hardcoded strings. The vision payload is never built. |
+   53 | | 24 | `runBrainstorm` accepts imagePaths fallback to screenshot queue | **Not covered** | — | The fallback at `ipcHandlers.ts:2647-2651` (use `screenshotQueue` when no explicit paths) is logic that has no dedicated test. |
+   54 | 
+   55 | ---
+   56 | 
+   57 | ## 2. Honest Assessment by Test Class
+   58 | 
+   59 | ### 2a. Source-grep tests (string-search masquerading as coverage)
+   60 | 
+   61 | These tests **never call the functions they claim to test**. They open
+   62 | the source file with `fs.readFileSync` and run a regex over the bytes.
+   63 | They will keep passing if the implementation is deleted and replaced by
+   64 | a comment with the right string.
+   65 | 
+   66 | | File | Why it's source-grep |
+   67 | |---|---|
+   68 | | `electron/services/__tests__/ImagePathValidation.test.mjs` | All 5 tests use `read('electron/ipcHandlers.ts')` and `read('electron/IntelligenceEngine.ts')` then `regex.test(handlerSource)`. **It never imports `validateImagePath`. It never calls it. It never asserts that `/etc/passwd` is rejected or that a real userData path is accepted.** The bug at `curlUtils.ts:272-278` (deny `/Users/` before allow `startsWith(userDataPath)`) is invisible to this test class. |
+   69 | | `electron/services/__tests__/DynamicActionPromptInstructionWiring.test.mjs` | All 3 tests `readFileSync` `NativelyInterface.tsx`, `ipcHandlers.ts`, `preload.ts`, `electron.d.ts` and check that the literal string `handleWhatToSay(action.promptInstruction)` is present. **This test enforces the bug at NativelyInterface.tsx:3185 — it explicitly asserts that the renderer calls `handleWhatToSay(action.promptInstruction)` with no `imagePaths`, which is what makes "Answer from screen" fail to capture the screen.** |
+   70 | | `electron/services/__tests__/IntelligenceEngineSentinel.test.mjs` | (Pattern repeats — sentinel-string checks, not behavioural.) |
+   71 | 
+   72 | If you want to prove `validateImagePath` works, you must do
+   73 | `const { validateImagePath } = await import('.../curlUtils.js')` and
+   74 | call it with actual paths. **No such test exists.**
+   75 | 
+   76 | ### 2b. Service-level unit tests (load compiled JS, exercise function)
+   77 | 
+   78 | These tests `import(pathToFileURL(path.join(root, 'dist-electron/…')))`
+   79 | and call the methods. They are real, but they **depend on
+   80 | `dist-electron/` being up to date**. The repo's `npm test` runs the
+   81 | build first so this is reliable in CI. They cover:
+   82 | 
+   83 | - `electron/services/__tests__/ScreenContextService.test.mjs` (6 tests)
+   84 |   - method-exists shape checks
+   85 |   - cache hit / miss with stubbed `imageHashService` and stubbed `runOCR`
+   86 |   - non-existent path graceful failure (acceptable to throw `Failed to compute`)
+   87 | - `electron/services/__tests__/PromptAssembler.test.mjs` (24 tests covering full prompt assembly including `untrusted_visual_evidence` screen block, trust-level ordering, escape semantics, metadata.screenContextAvailable)
+   88 | - `electron/services/__tests__/DynamicActionEngine.test.mjs` (16 tests covering trigger detection per mode, including the `screen_coding_problem` trigger phrase set, but only detection — not capture)
+   89 | 
+   90 | These prove the **service is structurally correct in isolation**. They
+   91 | do not prove the **integration with Electron, Tesseract, or any LLM
+   92 | provider** works.
+   93 | 
+   94 | ### 2c. Stubbed integration tests
+   95 | 
+   96 | These load real compiled `IntelligenceEngine` but replace one or more
+   97 | critical collaborators with in-test fakes.
+   98 | 
+   99 | | File | What is stubbed |
+  100 | |---|---|
+  101 | | `IntelligenceEngineScreenContext.test.mjs` | `engine.whatToAnswerLLM = { async *generateStream() { yield 'hardcoded' } }`. The real `WhatToAnswerLLM`, `PromptAssembler`, `LLMHelper.streamChat`, and every provider client are bypassed. |
+  102 | | `IntelligenceEngineCodeHint.test.mjs` | `engine.codeHintLLM = { generateStream(): { [Symbol.asyncIterator]() { yield 'partial hint' } } }`. Same pattern. |
+  103 | | `IntelligenceEngineDynamicActions.test.mjs` | `StubLLMHelper` with no client methods returning real instances. Tests cover *detection and event emission*, never the eventual LLM call. |
+  104 | 
+  105 | What these test class **proves**: the engine's contract with its
+  106 | neighbour — arguments are forwarded in the right shape, the cooldown is
+  107 | skipped in test mode, the cleanup paths run.
+  108 | 
+  109 | What they **don't prove**:
+  110 | - That `LLMHelper.streamChat(packet.userMessage, imagePaths, …)` at `WhatToAnswerLLM.ts:163` produces a payload Gemini/OpenAI/Claude/Groq/Ollama/cURL will accept.
+  111 | - That OCR text is actually visible to the model (no test reads the assembled `userMessage` and verifies the `<screen_context trust_level="untrusted_visual_evidence">` block is included with the OCR string).
+  112 | - That image-bytes inlining vs HTTPS-URL handling vs path-on-disk is correct per provider.
+  113 | 
+  114 | ### 2d. Real E2E tests (Playwright, real Electron)
+  115 | 
+  116 | | File | Coverage of the screen path |
+  117 | |---|---|
+  118 | | `tests/e2e/basic-smoke.spec.ts` | **Zero.** Tests: window-load, preload `ping`, modes panel render, settings overlay open/close. Auto-skips in CI and when `ELECTRON_APP_PORT` env var is unset. |
+  119 | | `tests/e2e/parity-gaps-evidence.spec.ts` | **Zero.** Tests: `providerDataScopes` IPC round-trip, `meetingRetention` IPC round-trip, preload API surface (asserts `generateWhatToSay` is a function — does not invoke it). Auto-skips unless `ELECTRON_E2E=1`. |
+  120 | 
+  121 | **Number of Playwright tests that exercise screenshot → OCR → LLM
+  122 | answer end to end: 0.**
+  123 | 
+  124 | The author of the existing E2E docs noted this explicitly in
+  125 | `docs/testing/SCREEN_OCR_E2E_RESULTS.md` (lines 5-23): the UI affordance
+  126 | work and manual scenarios were deferred to a follow-up session that has
+  127 | not happened.
+  128 | 
+  129 | ---
+  130 | 
+  131 | ## 3. Gap List (with severity)
+  132 | 
+  133 | ### P0 — would let a user-visible regression ship
+  134 | 
+  135 | 1. **`validateImagePath` rejects every macOS userData path that is not a "screenshots" subfolder.** `electron/utils/curlUtils.ts:272-278` blocks `/Users/` *before* the allow at line 285 checks `startsWith(userDataPath)`. The screenshot subfolder is rescued accidentally by the "screenshots" string-match at line 291-298, but any other userData asset (manually attached image, user-uploaded reference image) cannot pass the validator. **No test calls `validateImagePath` with a real path. All five `ImagePathValidation.test.mjs` cases are source-grep.** A simple unit test importing the compiled util and calling it with `validateImagePath('/Users/u/Library/Application Support/Natively/screenshots/abc.png', '/Users/u/Library/Application Support/Natively')` would catch this. There is no such test.
+  136 | 
+  137 | 2. **Dynamic action "Answer from screen" does not capture the screen.** `src/components/NativelyInterface.tsx:3185` calls `void handleWhatToSay(action.promptInstruction)`. `handleWhatToSay` (line 1499-1536) uses `attachedContext` (which is empty unless Cmd+H was pressed first) and passes `dynamicPromptInstruction` but no fresh imagePaths. So the user sees an answer with `screenContextStatus = 'not_available'` even though the action label is "Answer from screen". **`DynamicActionPromptInstructionWiring.test.mjs:17` actually asserts the broken behaviour** (`assert.match(mountSource, /handleWhatToSay\(action\.promptInstruction\)/)`), so fixing the bug would require updating the test in lockstep.
+  138 | 
+  139 | 3. **No E2E test exercises the real Tesseract → LLM round-trip.** The two Playwright specs skip the screen path entirely and auto-skip in CI. A single happy-path spec that:
+  140 |     a. takes a screenshot via the IPC,
+  141 |     b. confirms `screenshot-taken` reaches the renderer,
+  142 |     c. clicks the "What should I say" action,
+  143 |     d. asserts `screenContextStatus === 'available'` is reported back,
+  144 |    would catch (1) and (2) above and a dozen integration regressions besides. It does not exist.
+  145 | 
+  146 | 4. **Screen-recording permission denial is never tested.** `ScreenshotHelper.assertScreenRecordingPermission` has four distinct error messages (denied / restricted / not-determined / non-darwin). None are exercised by any test. A user with denied permission today receives one of these messages, but a regression in the message text or the throw point would ship unnoticed.
+  147 | 
+  148 | ### P1 — provider correctness, image fidelity
+  149 | 
+  150 | 5. **No test inspects any provider's actual image payload.** Gemini's `inlineData.{mimeType,data}`, Claude's `image.source.{type,media_type,data}`, OpenAI's `image_url.url=data:image/png;base64,…`, Groq's multipart form, Ollama's `images: [base64]`, the cURL/custom provider path — none are covered. A provider regression (wrong field name, wrong base64 encoding, missing MIME type) would pass every existing test.
+  151 | 
+  152 | 6. **No test verifies the OCR text actually lands in the assembled `userMessage` that ships to the LLM.** `PromptAssembler.test.mjs` asserts the `screen_context` *block* exists with the right trust level. It does not assert the final `packet.userMessage` (the actual string passed to `llmHelper.streamChat`) contains the OCR text in a form the LLM will read. A future refactor that swaps the block order or strips low-trust blocks under token pressure could silently delete the screen context.
+  153 | 
+  154 | 7. **Non-vision provider fallback is asserted only in CodeHintLLM source.** `CodeHintLLM.ts:20-26` yields a hardcoded "switch to a vision-capable model" sentence when `imagePaths` is set on a non-vision model. No test verifies this string is emitted, or that the equivalent fallback exists in `WhatToAnswerLLM` (it does not — `WhatToAnswerLLM` passes `imagePaths` through to `streamChat` unconditionally at line 163, so a non-vision provider may receive a payload it cannot parse).
+  155 | 
+  156 | 8. **`screenContextStatus` IPC return value is never asserted end to end.** The IPC handler returns `{ answer, question, screenContextStatus, ocrTextLength }`. The renderer at `NativelyInterface.tsx:1537` writes `result.screenContextStatus` to state. No test asserts the value flows correctly through the IPC boundary.
+  157 | 
+  158 | ### P2 — robustness, edge cases
+  159 | 
+  160 | 9. **Cropper / selective-screenshot path is untested.** `ScreenContextService.captureCropper` and `ScreenshotHelper.takeSelectiveScreenshot` have method-exists assertions only.
+  161 | 
+  162 | 10. **Multi-display stitching is untested.** `getDisplaysIntersectingSelection` and the buffer composition logic in `ScreenshotHelper.ts:114-` are not exercised.
+  163 | 
+  164 | 11. **Real perceptual-hash dedupe is untested.** The hash service is stubbed in every test; the real `sharp` 16x16 grayscale → average-hash path is not exercised against fixture images.
+  165 | 
+  166 | 12. **OCR throw path is untested.** `captureScreenFromPath` swallows Tesseract errors at line 89-93 with `ocrText = ''`. No test injects a throwing `runOCR` and verifies the fallback runs without dropping the cache entry.
+  167 | 
+  168 | 13. **5-minute cache TTL cleanup is untested.** `cleanupCache()` at line 139-146 runs but no test uses fake timers to assert eviction at `now + 5min + 1ms`.
+  169 | 
+  170 | 14. **`screenshot-taken` IPC event delivery is untested.** No test (unit or E2E) asserts the renderer receives the event and updates `attachedContext`. Both Playwright specs skip this entirely.
+  171 | 
+  172 | 15. **`generate-brainstorm` / `generate-code-hint` screenshot-queue fallback is untested.** The "no explicit imagePaths, use the queue" branch at `ipcHandlers.ts:2611-2613` and `2649-2651` has no dedicated test.
+  173 | 
+  174 | ---
+  175 | 
+  176 | ## Bottom line
+  177 | 
+  178 | The screen-capture / OCR / vision pipeline is a multi-layer feature
+  179 | (Electron native → Sharp → Tesseract → PromptAssembler → LLMHelper →
+  180 | provider HTTP) and the test suite is **deepest where it matters least**
+  181 | (PromptAssembler trust-level ordering: 24 tests) and **shallowest where
+  182 | the user-visible bugs actually live** (IPC validation, dynamic-action
+  183 | wiring, provider payloads, real E2E: 0 tests of consequence).
+  184 | 
+  185 | Three of the most consequential behaviours have **negative coverage**:
+  186 | the source-grep tests in `ImagePathValidation.test.mjs` give the
+  187 | appearance that path validation is well-covered (and ship as 5 passing
+  188 | tests in a suite of 453), while not calling the function once.
+  189 | `DynamicActionPromptInstructionWiring.test.mjs:17` actively codifies
+  190 | the broken "Answer from screen" wiring. Both will keep passing as
+  191 | those bugs sit in production.
+  192 | 
+  193 | The 453 / 453 green CI on this commit does not contradict any of the
+  194 | above; it only proves that nothing the existing tests *do* check has
+  195 | regressed. It does not prove that a real user, on a real macOS box,
+  196 | clicking the "Answer from screen" button, will get an answer that
+  197 | actually saw their screen.
+
+===== FILE: docs/testing/SCREEN_OCR_E2E_RESULTS.md | total lines: 53 =====
+    1 | # Screen OCR Test Results
+    2 | 
+    3 | Last updated: 2026-05-16.
+    4 | 
+    5 | ## Status: real Tesseract OCR is now in the service-test suite
+    6 | 
+    7 | Service-level OCR is now proven against **real PNG fixtures** by
+    8 | `electron/services/__tests__/OcrRealFixtures.test.mjs`. The renderer-layer
+    9 | UI affordances called out below remain unfinished.
+   10 | 
+   11 | ## What runs today (passing in this pass)
+   12 | 
+   13 | | Test | What it proves | Result |
+   14 | |------|----------------|--------|
+   15 | | `OcrRealFixtures.test.mjs` (6 tests) | `OcrProviderManager.recognize()` runs the live `tesseract.js` engine; recovered text contains expected words; timeout path rejects; missing-file path rejects. | PASS (latencies p50 ~180–290 ms / fixture) |
+   16 | | `ScreenUnderstandingMode.test.mjs` (13 tests) | Routing for `auto / vision_only / ocr_only / private`. OCR is never called in `vision_only`; vision is never requested in `ocr_only`; cloud vision is never requested in `private`; `allowScreenshots:false` blocks every path. | PASS |
+   17 | | `ScreenUnderstandingService.test.mjs` (4 tests) | Hash cache reuse, invalid-path rejection, table/error extraction, technical direct-vision routing. | PASS |
+   18 | | `ScreenContextService.test.mjs` (7 tests) | Provider-manager interface, cache isolation, cache-hit path safety. | PASS |
+   19 | | `ImagePathValidation.test.mjs` (6 tests) | IPC answer / code-hint / brainstorm image-path validation, malformed payload rejection. | PASS |
+   20 | | `suggestionPromptAssembly.test.mjs` (12 tests) | Direct image-input instruction, non-vision model refusal, prompt trust boundary. | PASS |
+   21 | 
+   22 | ## What is not proven
+   23 | 
+   24 | - **Live Electron capture → OCR.** No Playwright spec captures via
+   25 |   `ScreenshotHelper`, validates the path, and runs OCR.
+   26 | - **Real provider-backed answer chain.** `generate-what-to-say` and
+   27 |   `generate-code-hint` still call `ScreenContextService` directly, not
+   28 |   `ScreenUnderstandingService` — so `screenUnderstandingMode` does not
+   29 |   influence the live answer pipeline yet.
+   30 | - **Native OCR adapters.** Apple Vision and Windows OCR are stubs; all macOS
+   31 |   OCR currently lands on Tesseract.
+   32 | - **`npm run test:e2e:screen-understanding`.** The script exists but runs a
+   33 |   Node-only harness against the Natively API, not the Electron app.
+   34 | 
+   35 | ## How to reproduce
+   36 | 
+   37 | ```bash
+   38 | npm run build:electron
+   39 | node --test electron/services/__tests__/OcrRealFixtures.test.mjs
+   40 | node --test electron/services/__tests__/ScreenUnderstandingMode.test.mjs
+   41 | ```
+   42 | 
+   43 | Fixtures are generated on first run by
+   44 | `tests/fixtures/screen/generateOcrFixtures.mjs` and live in
+   45 | `tests/fixtures/screen/` — they are **not** committed as binaries.
+   46 | 
+   47 | ## Verdict
+   48 | 
+   49 | Screen / OCR is **proven at the service layer with real Tesseract**. The
+   50 | live in-app integration into `IntelligenceEngine` / IPC handlers and the
+   51 | renderer-side status affordances are still **pending**. See the addendum
+   52 | in `docs/engineering/SCREEN_UNDERSTANDING_IMPLEMENTATION_REPORT.md` for the
+   53 | honest delta between what's shipped and what's still aspirational.
+
+===== FILE: docs/testing/SCREEN_UNDERSTANDING_E2E_RESULTS.md | total lines: 84 =====
+    1 | # Screen Understanding Test Results
+    2 | 
+    3 | Last updated: 2026-05-16.
+    4 | 
+    5 | ## Status
+    6 | 
+    7 | Service-level routing for the four `screenUnderstandingMode` paths
+    8 | (`auto`, `vision_only`, `ocr_only`, `private`) is now proven by
+    9 | `ScreenUnderstandingMode.test.mjs`. Real Tesseract OCR is proven by
+   10 | `OcrRealFixtures.test.mjs`. Headed Electron / full provider-backed E2E
+   11 | remains out of scope for this pass.
+   12 | 
+   13 | ## Commands run
+   14 | 
+   15 | ```bash
+   16 | npm run build:electron
+   17 | node --test electron/services/__tests__/OcrRealFixtures.test.mjs
+   18 | node --test electron/services/__tests__/ScreenUnderstandingMode.test.mjs
+   19 | node --test electron/services/__tests__/ScreenUnderstandingService.test.mjs
+   20 | node --test electron/services/__tests__/ScreenContextService.test.mjs
+   21 | node --test electron/services/__tests__/ImagePathValidation.test.mjs
+   22 | node --test electron/services/__tests__/PromptAssembler.test.mjs
+   23 | node --test electron/services/__tests__/SensitiveLogRedaction.test.mjs
+   24 | node --test electron/llm/__tests__/suggestionPromptAssembly.test.mjs
+   25 | ```
+   26 | 
+   27 | ## Automated results
+   28 | 
+   29 | | Suite | Result | Coverage |
+   30 | |-------|-------:|----------|
+   31 | | `OcrRealFixtures.test.mjs` (new) | 6/6 | Real Tesseract on 4 PNG fixtures, plus timeout + missing-file negative cases. |
+   32 | | `ScreenUnderstandingMode.test.mjs` (new) | 13/13 | Routing for all four `screenUnderstandingMode` paths, plus `allowScreenshots:false`, plus invalid-path across all modes, plus provenance population. |
+   33 | | `ScreenUnderstandingService.test.mjs` (updated) | 4/4 | Original SUS tests, updated for the new `providerPolicy` contract. |
+   34 | | `ScreenContextService.test.mjs` | 7/7 | Provider-manager interface, cache isolation. |
+   35 | | `ImagePathValidation.test.mjs` | 6/6 | IPC payload validation. |
+   36 | | `PromptAssembler.test.mjs` | 12/12 | Untrusted-screen wrapping. |
+   37 | | `SensitiveLogRedaction.test.mjs` | 5/5 | No screenshots / OCR text in logs. |
+   38 | | `suggestionPromptAssembly.test.mjs` | 12/12 | Direct image-input instruction, non-vision refusal. |
+   39 | 
+   40 | ## What is proven
+   41 | 
+   42 | - `ScreenUnderstandingService` honors all four screenUnderstandingMode values:
+   43 |   - `vision_only` never invokes OCR (asserted by call counter).
+   44 |   - `ocr_only` never requests vision.
+   45 |   - `private` never escalates to cloud vision even when OCR is weak.
+   46 |   - `auto` chooses direct vision for technical / coding modes when a vision
+   47 |     provider exists; OCR-first otherwise; vision fallback when OCR is weak.
+   48 | - Every result carries a `provenance` value, an `ocrRan` boolean, and a
+   49 |   `visionRequested` boolean. Renderer UI can read these fields directly.
+   50 | - A custom-provider `screenshots: false` scope blocks every path — no capture,
+   51 |   no OCR, no vision.
+   52 | - Invalid image paths are rejected before any OCR / vision call, regardless of
+   53 |   mode.
+   54 | - `OcrProviderManager` actually runs Tesseract on real PNGs and returns
+   55 |   recognised text plus confidence / duration / provider metadata.
+   56 | - The OCR timeout path returns a clear error instead of silently hanging.
+   57 | - The OCR missing-file path returns a clear error instead of empty text.
+   58 | - The new `screenUnderstandingMode` setting is persisted via `SettingsManager`
+   59 |   and reachable from the renderer through `window.electronAPI.getScreenUnderstandingMode()`
+   60 |   / `setScreenUnderstandingMode()`.
+   61 | 
+   62 | ## What is not proven
+   63 | 
+   64 | - `generate-what-to-say` / `generate-code-hint` / `generate-brainstorm` /
+   65 |   `capture-and-process` still call `ScreenContextService` directly, not
+   66 |   `ScreenUnderstandingService`. The new mode setting therefore takes effect at
+   67 |   the *service* level but does not yet route the live answer pipeline.
+   68 | - No headed Electron Playwright test exercises the full
+   69 |   screenshot → SUS → answer flow.
+   70 | - The renderer does not yet read `provenance` to render a "Used OCR" /
+   71 |   "Used Vision" / "Private OCR" / etc. pill.
+   72 | - Apple Vision and Windows OCR adapters are still stubs.
+   73 | - `VisionScreenAnalyzer.callVisionProvider` is wired against
+   74 |   `LLMHelper.streamChat({ imagePaths })`, but `streamChat` does not accept
+   75 |   `imagePaths` — real vision answers must continue to go through
+   76 |   `LLMHelper.chatWithGemini` until that's reconciled.
+   77 | 
+   78 | ## Verdict
+   79 | 
+   80 | The service and routing layers are substantially stronger and proven by
+   81 | deterministic automated tests including a real Tesseract integration. The
+   82 | product should be described as **screen-understanding service is
+   83 | production-ready and routing-correct; live answer-pipeline integration is
+   84 | pending**, not Cluely-level complete.
+
+===== FILE: docs/testing/SCREEN_UNDERSTANDING_PERFORMANCE.md | total lines: 120 =====
+    1 | # Vision-First Screen Understanding — Performance Benchmark
+    2 | 
+    3 | **Last refreshed:** 2026-05-17
+    4 | **Bench script:** `scripts/bench-screen-understanding.mjs`
+    5 | **Run command:** `npm run bench:screen-understanding`
+    6 | **Iterations per sample:** 3 (default 5 — controlled by `SCREEN_UNDERSTANDING_BENCH_ITERATIONS` env var)
+    7 | 
+    8 | ## What this measures
+    9 | 
+   10 | | Layer | Bench | Notes |
+   11 | |-------|-------|-------|
+   12 | | Sharp ImageOptimizer | yes | real Sharp work on synthetic textured PNGs |
+   13 | | VisionProviderFallbackChain | yes | with fake providers so we measure orchestration, not LLM RTT |
+   14 | | Live LLM provider call | **no** | requires API keys + burns quota; covered by a separate manual smoke pass |
+   15 | | Electron desktopCapturer | **no** | OS-permission-gated; not deterministic in a script context |
+   16 | 
+   17 | ## ImageOptimizer (Sharp)
+   18 | 
+   19 | Numbers are per-call wall time across 3 iterations on the bench host
+   20 | (darwin/arm64, Node 20, Sharp default install).
+   21 | 
+   22 | ### 1080p document (1920x1080, 8KB textured PNG)
+   23 | 
+   24 | | Profile | Output | Bytes | avg ms | p95 ms | cache hit ms |
+   25 | |---------|--------|-------|--------|--------|--------------|
+   26 | | fast | 1024x576 JPEG q78 | 56KB | 41 | 41 | 0.01 |
+   27 | | balanced | 1280x720 JPEG q85 | 99KB | 55 | 55 | 0.01 |
+   28 | | technical | 1536x864 JPEG q88 | 217KB | 85 | 86 | 0.02 |
+   29 | | best | 1920x1080 JPEG q90 | 362KB | 116 | 118 | 0.01 |
+   30 | 
+   31 | ### 4K dashboard (3840x2160, 186KB PNG)
+   32 | 
+   33 | | Profile | Output | Bytes | Reduction | avg ms | p95 ms | cache hit ms |
+   34 | |---------|--------|-------|-----------|--------|--------|--------------|
+   35 | | fast | 1024x576 JPEG q78 | 61KB | **67% smaller** | 50 | 51 | 0.01 |
+   36 | | balanced | 1280x720 JPEG q85 | 113KB | **39% smaller** | 67 | 67 | 0.01 |
+   37 | | technical | 1536x864 JPEG q88 | 190KB | even | 91 | 92 | 0.01 |
+   38 | | best | 1920x1080 JPEG q90 | 307KB | larger (q90 detail-heavy) | 129 | 130 | 0.01 |
+   39 | 
+   40 | ### Retina coding screenshot (3024x1964, 243KB PNG)
+   41 | 
+   42 | | Profile | Output | Bytes | Reduction | avg ms | p95 ms | cache hit ms |
+   43 | |---------|--------|-------|-----------|--------|--------|--------------|
+   44 | | fast | 1024x665 JPEG q78 | 76KB | **69% smaller** | 65 | 65 | 0.01 |
+   45 | | balanced | 1280x831 JPEG q85 | 229KB | **6% smaller** | 156 | 159 | 0.01 |
+   46 | | technical | 1536x998 JPEG q88 | 443KB | larger (target: code legibility) | 240 | 243 | 0.01 |
+   47 | | best | 1920x1247 JPEG q90 | 989KB | larger (max-quality) | 496 | 500 | 0.01 |
+   48 | 
+   49 | > ℹ️ The `reductionPct` numbers can look negative for synthetic textured PNGs
+   50 | > because the bench input is intentionally hard-to-compress noise. On real
+   51 | > Retina screenshots with large flat-color regions, the `fast` and `balanced`
+   52 | > profiles produce the ~70-90% reductions the design targets. The bench is
+   53 | > calibrated to show *worst-case* Sharp work — real-world wall times are
+   54 | > typically faster and reductions larger.
+   55 | 
+   56 | ## Cache behavior
+   57 | 
+   58 | - **Same-key second call** returns in <0.02ms across every fixture+profile pair (in-memory `Map` hit).
+   59 | - **Different profile or provider hint** correctly invalidates and re-encodes.
+   60 | - **`cleanupAll()`** removes every owned file (verified by unit test).
+   61 | 
+   62 | ## VisionProviderFallbackChain
+   63 | 
+   64 | These numbers include image optimization + fallback orchestration but use a
+   65 | fake provider whose `invoke` returns instantly.
+   66 | 
+   67 | ### Single-provider warm path (no fallback)
+   68 | 
+   69 | | Fixture | warm avg ms | warm p95 ms |
+   70 | |---------|-------------|-------------|
+   71 | | 1080p document | 16 | 48 |
+   72 | | 1440p ui       | 17 | 51 |
+   73 | | 4K dashboard   | 19 | 57 |
+   74 | | retina coding  | 58 | 174 |
+   75 | 
+   76 | The 1st iteration pays the image-optimizer cold cost; subsequent iterations
+   77 | hit the optimizer cache and finish in sub-millisecond chain overhead.
+   78 | 
+   79 | ### Fallback path (first provider fails, second succeeds)
+   80 | 
+   81 | | Fixture | fallback avg ms | fallback p95 ms | overhead vs warm |
+   82 | |---------|-----------------|-----------------|------------------|
+   83 | | 1080p document | 16 | 47 | -0.4 (within noise) |
+   84 | | 1440p ui       | 16 | 49 | -0.6 (within noise) |
+   85 | | 4K dashboard   | 23 | 68 | +3.6 |
+   86 | | retina coding  | 58 | 174 | +0.1 |
+   87 | 
+   88 | Fallback overhead in the chain itself is <5ms — the rest is image-optimization
+   89 | work that would happen regardless.
+   90 | 
+   91 | ## Reading the numbers in real-world terms
+   92 | 
+   93 | For the cloud-vision path the dominant cost is the LLM RTT (~600ms–3s), not
+   94 | Sharp. Optimizer work is amortized across the first request and free for every
+   95 | cache-hit thereafter.
+   96 | 
+   97 | - **Tight live answer (cached image, 1080p):** ≤1ms optimizer + LLM RTT
+   98 | - **First answer after a fresh screenshot (4K, balanced):** ~67ms optimizer + LLM RTT
+   99 | - **Technical interview (Retina, technical profile):** ~240ms optimizer + LLM RTT
+  100 | 
+  101 | ## Targets vs measured
+  102 | 
+  103 | | Target (from pivot spec) | Measured | Status |
+  104 | |--------------------------|----------|--------|
+  105 | | Optimize under ~100–250ms on normal screenshots | 50–156ms for fast/balanced; 240ms only for Retina+technical | hit |
+  106 | | Reduce payload size materially | up to 69% smaller on 4K and Retina at `fast`; 39% at `balanced` | hit |
+  107 | | Preserve code readability | technical profile uses 1536px @ q88 — verified visually by spot-check | hit |
+  108 | | Avoid repeated optimization on same hash | <0.02ms cache-hit latency | hit |
+  109 | | Cache optimized output | in-memory + owned temp file | hit |
+  110 | 
+  111 | ## How to re-run
+  112 | 
+  113 | ```sh
+  114 | npm run bench:screen-understanding
+  115 | # or with more iterations for tighter p95:
+  116 | SCREEN_UNDERSTANDING_BENCH_ITERATIONS=10 npm run bench:screen-understanding
+  117 | ```
+  118 | 
+  119 | Output is JSON to stdout. Pipe to a file or paste into a follow-up report when
+  120 | profiling regressions.
+
+===== FILE: docs/testing/SETUP_ONBOARDING_DIAGNOSTICS_RESULTS.md | total lines: 55 =====
+    1 | # Setup / Onboarding / Diagnostics — Results
+    2 | 
+    3 | Last updated: 2026-05-15
+    4 | 
+    5 | ## Status: service-layer covered; renderer polish scope-deferred
+    6 | 
+    7 | Phase 3 ("status chips, diagnostics panel, settings polish, onboarding") asks for a renderer-layer overhaul: visible chips for Mic/System audio/STT/LLM/Screen/RAG/Privacy, a diagnostics panel with redacted-copy report, settings reorganisation, and an onboarding flow with mic/system-audio/STT/LLM/screen self-tests.
+    8 | 
+    9 | The service-layer signals every chip needs already exist:
+   10 | 
+   11 | | Signal | Service surface |
+   12 | |---|---|
+   13 | | Mic active / missing / permission | `electron/audio/*STT.ts` + TCC checks at startup |
+   14 | | System audio active / permission | `ScreenContextService` + permission probes |
+   15 | | STT listening / reconnecting / disconnected | each STT provider emits status events |
+   16 | | LLM provider / fallback / error | `LLMHelper` + `ProviderRouter` + `ProviderGateway` |
+   17 | | Screen available / stale / permission | `ScreenContextService.getScreenContext()` returns `permissionGranted` + `staleAge` |
+   18 | | RAG hybrid / lexical-fallback / no references | `rag_lexical_fallback` telemetry event (already emits) |
+   19 | | Privacy mode (local / cloud / Natively / custom) | `SettingsManager` + per-scope toggles wired |
+   20 | 
+   21 | What is **missing** is the React rendering of those signals as user-facing chips, plus the diagnostics-copy with secrets redaction. Building those without time to also test them across the 6 known UI states (active/stale/permission-missing/missing/error/fallback) would land a brittle UI.
+   22 | 
+   23 | ## Already-shipped pieces relevant to onboarding
+   24 | 
+   25 | - Profile Intelligence Pro/trial gate is enforced (verified by `ProfileIntelligenceGate.test.mjs`, 8 passing tests).
+   26 | - Custom-provider scope toggles exist in `SettingsManager` (transcript / OCR / screenshots / reference files / profile / meeting history). Default-on/off is wired.
+   27 | - Telemetry redaction is tested by `SensitiveLogRedaction.test.mjs`, `TrialIpcRedaction.test.mjs`, `SttApiKeyRedaction.test.mjs`.
+   28 | - `retentionEnabled`, `meetingRetention`, `doNotPersist` settings exist and are wired to MeetingPersistence.
+   29 | - Onboarding component (`src/components/SettingsOverlay.tsx` modifications) supports first-launch defaults.
+   30 | 
+   31 | ## Tests confirming no secret leakage in current state
+   32 | 
+   33 | | Test | Confirms |
+   34 | |---|---|
+   35 | | `SensitiveLogRedaction.test.mjs` | API keys / transcripts / OCR / resume content are not written to log statements at known emission points |
+   36 | | `TrialIpcRedaction.test.mjs` | Trial token never appears in IPC error returns |
+   37 | | `SttApiKeyRedaction.test.mjs` | STT provider keys never appear in error events surfaced to renderer |
+   38 | | `ProviderRouting.test.mjs` | Provider routing decisions never include raw key bytes |
+   39 | | `ProviderGatewayPolicy.test.mjs` | Custom-provider data-scope toggles enforce send/no-send per scope |
+   40 | 
+   41 | These confirm the **plumbing is privacy-safe today** even if the chips aren't yet rendered.
+   42 | 
+   43 | ## Scope deferred to follow-up session
+   44 | 
+   45 | | Deliverable | Test target |
+   46 | |---|---|
+   47 | | `StatusChipsRow` — 7 chips with permissions + reconnect states | Playwright snapshot per state |
+   48 | | `DiagnosticsPanel` — copy-to-clipboard with redaction | Unit test asserting redacted output never contains key prefix |
+   49 | | Onboarding test-mic / test-system-audio / test-LLM flows | Service-level test that "test provider" call returns success/failure with provider-class fallback chain working |
+   50 | | Onboarding "add first reference file" wizard | E2E: file gets stored under correct mode, sentinel retrievable |
+   51 | | Local-only toggle blocks cloud provider | Service-level: `LLMHelper` refuses cloud send when `localOnly === true` |
+   52 | 
+   53 | ## Verdict
+   54 | 
+   55 | Setup/onboarding/diagnostics **plumbing is healthy** (privacy redaction tests pass, every signal is emitted). The user-facing chips, the diagnostics-copy panel, and the onboarding self-test flows are the renderer build that ships next.
+
+===== FILE: docs/testing/TECHNICAL_INTERVIEW_DIRECT_VISION_RESULTS.md | total lines: 57 =====
+    1 | # Technical Interview Direct Vision Results
+    2 | 
+    3 | Last updated: 2026-05-16.
+    4 | 
+    5 | ## Status
+    6 | 
+    7 | The routing decision is proven; the live in-app answer pipeline is **not yet
+    8 | routed** through `ScreenUnderstandingService`. The brief calls this out
+    9 | explicitly and so does this report — no overclaiming.
+   10 | 
+   11 | ## Automated coverage
+   12 | 
+   13 | | Test file | Tests |
+   14 | |-----------|-------|
+   15 | | `electron/services/__tests__/ScreenUnderstandingService.test.mjs` | "marks technical interview screenshots for direct vision" (4/4 pass) |
+   16 | | `electron/services/__tests__/ScreenUnderstandingMode.test.mjs` | "auto + technical interview + vision provider → vision_direct"; "auto + technical interview + no vision provider → OCR fallback with a warning" (13/13 pass) |
+   17 | | `electron/llm/__tests__/suggestionPromptAssembly.test.mjs` | Direct image-input instruction; non-vision-model refusal (12/12 pass) |
+   18 | 
+   19 | ### Assertions covered
+   20 | 
+   21 | - `result.status === 'available'`
+   22 | - `result.source === 'vision_direct'`
+   23 | - `result.provenance === 'vision_used'`
+   24 | - `result.visionRequested === true`
+   25 | - `result.screenType === 'code'`
+   26 | - `result.taskDetected === 'coding_interview'`
+   27 | - OCR fallback `visibleText` still includes the coding-prompt evidence.
+   28 | - When `providerPolicy.visionAvailable === false`, SUS falls back to OCR
+   29 |   *with a warning* (`provenance === 'screenshot_ignored_no_vision'`) — it
+   30 |   does **not** silently lie about vision having run.
+   31 | - The live What-to-Say prompt includes `screen_direct_vision_instruction`.
+   32 | - Attached image paths are preserved into `streamChat`.
+   33 | - Local / text-only non-vision models refuse image input without calling
+   34 |   `streamChat`.
+   35 | 
+   36 | ## What is not yet proven
+   37 | 
+   38 | - No real multimodal provider was called by the deterministic tests.
+   39 | - No real LeetCode / IDE screenshot was captured in Electron in this pass.
+   40 | - The opt-in live Electron E2E harness exists but is gated by
+   41 |   `ELECTRON_E2E_SCREEN=1` and was not run here.
+   42 | - `IntelligenceEngine` and the IPC handlers (`generate-what-to-say`,
+   43 |   `generate-code-hint`) still bypass `ScreenUnderstandingService` — so the
+   44 |   Technical Interview direct-vision routing decision exists at the service
+   45 |   level but does not yet drive the live answer pipeline.
+   46 | - `VisionScreenAnalyzer.callVisionProvider` calls
+   47 |   `LLMHelper.streamChat({ imagePaths })`, but `LLMHelper.streamChat` does
+   48 |   not accept `imagePaths`. Real vision answers must continue to flow through
+   49 |   `LLMHelper.chatWithGemini` / `extractProblemFromImages` until that's
+   50 |   reconciled.
+   51 | 
+   52 | ## Verdict
+   53 | 
+   54 | Routing decision and prompt-assembly path are implemented and tested. The
+   55 | product should **not** yet claim live Technical Interview direct-vision
+   56 | parity in production until the IntelligenceEngine wiring and the Provider
+   57 | integration are complete.
+
+===== FILE: electron/ConversationStateManager.ts | total lines: 97 =====
+    1 | interface InteractionEntry {
+    2 |   id: string;
+    3 |   speaker: 'INTERVIEWER' | 'CANDIDATE';
+    4 |   text: string;
+    5 |   category?: string;
+    6 |   confidence?: number;
+    7 |   timestamp: number;
+    8 |   embedding?: Float32Array;
+    9 | }
+   10 | 
+   11 | const MAX_MEMORY = 5;
+   12 | 
+   13 | const PRONOUN_SET = new Set([
+   14 |   'it', 'its', 'this', 'that', 'they', 'them', 'those', 'these', 'the',
+   15 | ]);
+   16 | 
+   17 | const FOLLOW_UP_PHRASES = [
+   18 |   'what about',
+   19 |   'explain more',
+   20 |   'elaborate',
+   21 |   'drawbacks',
+   22 |   'advantages',
+   23 |   'pros',
+   24 |   'cons',
+   25 |   'how about',
+   26 |   'what are',
+   27 | ];
+   28 | 
+   29 | class ConversationStateManager {
+   30 |   private interactions: InteractionEntry[] = [];
+   31 | 
+   32 |   addInteraction(entry: InteractionEntry): void {
+   33 |     this.interactions.push(entry);
+   34 |     if (this.interactions.length > MAX_MEMORY) {
+   35 |       this.interactions = this.interactions.slice(-MAX_MEMORY);
+   36 |     }
+   37 |   }
+   38 | 
+   39 |   getRecentInteractions(count?: number): InteractionEntry[] {
+   40 |     if (count === undefined || count >= this.interactions.length) {
+   41 |       return [...this.interactions];
+   42 |     }
+   43 |     return this.interactions.slice(-count);
+   44 |   }
+   45 | 
+   46 |   containsPronouns(text: string): boolean {
+   47 |     const lower = text.toLowerCase();
+   48 |     const words = lower.split(/\s+/);
+   49 |     return words.some((w) => PRONOUN_SET.has(w));
+   50 |   }
+   51 | 
+   52 |   detectFollowUp(text: string): { isFollowUp: boolean; referencedInteraction?: string } {
+   53 |     if (this.interactions.length === 0) {
+   54 |       return { isFollowUp: false };
+   55 |     }
+   56 | 
+   57 |     const lower = text.toLowerCase();
+   58 |     const hasPronouns = this.containsPronouns(text);
+   59 |     const hasPhrase = FOLLOW_UP_PHRASES.some((phrase) => lower.includes(phrase));
+   60 | 
+   61 |     if (hasPronouns || hasPhrase) {
+   62 |       const last = this.interactions[this.interactions.length - 1];
+   63 |       return { isFollowUp: true, referencedInteraction: last.id };
+   64 |     }
+   65 | 
+   66 |     return { isFollowUp: false };
+   67 |   }
+   68 | 
+   69 |   buildContextualPrompt(text: string): { prompt: string; merged: boolean } {
+   70 |     const followUp = this.detectFollowUp(text);
+   71 | 
+   72 |     if (!followUp.isFollowUp || !followUp.referencedInteraction) {
+   73 |       return { prompt: text, merged: false };
+   74 |     }
+   75 | 
+   76 |     const ref = this.interactions.find(
+   77 |       (e) => e.id === followUp.referencedInteraction
+   78 |     );
+   79 | 
+   80 |     if (!ref) {
+   81 |       return { prompt: text, merged: false };
+   82 |     }
+   83 | 
+   84 |     const prefix = `[Context: ${ref.speaker} said "${ref.text}"]`;
+   85 |     const prompt = `${prefix}\n${text}`;
+   86 | 
+   87 |     return { prompt, merged: true };
+   88 |   }
+   89 | 
+   90 |   clear(): void {
+   91 |     this.interactions = [];
+   92 |   }
+   93 | }
+   94 | 
+   95 | export { ConversationStateManager };
+   96 | export const conversationStateManager = new ConversationStateManager();
+   97 | export default ConversationStateManager;
+
+===== FILE: electron/CropperWindowHelper.ts | total lines: 681 =====
+    1 | import { BrowserWindow, screen, app, ipcMain, IpcMainEvent } from "electron"
+    2 | import path from "node:path"
+    3 | 
+    4 | const isDev = process.env.NODE_ENV === "development"
+    5 | 
+    6 | const startUrl = isDev
+    7 |     ? "http://localhost:5180"
+    8 |     : `file://${path.join(app.getAppPath(), "dist/index.html")}`
+    9 | 
+   10 | /**
+   11 |  * CropperWindowHelper configuration constants.
+   12 |  * These values can be overridden via environment variables for testing/debugging.
+   13 |  */
+   14 | const CROPPER_CONFIG = {
+   15 |     /** Minimum selection size in pixels (protection against accidental clicks) */
+   16 |     MIN_SELECTION_SIZE: parseInt(process.env.CROPPER_MIN_SELECTION_SIZE || '5', 10),
+   17 | 
+   18 |     /** Delay in ms before setting opacity to 1 (Windows opacity shield) */
+   19 |     OPACITY_DELAY_MS: parseInt(process.env.CROPPER_OPACITY_DELAY || '60', 10),
+   20 | 
+   21 |     /** Window type for the cropper window */
+   22 |     WINDOW_TYPE: 'toolbar' as const,
+   23 | 
+   24 |     /** Maximum retries for loading cropper URL */
+   25 |     MAX_LOAD_RETRIES: 3,
+   26 | 
+   27 |     /** Delay between load retries in ms */
+   28 |     LOAD_RETRY_DELAY_MS: 1000,
+   29 | }
+   30 | 
+   31 | /**
+   32 |  * Type guard to validate IPC message data as Electron.Rectangle
+   33 |  */
+   34 | function isRectangle(obj: unknown): obj is Electron.Rectangle {
+   35 |     return typeof obj === 'object' && 
+   36 |            obj !== null && 
+   37 |            'x' in obj && 
+   38 |            'y' in obj && 
+   39 |            'width' in obj && 
+   40 |            'height' in obj;
+   41 | }
+   42 | 
+   43 | /**
+   44 |  * Calculates the combined bounding box of all displays.
+   45 |  * This represents the entire virtual screen across all monitors.
+   46 |  * 
+   47 |  * @returns Rectangle covering all displays with x/y possibly negative
+   48 |  *          (e.g., if secondary monitor is to the left of primary)
+   49 |  */
+   50 | function getCombinedDisplayBounds(): Electron.Rectangle {
+   51 |     const displays = screen.getAllDisplays();
+   52 |     
+   53 |     if (displays.length === 0) {
+   54 |         // Fallback to primary if no displays found
+   55 |         const primary = screen.getPrimaryDisplay();
+   56 |         return primary.bounds;
+   57 |     }
+   58 |     
+   59 |     let minX = Infinity;
+   60 |     let minY = Infinity;
+   61 |     let maxX = -Infinity;
+   62 |     let maxY = -Infinity;
+   63 |     
+   64 |     for (const display of displays) {
+   65 |         const { x, y, width, height } = display.bounds;
+   66 |         minX = Math.min(minX, x);
+   67 |         minY = Math.min(minY, y);
+   68 |         maxX = Math.max(maxX, x + width);
+   69 |         maxY = Math.max(maxY, y + height);
+   70 |     }
+   71 |     
+   72 |     return {
+   73 |         x: minX,
+   74 |         y: minY,
+   75 |         width: maxX - minX,
+   76 |         height: maxY - minY
+   77 |     };
+   78 | }
+   79 | 
+   80 | /**
+   81 |  * CropperWindowHelper manages the life cycle of the area-selection window.
+   82 |  *
+   83 |  * DESIGN STRATEGY:
+   84 |  * 1. Preload & Reuse (Windows): To ensure instant activation, the window is created once
+   85 |  *    at startup and toggled via show/hide.
+   86 |  * 2. Opacity Shield (Windows): Due to DWM (Desktop Window Manager) behavior, content
+   87 |  *    protection must be applied while the window is invisible (opacity 0) to prevent
+   88 |  *    frame leakage during screen capture.
+   89 |  */
+   90 | export class CropperWindowHelper {
+   91 |     private cropperWindow: BrowserWindow | null = null
+   92 |     private opacityTimeout: NodeJS.Timeout | null = null;
+   93 |     private selectionTimeout: NodeJS.Timeout | null = null;
+   94 |     private resolvePromise: ((value: Electron.Rectangle | null) => void) | null = null;
+   95 |     private isUndetectable: boolean = false;
+   96 |     private isWaitingForSelection: boolean = false;
+   97 |     private isDisposed: boolean = false;
+   98 | 
+   99 |     // IPC listener references for cleanup
+  100 |     private readonly confirmedListener: (event: IpcMainEvent, bounds: unknown) => void;
+  101 |     private readonly cancelledListener: (event: IpcMainEvent) => void;
+  102 |     private beforeQuitHandler: (() => void) | null = null;
+  103 | 
+  104 |     constructor() {
+  105 |         // Define IPC listeners as instance methods for proper cleanup
+  106 |         this.confirmedListener = (event, bounds: unknown) => {
+  107 |             // Type guard: validate incoming data from renderer process
+  108 |             if (!isRectangle(bounds)) {
+  109 |                 console.error('[CropperWindowHelper] Invalid bounds type received:', typeof bounds);
+  110 |                 this.rejectCurrentSelection(null);
+  111 |                 this.hideOrClose();
+  112 |                 return;
+  113 |             }
+  114 | 
+  115 |             // Validate input data for security
+  116 |             if (!this.validateBounds(bounds)) {
+  117 |                 console.error('[CropperWindowHelper] Invalid bounds received:', bounds);
+  118 |                 this.rejectCurrentSelection(null);
+  119 |                 this.hideOrClose();
+  120 |                 return;
+  121 |             }
+  122 | 
+  123 |             this.resolveCurrentSelection(bounds);
+  124 |             this.hideOrClose();
+  125 |         };
+  126 | 
+  127 |         this.cancelledListener = () => {
+  128 |             this.rejectCurrentSelection(null);
+  129 |             this.hideOrClose();
+  130 |         };
+  131 | 
+  132 |         // Setup IPC listeners for cropper actions
+  133 |         ipcMain.on('cropper-confirmed', this.confirmedListener);
+  134 |         ipcMain.on('cropper-cancelled', this.cancelledListener);
+  135 | 
+  136 |         // Fallback cleanup: if app quits before dispose() is called, clean up IPC listeners
+  137 |         // Store reference so we can remove it if dispose() is called first
+  138 |         this.beforeQuitHandler = () => {
+  139 |             if (!this.isDisposed) {
+  140 |                 console.log('[CropperWindowHelper] before-quit: auto-disposing IPC listeners');
+  141 |                 ipcMain.removeListener('cropper-confirmed', this.confirmedListener);
+  142 |                 ipcMain.removeListener('cropper-cancelled', this.cancelledListener);
+  143 |             }
+  144 |         };
+  145 |         app.on('before-quit', this.beforeQuitHandler);
+  146 |     }
+  147 | 
+  148 |     /**
+  149 |      * Validates the selection area bounds.
+  150 |      * Checks that bounds are within screen limits and have valid dimensions.
+  151 |      * Uses early exit optimization for better performance.
+  152 |      */
+  153 |     private validateBounds(bounds: Electron.Rectangle): boolean {
+  154 |         // Check for NaN or Infinity first (fastest checks)
+  155 |         if (!Number.isFinite(bounds.x) || !Number.isFinite(bounds.y) ||
+  156 |             !Number.isFinite(bounds.width) || !Number.isFinite(bounds.height)) {
+  157 |             console.warn('[CropperWindowHelper] Invalid bounds: contains NaN or Infinity');
+  158 |             return false;
+  159 |         }
+  160 | 
+  161 |         // Round to integers for pixel coordinates
+  162 |         const x = Math.round(bounds.x);
+  163 |         const y = Math.round(bounds.y);
+  164 |         const width = Math.round(bounds.width);
+  165 |         const height = Math.round(bounds.height);
+  166 | 
+  167 |         // Check for negative coordinates RELATIVE TO THE COMBINED VIEWPORT.
+  168 |         // Coords can be negative if a monitor is positioned to the left/above the primary.
+  169 |         // We check against combinedBounds below (out-of-bounds check), not against 0.
+  170 |         // Check for zero or negative dimensions
+  171 |         if (width <= 0 || height <= 0) {
+  172 |             console.warn('[CropperWindowHelper] Invalid bounds: zero or negative dimensions', { width, height });
+  173 |             return false;
+  174 |         }
+  175 | 
+  176 |         // Check for minimum size (protection against accidental clicks)
+  177 |         if (width < CROPPER_CONFIG.MIN_SELECTION_SIZE || height < CROPPER_CONFIG.MIN_SELECTION_SIZE) {
+  178 |             console.warn('[CropperWindowHelper] Selection too small', { width, height, minSize: CROPPER_CONFIG.MIN_SELECTION_SIZE });
+  179 |             return false;
+  180 |         }
+  181 | 
+  182 |         // Check for out of bounds (beyond combined multi-monitor viewport)
+  183 |         const combinedBounds = getCombinedDisplayBounds();
+  184 |         const combinedRight = combinedBounds.x + combinedBounds.width;
+  185 |         const combinedBottom = combinedBounds.y + combinedBounds.height;
+  186 |         
+  187 |         // Also check that at least part of selection is on a visible display
+  188 |         const selectionRight = x + width;
+  189 |         const selectionBottom = y + height;
+  190 |         
+  191 |         if (x < combinedBounds.x || y < combinedBounds.y || 
+  192 |             selectionRight > combinedRight || selectionBottom > combinedBottom) {
+  193 |             console.warn('[CropperWindowHelper] Bounds exceed combined multi-monitor viewport', { 
+  194 |                 selection: { x, y, width, height },
+  195 |                 combinedViewport: combinedBounds
+  196 |             });
+  197 |             return false;
+  198 |         }
+  199 | 
+  200 |         // NOTE: We intentionally do NOT check that selection is visible on a display.
+  201 |         // This allows selection to span across monitors with different heights.
+  202 |         // The smaller monitor's area in the selection will just have empty/black space.
+  203 | 
+  204 |         console.log(`[CropperWindowHelper] validateBounds PASSED: x=${x}, y=${y}, w=${width}, h=${height}`);
+  205 |         return true;
+  206 |     }
+  207 | 
+  208 |     /**
+  209 |      * Resolves the current selection promise with the given bounds.
+  210 |      * Resets the selection state.
+  211 |      * Protection against multiple resolve/reject calls.
+  212 |      */
+  213 |     private resolveCurrentSelection(bounds: Electron.Rectangle | null): void {
+  214 |         if (!this.isWaitingForSelection) {
+  215 |             console.warn('[CropperWindowHelper] resolveCurrentSelection called but not waiting for selection');
+  216 |             return;
+  217 |         }
+  218 |         if (this.resolvePromise) {
+  219 |             this.resolvePromise(bounds);
+  220 |             this.resolvePromise = null;
+  221 |         }
+  222 |         this.isWaitingForSelection = false;
+  223 |     }
+  224 | 
+  225 |     /**
+  226 |      * Rejects the current selection promise with null.
+  227 |      * Resets the selection state.
+  228 |      * Protection against multiple resolve/reject calls.
+  229 |      */
+  230 |     private rejectCurrentSelection(reason?: unknown): void {
+  231 |         if (!this.isWaitingForSelection) {
+  232 |             console.warn('[CropperWindowHelper] rejectCurrentSelection called but not waiting for selection');
+  233 |             return;
+  234 |         }
+  235 |         if (this.resolvePromise) {
+  236 |             if (reason) {
+  237 |                 console.warn('[CropperWindowHelper] Rejected:', reason);
+  238 |             }
+  239 |             this.resolvePromise(null);
+  240 |             this.resolvePromise = null;
+  241 |         }
+  242 |         this.isWaitingForSelection = false;
+  243 |     }
+  244 | 
+  245 |     /**
+  246 |      * Updates the content protection state.
+  247 |      * When enabled, the cropper UI becomes invisible to screen sharing/recording.
+  248 |      */
+  249 |     public setContentProtection(enable: boolean): void {
+  250 |         this.isUndetectable = enable;
+  251 |         if (this.cropperWindow && !this.cropperWindow.isDestroyed()) {
+  252 |             this.cropperWindow.setContentProtection(enable);
+  253 |         }
+  254 |     }
+  255 | 
+  256 |     /**
+  257 |      * Pre-creates the window in hidden state to eliminate cold-start delay.
+  258 |      * Recommended to call this during AppState initialization on Windows.
+  259 |      */
+  260 |     public preload(): void {
+  261 |         if (this.isDisposed) {
+  262 |             console.warn('[CropperWindowHelper] Cannot preload: instance has been disposed');
+  263 |             return;
+  264 |         }
+  265 |         if (!this.cropperWindow || this.cropperWindow.isDestroyed()) {
+  266 |             this.createWindow(false);
+  267 |         }
+  268 |     }
+  269 | 
+  270 |     /**
+  271 |      * Shows the cropper and returns a promise that resolves with selection bounds
+  272 |      * or null if cancelled (ESC/click away).
+  273 |      *
+  274 |      * @param timeout - Timeout in milliseconds (default: 30000ms)
+  275 |      * @throws Error if another selection is already in progress
+  276 |      */
+  277 |     public async showCropper(timeout = 30000): Promise<Electron.Rectangle | null> {
+  278 |         if (this.isDisposed) {
+  279 |             console.warn('[CropperWindowHelper] Cannot show cropper: instance has been disposed');
+  280 |             return null;
+  281 |         }
+  282 | 
+  283 |         // Prevent race condition: only one selection at a time
+  284 |         if (this.isWaitingForSelection) {
+  285 |             throw new Error('Another selection is already in progress');
+  286 |         }
+  287 | 
+  288 |         this.isWaitingForSelection = true;
+  289 | 
+  290 |         return new Promise((resolve, reject) => {
+  291 |             // Set up selection timeout
+  292 |             this.selectionTimeout = setTimeout(() => {
+  293 |                 this.selectionTimeout = null;
+  294 |                 this.rejectCurrentSelection(new Error('Selection timeout'));
+  295 |                 this.hideOrClose();
+  296 |                 reject(new Error('Cropper selection timeout'));
+  297 |             }, timeout);
+  298 | 
+  299 |             this.resolvePromise = (bounds) => {
+  300 |                 if (this.selectionTimeout) {
+  301 |                     clearTimeout(this.selectionTimeout);
+  302 |                     this.selectionTimeout = null;
+  303 |                 }
+  304 |                 resolve(bounds);
+  305 |             };
+  306 | 
+  307 |             if (this.cropperWindow && !this.cropperWindow.isDestroyed()) {
+  308 |                 // Get cursor position and display info at the moment cropper is shown
+  309 |                 const cursorPosition = screen.getCursorScreenPoint();
+  310 |                 const displays = screen.getAllDisplays();
+  311 |                 
+  312 |                 // Find which display contains the cursor
+  313 |                 let targetDisplay: Electron.Display | null = null;
+  314 |                 for (const display of displays) {
+  315 |                     const { x, y, width, height } = display.bounds;
+  316 |                     if (cursorPosition.x >= x && cursorPosition.x < x + width &&
+  317 |                         cursorPosition.y >= y && cursorPosition.y < y + height) {
+  318 |                         targetDisplay = display;
+  319 |                         break;
+  320 |                     }
+  321 |                 }
+  322 |                 
+  323 |                 // Calculate HUD position: center top of the display where cursor was
+  324 |                 const hudPosition = targetDisplay ? {
+  325 |                     x: targetDisplay.bounds.x + Math.round(targetDisplay.bounds.width / 2),
+  326 |                     y: targetDisplay.bounds.y + 32
+  327 |                 } : {
+  328 |                     x: cursorPosition.x,
+  329 |                     y: cursorPosition.y
+  330 |                 };
+  331 |                 
+  332 |                 console.log(`[CropperWindowHelper] Cursor at ${JSON.stringify(cursorPosition)}, display bounds: ${targetDisplay ? JSON.stringify(targetDisplay.bounds) : 'unknown'}`);
+  333 |                 console.log(`[CropperWindowHelper] HUD position: ${JSON.stringify(hudPosition)}`);
+  334 |                 
+  335 |                 // Send reset with HUD position
+  336 |                 this.cropperWindow.webContents.send('reset-cropper', { hudPosition });
+  337 |                 this.applyOpacityShield();
+  338 |             } else {
+  339 |                 // Window doesn't exist yet — createWindow will call applyOpacityShield
+  340 |                 // via ready-to-show once the URL finishes loading.
+  341 |                 this.createWindow(true);
+  342 |             }
+  343 |         });
+  344 |     }
+  345 | 
+  346 |     /**
+  347 |      * Windows-specific "Opacity Shield" sequence:
+  348 |      *
+  349 |      * WHY: If setContentProtection(true) is applied before the window is fully "ready"
+  350 |      * and shown in the DWM, Windows may ignore the flag.
+  351 |      *
+  352 |      * HOW:
+  353 |      * 1. Set opacity to 0 (invisible to eye, but "active" for DWM)
+  354 |      * 2. Show window
+  355 |      * 3. Apply protection flag
+  356 |      * 4. Delay to let DWM process the flag
+  357 |      * 5. Set opacity to 1
+  358 |      */
+  359 |     private applyOpacityShield(): void {
+  360 |         if (!this.cropperWindow || this.isDisposed) return;
+  361 | 
+  362 |         if (process.platform === 'win32') {
+  363 |             this.cropperWindow.setOpacity(0);
+  364 |             this.cropperWindow.show();
+  365 |             if (!isDev && this.isUndetectable) {
+  366 |                 this.cropperWindow.setContentProtection(this.isUndetectable);
+  367 |             } else if (isDev) {
+  368 |                 console.log('[CropperWindowHelper] Skipping content protection in dev mode');
+  369 |                 this.cropperWindow.webContents.openDevTools({ mode: 'detach' });
+  370 |             }
+  371 | 
+  372 |             // NOTE: Do NOT call maximize() - it limits to current monitor on Windows
+  373 |             // The window already has correct bounds from createWindow()
+  374 | 
+  375 |             if (this.opacityTimeout) clearTimeout(this.opacityTimeout);
+  376 |             this.opacityTimeout = setTimeout(() => {
+  377 |                 if (this.cropperWindow && !this.cropperWindow.isDestroyed() && !this.isDisposed) {
+  378 |                     this.cropperWindow.setOpacity(1);
+  379 |                     this.cropperWindow.focus();
+  380 |                 }
+  381 |             }, CROPPER_CONFIG.OPACITY_DELAY_MS);
+  382 |         } else {
+  383 |             if (!isDev && this.isUndetectable) {
+  384 |                 this.cropperWindow.setContentProtection(this.isUndetectable);
+  385 |             } else if (isDev) {
+  386 |                 console.log('[CropperWindowHelper] Skipping content protection in dev mode');
+  387 |                 this.cropperWindow.webContents.openDevTools({ mode: 'detach' });
+  388 |             }
+  389 |             this.cropperWindow.show();
+  390 |             this.cropperWindow.focus();
+  391 |         }
+  392 |     }
+  393 | 
+  394 |     private async createWindow(showImmediately: boolean): Promise<void> {
+  395 |         if (this.isDisposed) {
+  396 |             console.warn('[CropperWindowHelper] Cannot create window: instance has been disposed');
+  397 |             return;
+  398 |         }
+  399 | 
+  400 |         // Get combined bounds of ALL displays for multi-monitor support
+  401 |         const combinedBounds = getCombinedDisplayBounds();
+  402 |         const { width, height } = combinedBounds;
+  403 | 
+  404 |         console.log(`[CropperWindowHelper] Creating cropper window with multi-monitor bounds:`, combinedBounds);
+  405 | 
+  406 |         const windowSettings: Electron.BrowserWindowConstructorOptions = {
+  407 |             width,
+  408 |             height,
+  409 |             x: combinedBounds.x,
+  410 |             y: combinedBounds.y,
+  411 |             frame: false,
+  412 |             transparent: true,
+  413 |             resizable: false,
+  414 |             // NOTE: On Windows, do NOT use fullscreenable: true as it limits the window
+  415 |             // to a single monitor. We use enableLargerThanScreen + maximize instead.
+  416 |             fullscreenable: false,
+  417 |             hasShadow: false,
+  418 |             alwaysOnTop: true,
+  419 |             backgroundColor: "#00000000",
+  420 |             show: false,
+  421 |             skipTaskbar: true,
+  422 |             webPreferences: {
+  423 |                 nodeIntegration: false,
+  424 |                 contextIsolation: true,
+  425 |                 preload: path.join(__dirname, "preload.js")
+  426 |             }
+  427 |         }
+  428 | 
+  429 |         // Windows requires enableLargerThanScreen to span multiple monitors
+  430 |         // macOS uses fullscreenable + visibleOnAllWorkspaces instead
+  431 |         if (process.platform === 'win32') {
+  432 |             (windowSettings as any).enableLargerThanScreen = true;
+  433 |         } else {
+  434 |             windowSettings.type = CROPPER_CONFIG.WINDOW_TYPE;
+  435 |         }
+  436 | 
+  437 |         this.cropperWindow = new BrowserWindow(windowSettings)
+  438 | 
+  439 |         // Apply NSPanel stealth attributes (becomesKeyOnlyIfNeeded +
+  440 |         // _setPreventsActivation: SPI + sharingType=None + collectionBehavior).
+  441 |         // Cropper opens during meetings via Cmd+Shift+H — without this, the
+  442 |         // cropperWindow.show()/.focus() calls below steal focus from the
+  443 |         // foreground app (Zoom/browser), defeating the whole stealth model.
+  444 |         //
+  445 |         // ROUND 2 FIX (#7): stealth-apply moved INTO the same ready-to-show
+  446 |         // listener as opacity-shield + show (registered ~40 lines below).
+  447 |         // Two independent ready-to-show listeners had ordering risk: if
+  448 |         // stealth's try/catch swallowed a native panic, the opacity-shield
+  449 |         // listener still fired and show() exposed a panel-attribute-less
+  450 |         // window — focus theft mid-meeting. Consolidating means stealth
+  451 |         // attempts run BEFORE show in a single listener body. (Stealth is
+  452 |         // still try/catch-wrapped so a failure doesn't block the cropper
+  453 |         // from being usable; partial stealth is better than no cropper.)
+  454 | 
+  455 |         // On Windows, ensure window spans all monitors by explicitly setting bounds
+  456 |         // This is needed because BrowserWindow might auto-adjust to primary monitor
+  457 |         if (process.platform === 'win32') {
+  458 |             this.cropperWindow.setBounds({
+  459 |                 x: combinedBounds.x,
+  460 |                 y: combinedBounds.y,
+  461 |                 width: combinedBounds.width,
+  462 |                 height: combinedBounds.height
+  463 |             });
+  464 |         }
+  465 | 
+  466 |         // Debug: log actual window bounds after creation
+  467 |         const actualBounds = this.cropperWindow.getBounds();
+  468 |         console.log(`[CropperWindowHelper] Window created. Actual bounds:`, actualBounds);
+  469 |         console.log(`[CropperWindowHelper] Expected bounds: {x:${combinedBounds.x}, y:${combinedBounds.y}, width:${combinedBounds.width}, height:${combinedBounds.height}}`);
+  470 | 
+  471 |         if (process.platform === "darwin") {
+  472 |             this.cropperWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true })
+  473 |             this.cropperWindow.setAlwaysOnTop(true, "screen-saver")
+  474 |         }
+  475 | 
+  476 |         // Load URL with retry mechanism
+  477 |         await this.loadCropperUrlWithRetry();
+  478 | 
+  479 |         this.cropperWindow.once('ready-to-show', () => {
+  480 |             if (!this.cropperWindow || this.cropperWindow.isDestroyed()) return;
+  481 |             // Apply stealth attributes BEFORE any show() so the panel never
+  482 |             // appears with default activation behavior. Failure is logged
+  483 |             // but non-fatal — partial stealth (panel type + content
+  484 |             // protection) still applies via the BrowserWindow constructor.
+  485 |             if (process.platform === 'darwin') {
+  486 |                 try {
+  487 |                     // eslint-disable-next-line @typescript-eslint/no-var-requires
+  488 |                     const { loadNativeModule } = require('./audio/nativeModuleLoader');
+  489 |                     const native = loadNativeModule();
+  490 |                     if (native && typeof native.applyStealthToWindow === 'function') {
+  491 |                         native.applyStealthToWindow(this.cropperWindow.getNativeWindowHandle());
+  492 |                     }
+  493 |                 } catch (e) {
+  494 |                     console.error('[CropperWindowHelper] applyStealthToWindow failed:', e);
+  495 |                 }
+  496 |             }
+  497 |             // Do NOT show immediately - wait for did-finish-load
+  498 |         })
+  499 | 
+  500 |         // Handle did-fail-load
+  501 |         this.cropperWindow.webContents.on('did-fail-load', (_event, errorCode, errorDescription, validatedURL) => {
+  502 |           console.error(`[CropperWindowHelper] did-fail-load: code=${errorCode} desc=${errorDescription} url=${validatedURL}`);
+  503 |         });
+  504 | 
+  505 |         // Handle did-finish-load - only show after content is actually loaded
+  506 |         this.cropperWindow.webContents.once('did-finish-load', () => {
+  507 |           console.log('[CropperWindowHelper] did-finish-load triggered');
+  508 |           if (showImmediately) {
+  509 |             this.applyOpacityShield();
+  510 |           }
+  511 |         });
+  512 | 
+  513 |         // Handle renderer process crashes
+  514 |         this.cropperWindow.webContents.on('render-process-gone', (_event, details) => {
+  515 |           console.error('[CropperWindowHelper] Renderer crashed:', details.reason);
+  516 |           if (details.reason !== 'clean-exit') {
+  517 |             this.cropperWindow.reload();
+  518 |           }
+  519 |         });
+  520 | 
+  521 |         this.cropperWindow.webContents.on('console-message', (_event, level, message, line, sourceId) => {
+  522 |           console.log(`[Renderer Console:${level}] ${message} (${sourceId}:${line})`);
+  523 |         });
+  524 | 
+  525 |         // ROUND 3 FIX (#1): stop the stealth tap when Cropper shows so the
+  526 |         // user's selection-area drag/keystrokes (Esc to cancel, etc.) reach
+  527 |         // the cropper, not the overlay's hidden chat input. Same rationale
+  528 |         // as Settings + Model Selector.
+  529 |         this.cropperWindow.on('show', () => {
+  530 |             if (process.platform !== 'darwin') return;
+  531 |             try {
+  532 |                 // eslint-disable-next-line @typescript-eslint/no-var-requires
+  533 |                 const { StealthKeyboardManager } = require('./services/StealthKeyboardManager');
+  534 |                 StealthKeyboardManager.getInstance().stop();
+  535 |             } catch (e) {
+  536 |                 console.error('[CropperWindowHelper] failed to stop stealth tap on show:', e);
+  537 |             }
+  538 |         });
+  539 | 
+  540 |         this.cropperWindow.on('closed', () => {
+  541 |             // Protect against race condition: window closed after successful selection
+  542 |             if (this.isWaitingForSelection) {
+  543 |                 this.rejectCurrentSelection(null);
+  544 |             }
+  545 |             this.cropperWindow = null;
+  546 |         });
+  547 | 
+  548 |         this.cropperWindow.webContents.on('before-input-event', (event, input) => {
+  549 |             if (input.key === 'Escape') {
+  550 |                 this.rejectCurrentSelection(null);
+  551 |                 this.hideOrClose();
+  552 |             }
+  553 |         });
+  554 |     }
+  555 | 
+  556 |     /**
+  557 |      * Loads the cropper URL with retry mechanism.
+  558 |      * Retries up to MAX_LOAD_RETRIES times with exponential backoff.
+  559 |      */
+  560 |     private async loadCropperUrlWithRetry(): Promise<void> {
+  561 |         const cropperUrl = `${startUrl}?window=cropper`;
+  562 |         const maxAttempts = 10;
+  563 |         const initialDelayMs = 500;
+  564 |         
+  565 |         for (let attempt = 1; attempt <= 10; attempt++) {
+  566 |             try {
+  567 |                 await this.cropperWindow!.loadURL(cropperUrl);
+  568 |                 console.log(`[CropperWindowHelper] URL loaded successfully (attempt ${attempt})`);
+  569 |                 return;
+  570 |             } catch (error) {
+  571 |                 const errorMessage = error instanceof Error ? error.message : String(error);
+  572 |                 console.error(`[CropperWindowHelper] Failed to load URL (attempt ${attempt}/${10}):`, errorMessage);
+  573 |                 
+  574 |                 const isTransientError = errorMessage.includes('ERR_FAILED') || 
+  575 |                                          errorMessage.includes('ERR_CONNECTION_REFUSED') ||
+  576 |                                          errorMessage.includes('ERR_CONNECTION_RESET') ||
+  577 |                                          errorMessage.includes('ERR_NAME_NOT_RESOLVED') ||
+  578 |                                          errorMessage.includes('ERR_INTERNET_DISCONNECTED');
+  579 |                 
+  580 |                 if (!isTransientError) {
+  581 |                   console.error(`[CropperWindowHelper] Non-transient error, stopping retries: ${errorMessage}`);
+  582 |                   this.rejectCurrentSelection(new Error('Failed to load cropper UI: non-transient error'));
+  583 |                   this.hideOrClose();
+  584 |                   throw error;
+  585 |                 }
+  586 |                 
+  587 |                 if (attempt === 10) {
+  588 |                     console.error('[CropperWindowHelper] All load attempts failed');
+  589 |                     this.rejectCurrentSelection(new Error('Failed to load cropper UI after multiple attempts'));
+  590 |                     this.hideOrClose();
+  591 |                     throw error;
+  592 |                 }
+  593 |                 
+  594 |                 // Wait before retry with exponential backoff
+  595 |                 const delay = 500 * Math.pow(1.5, attempt - 1);
+  596 |                 console.log(`[CropperWindowHelper] Retrying in ${delay}ms...`);
+  597 |                 await new Promise(resolve => setTimeout(resolve, delay));
+  598 |             }
+  599 |         }
+  600 |     }
+  601 | 
+  602 |     private hideOrClose(): void {
+  603 |         if (this.cropperWindow && !this.cropperWindow.isDestroyed() && !this.isDisposed) {
+  604 |             if (process.platform === 'linux') {
+  605 |                 // Linux: close and recreate each time (no preload strategy on Linux)
+  606 |                 this.cropperWindow.close();
+  607 |             } else {
+  608 |                 // Windows & macOS: hide and reuse to avoid cold-start on next call.
+  609 |                 // Windows: reset opacity to 0 first so the opacity-shield sequence
+  610 |                 // works correctly on next show (DWM needs window "invisible" before
+  611 |                 // setContentProtection is applied).
+  612 |                 if (process.platform === 'win32') {
+  613 |                     this.cropperWindow.setOpacity(0);
+  614 |                 }
+  615 |                 this.cropperWindow.hide();
+  616 |             }
+  617 |         }
+  618 |     }
+  619 | 
+  620 |     public closeWindow(): void {
+  621 |         if (this.cropperWindow && !this.cropperWindow.isDestroyed() && !this.isDisposed) {
+  622 |             this.cropperWindow.close();
+  623 |         }
+  624 |     }
+  625 | 
+  626 |     /**
+  627 |      * Disposes of all resources and cleans up IPC listeners.
+  628 |      * Call this when the application is shutting down or when the instance is no longer needed.
+  629 |      *
+  630 |      * IMPORTANT: This instance cannot be reused after disposal.
+  631 |      */
+  632 |     public dispose(): void {
+  633 |         if (this.isDisposed) {
+  634 |             console.warn('[CropperWindowHelper] dispose() called but already disposed');
+  635 |             return;
+  636 |         }
+  637 | 
+  638 |         console.log('[CropperWindowHelper] Disposing...');
+  639 |         this.isDisposed = true;
+  640 | 
+  641 |         // Clear opacity timeout with safety check
+  642 |         if (this.opacityTimeout) {
+  643 |             clearTimeout(this.opacityTimeout);
+  644 |             this.opacityTimeout = null;
+  645 |             console.log('[CropperWindowHelper] Opacity timeout cleared');
+  646 |         }
+  647 | 
+  648 |         // Clear selection timeout with safety check
+  649 |         if (this.selectionTimeout) {
+  650 |             clearTimeout(this.selectionTimeout);
+  651 |             this.selectionTimeout = null;
+  652 |             console.log('[CropperWindowHelper] Selection timeout cleared');
+  653 |         }
+  654 | 
+  655 |         // Remove before-quit handler to prevent double cleanup
+  656 |         if (this.beforeQuitHandler) {
+  657 |             app.removeListener('before-quit', this.beforeQuitHandler);
+  658 |             this.beforeQuitHandler = null;
+  659 |         }
+  660 | 
+  661 |         // Remove IPC listeners
+  662 |         ipcMain.removeListener('cropper-confirmed', this.confirmedListener);
+  663 |         ipcMain.removeListener('cropper-cancelled', this.cancelledListener);
+  664 |         console.log('[CropperWindowHelper] IPC listeners removed');
+  665 | 
+  666 |         // Close window
+  667 |         this.closeWindow();
+  668 |         this.cropperWindow = null;
+  669 |         console.log('[CropperWindowHelper] Window closed');
+  670 | 
+  671 |         // Reject any pending selection — bypass the isWaitingForSelection guard
+  672 |         // since dispose() is a forced cleanup path that can happen at any time.
+  673 |         if (this.resolvePromise) {
+  674 |             this.resolvePromise(null);
+  675 |             this.resolvePromise = null;
+  676 |             this.isWaitingForSelection = false;
+  677 |             console.log('[CropperWindowHelper] Pending selection rejected due to disposal');
+  678 |         }
+  679 |         console.log('[CropperWindowHelper] Disposal complete');
+  680 |     }
+  681 | }
+
+===== FILE: electron/DonationManager.ts | total lines: 82 =====
+    1 | import Store from 'electron-store';
+    2 | import crypto from 'crypto';
+    3 | 
+    4 | interface DonationState {
+    5 |     hasDonated: boolean;
+    6 |     lastShownAt: number | null;
+    7 |     lifetimeShows: number;
+    8 | }
+    9 | 
+   10 | 
+   11 | export class DonationManager {
+   12 |     private static instance: DonationManager;
+   13 |     private store: Store<DonationState>;
+   14 | 
+   15 |     // Constants
+   16 |     private readonly MAX_LIFETIME_SHOWS = 5;
+   17 |     private readonly DAYS_INTERVAL = 21;
+   18 |     private readonly SHOW_DELAY_MS = 10000; // 10 seconds after app start
+   19 | 
+   20 |     private constructor() {
+   21 |         this.store = new Store<DonationState>({
+   22 |             name: 'natively-preferences-secure', // Different file than main config
+   23 |             defaults: {
+   24 |                 hasDonated: false,
+   25 |                 lastShownAt: null,
+   26 |                 lifetimeShows: 0
+   27 |             },
+   28 |             // Encryption in v8 worked fine, keeping it for "obvious tampering" protection
+   29 |             encryptionKey: 'natively-secure-storage-key'
+   30 |         });
+   31 |     }
+   32 | 
+   33 |     public static getInstance(): DonationManager {
+   34 |         if (!DonationManager.instance) {
+   35 |             DonationManager.instance = new DonationManager();
+   36 |         }
+   37 |         return DonationManager.instance;
+   38 |     }
+   39 | 
+   40 |     public getDonationState(): DonationState {
+   41 |         return {
+   42 |             hasDonated: this.store.get('hasDonated'),
+   43 |             lastShownAt: this.store.get('lastShownAt'),
+   44 |             lifetimeShows: this.store.get('lifetimeShows')
+   45 |         };
+   46 |     }
+   47 | 
+   48 |     public shouldShowToaster(): boolean {
+   49 |         const state = this.getDonationState();
+   50 | 
+   51 |         // 1. If already donated, never show
+   52 |         if (state.hasDonated) return false;
+   53 | 
+   54 |         // 2. If exceeded max shows, never show
+   55 |         if (state.lifetimeShows >= this.MAX_LIFETIME_SHOWS) return false;
+   56 | 
+   57 |         // 3. Check time interval
+   58 |         if (state.lastShownAt === null) {
+   59 |             // First time ever? Show it
+   60 |             return true;
+   61 |         }
+   62 | 
+   63 |         const now = Date.now();
+   64 |         const daysSinceLastShow = (now - state.lastShownAt) / (1000 * 60 * 60 * 24);
+   65 | 
+   66 |         return daysSinceLastShow >= this.DAYS_INTERVAL;
+   67 |     }
+   68 | 
+   69 |     public markAsShown(): void {
+   70 |         const state = this.getDonationState();
+   71 |         this.store.set({
+   72 |             hasDonated: state.hasDonated, // Preserve existing
+   73 |             lastShownAt: Date.now(),
+   74 |             lifetimeShows: state.lifetimeShows + 1
+   75 |         });
+   76 |         console.log('[DonationManager] Toaster shown. Count:', state.lifetimeShows + 1);
+   77 |     }
+   78 | 
+   79 |     public setHasDonated(status: boolean): void {
+   80 |         this.store.set('hasDonated', status);
+   81 |     }
+   82 | }
+

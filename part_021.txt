@@ -1,0 +1,1482 @@
+===== FILE: dist-electron/electron/preload.js | total lines: 1105 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/preload.ts
+   20 | var preload_exports = {};
+   21 | __export(preload_exports, {
+   22 |   PROCESSING_EVENTS: () => PROCESSING_EVENTS
+   23 | });
+   24 | module.exports = __toCommonJS(preload_exports);
+   25 | var import_electron = require("electron");
+   26 | var PROCESSING_EVENTS = {
+   27 |   //global states
+   28 |   UNAUTHORIZED: "procesing-unauthorized",
+   29 |   NO_SCREENSHOTS: "processing-no-screenshots",
+   30 |   //states for generating the initial solution
+   31 |   INITIAL_START: "initial-start",
+   32 |   PROBLEM_EXTRACTED: "problem-extracted",
+   33 |   SOLUTION_SUCCESS: "solution-success",
+   34 |   INITIAL_SOLUTION_ERROR: "solution-error",
+   35 |   //states for processing the debugging
+   36 |   DEBUG_START: "debug-start",
+   37 |   DEBUG_SUCCESS: "debug-success",
+   38 |   DEBUG_ERROR: "debug-error"
+   39 | };
+   40 | var electronAPIExposed = false;
+   41 | var electronAPIInitError = null;
+   42 | try {
+   43 |   import_electron.contextBridge.exposeInMainWorld("electronAPI", {
+   44 |     // Error reporting for ErrorBoundary and other renderer errors
+   45 |     logRendererError: (error, context) => import_electron.ipcRenderer.send("error:report", {
+   46 |       message: error.message,
+   47 |       stack: error.stack,
+   48 |       ...context
+   49 |     }),
+   50 |     logRendererRejection: (reason, context) => import_electron.ipcRenderer.send("error:report", {
+   51 |       message: reason?.message || String(reason),
+   52 |       stack: reason?.stack || new Error().stack,
+   53 |       type: "unhandled_rejection",
+   54 |       ...context
+   55 |     }),
+   56 |     updateContentDimensions: (dimensions) => import_electron.ipcRenderer.invoke("update-content-dimensions", dimensions),
+   57 |     updateContentDimensionsCentered: (dimensions) => import_electron.ipcRenderer.invoke("update-content-dimensions-centered", dimensions),
+   58 |     getRecognitionLanguages: () => import_electron.ipcRenderer.invoke("get-recognition-languages"),
+   59 |     takeScreenshot: () => import_electron.ipcRenderer.invoke("take-screenshot"),
+   60 |     captureAndProcessScreenshot: () => import_electron.ipcRenderer.invoke("capture-and-process-screenshot"),
+   61 |     takeSelectiveScreenshot: () => import_electron.ipcRenderer.invoke("take-selective-screenshot"),
+   62 |     getScreenshots: () => import_electron.ipcRenderer.invoke("get-screenshots"),
+   63 |     deleteScreenshot: (path) => import_electron.ipcRenderer.invoke("delete-screenshot", path),
+   64 |     // Event listeners
+   65 |     onScreenshotTaken: (callback) => {
+   66 |       const subscription = (_, data) => callback(data);
+   67 |       import_electron.ipcRenderer.on("screenshot-taken", subscription);
+   68 |       return () => {
+   69 |         import_electron.ipcRenderer.removeListener("screenshot-taken", subscription);
+   70 |       };
+   71 |     },
+   72 |     onScreenshotAttached: (callback) => {
+   73 |       const subscription = (_, data) => callback(data);
+   74 |       import_electron.ipcRenderer.on("screenshot-attached", subscription);
+   75 |       return () => {
+   76 |         import_electron.ipcRenderer.removeListener("screenshot-attached", subscription);
+   77 |       };
+   78 |     },
+   79 |     onCaptureAndProcess: (callback) => {
+   80 |       const subscription = (_, data) => callback(data);
+   81 |       import_electron.ipcRenderer.on("capture-and-process", subscription);
+   82 |       return () => {
+   83 |         import_electron.ipcRenderer.removeListener("capture-and-process", subscription);
+   84 |       };
+   85 |     },
+   86 |     onSolutionsReady: (callback) => {
+   87 |       const subscription = (_, solutions) => callback(solutions);
+   88 |       import_electron.ipcRenderer.on("solutions-ready", subscription);
+   89 |       return () => {
+   90 |         import_electron.ipcRenderer.removeListener("solutions-ready", subscription);
+   91 |       };
+   92 |     },
+   93 |     onResetView: (callback) => {
+   94 |       const subscription = () => callback();
+   95 |       import_electron.ipcRenderer.on("reset-view", subscription);
+   96 |       return () => {
+   97 |         import_electron.ipcRenderer.removeListener("reset-view", subscription);
+   98 |       };
+   99 |     },
+  100 |     onSolutionStart: (callback) => {
+  101 |       const subscription = () => callback();
+  102 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.INITIAL_START, subscription);
+  103 |       return () => {
+  104 |         import_electron.ipcRenderer.removeListener(PROCESSING_EVENTS.INITIAL_START, subscription);
+  105 |       };
+  106 |     },
+  107 |     onDebugStart: (callback) => {
+  108 |       const subscription = () => callback();
+  109 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.DEBUG_START, subscription);
+  110 |       return () => {
+  111 |         import_electron.ipcRenderer.removeListener(PROCESSING_EVENTS.DEBUG_START, subscription);
+  112 |       };
+  113 |     },
+  114 |     onDebugSuccess: (callback) => {
+  115 |       const subscription = (_, data) => callback(data);
+  116 |       import_electron.ipcRenderer.on("debug-success", subscription);
+  117 |       return () => {
+  118 |         import_electron.ipcRenderer.removeListener("debug-success", subscription);
+  119 |       };
+  120 |     },
+  121 |     onDebugError: (callback) => {
+  122 |       const subscription = (_, error) => callback(error);
+  123 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.DEBUG_ERROR, subscription);
+  124 |       return () => {
+  125 |         import_electron.ipcRenderer.removeListener(PROCESSING_EVENTS.DEBUG_ERROR, subscription);
+  126 |       };
+  127 |     },
+  128 |     onSolutionError: (callback) => {
+  129 |       const subscription = (_, error) => callback(error);
+  130 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.INITIAL_SOLUTION_ERROR, subscription);
+  131 |       return () => {
+  132 |         import_electron.ipcRenderer.removeListener(
+  133 |           PROCESSING_EVENTS.INITIAL_SOLUTION_ERROR,
+  134 |           subscription
+  135 |         );
+  136 |       };
+  137 |     },
+  138 |     onProcessingNoScreenshots: (callback) => {
+  139 |       const subscription = () => callback();
+  140 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.NO_SCREENSHOTS, subscription);
+  141 |       return () => {
+  142 |         import_electron.ipcRenderer.removeListener(PROCESSING_EVENTS.NO_SCREENSHOTS, subscription);
+  143 |       };
+  144 |     },
+  145 |     // UI Event Logger
+  146 |     logUIEvent: (event, payload) => import_electron.ipcRenderer.invoke("log-ui-event", event, payload),
+  147 |     onProblemExtracted: (callback) => {
+  148 |       const subscription = (_, data) => callback(data);
+  149 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.PROBLEM_EXTRACTED, subscription);
+  150 |       return () => {
+  151 |         import_electron.ipcRenderer.removeListener(
+  152 |           PROCESSING_EVENTS.PROBLEM_EXTRACTED,
+  153 |           subscription
+  154 |         );
+  155 |       };
+  156 |     },
+  157 |     onSolutionSuccess: (callback) => {
+  158 |       const subscription = (_, data) => callback(data);
+  159 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.SOLUTION_SUCCESS, subscription);
+  160 |       return () => {
+  161 |         import_electron.ipcRenderer.removeListener(
+  162 |           PROCESSING_EVENTS.SOLUTION_SUCCESS,
+  163 |           subscription
+  164 |         );
+  165 |       };
+  166 |     },
+  167 |     onUnauthorized: (callback) => {
+  168 |       const subscription = () => callback();
+  169 |       import_electron.ipcRenderer.on(PROCESSING_EVENTS.UNAUTHORIZED, subscription);
+  170 |       return () => {
+  171 |         import_electron.ipcRenderer.removeListener(PROCESSING_EVENTS.UNAUTHORIZED, subscription);
+  172 |       };
+  173 |     },
+  174 |     moveWindowLeft: () => import_electron.ipcRenderer.invoke("move-window-left"),
+  175 |     moveWindowRight: () => import_electron.ipcRenderer.invoke("move-window-right"),
+  176 |     moveWindowUp: () => import_electron.ipcRenderer.invoke("move-window-up"),
+  177 |     moveWindowDown: () => import_electron.ipcRenderer.invoke("move-window-down"),
+  178 |     windowMinimize: () => import_electron.ipcRenderer.invoke("window-minimize"),
+  179 |     windowMaximize: () => import_electron.ipcRenderer.invoke("window-maximize"),
+  180 |     windowClose: () => import_electron.ipcRenderer.invoke("window-close"),
+  181 |     windowIsMaximized: () => import_electron.ipcRenderer.invoke("window-is-maximized"),
+  182 |     getImagePreview: (path) => import_electron.ipcRenderer.invoke("get-image-preview", path),
+  183 |     stopLiveInterview: () => import_electron.ipcRenderer.invoke("stop-live-interview"),
+  184 |     analyzeImageFile: (path) => import_electron.ipcRenderer.invoke("analyze-image-file", path),
+  185 |     quitApp: () => import_electron.ipcRenderer.invoke("quit-app"),
+  186 |     knowledgeBaseGetSettings: () => import_electron.ipcRenderer.invoke("knowledge-base:get-settings"),
+  187 |     knowledgeBaseUpdateSettings: (settings) => import_electron.ipcRenderer.invoke("knowledge-base:update-settings", settings),
+  188 |     knowledgeBaseAddDocument: (input) => import_electron.ipcRenderer.invoke("knowledge-base:add-document", input),
+  189 |     knowledgeBaseRemoveDocument: (id) => import_electron.ipcRenderer.invoke("knowledge-base:remove-document", id),
+  190 |     knowledgeBaseClear: () => import_electron.ipcRenderer.invoke("knowledge-base:clear"),
+  191 |     toggleWindow: () => import_electron.ipcRenderer.invoke("toggle-window"),
+  192 |     showWindow: (inactive) => import_electron.ipcRenderer.invoke("show-window", inactive),
+  193 |     hideWindow: () => import_electron.ipcRenderer.invoke("hide-window"),
+  194 |     showOverlay: () => import_electron.ipcRenderer.invoke("show-overlay"),
+  195 |     hideOverlay: () => import_electron.ipcRenderer.invoke("hide-overlay"),
+  196 |     getMeetingActive: () => import_electron.ipcRenderer.invoke("get-meeting-active"),
+  197 |     getSttPipelineDiagnostics: () => import_electron.ipcRenderer.invoke("get-stt-pipeline-diagnostics"),
+  198 |     onMeetingStateChanged: (callback) => {
+  199 |       const subscription = (_, data) => callback(data);
+  200 |       import_electron.ipcRenderer.on("meeting-state-changed", subscription);
+  201 |       return () => {
+  202 |         import_electron.ipcRenderer.removeListener("meeting-state-changed", subscription);
+  203 |       };
+  204 |     },
+  205 |     onWindowMaximizedChanged: (callback) => {
+  206 |       const subscription = (_, isMaximized) => callback(isMaximized);
+  207 |       import_electron.ipcRenderer.on("window-maximized-changed", subscription);
+  208 |       return () => {
+  209 |         import_electron.ipcRenderer.removeListener("window-maximized-changed", subscription);
+  210 |       };
+  211 |     },
+  212 |     onEnsureExpanded: (callback) => {
+  213 |       const subscription = () => callback();
+  214 |       import_electron.ipcRenderer.on("ensure-expanded", subscription);
+  215 |       return () => {
+  216 |         import_electron.ipcRenderer.removeListener("ensure-expanded", subscription);
+  217 |       };
+  218 |     },
+  219 |     toggleAdvancedSettings: () => import_electron.ipcRenderer.invoke("toggle-advanced-settings"),
+  220 |     openSettingsTab: (tab) => import_electron.ipcRenderer.invoke("settings:open-tab", tab),
+  221 |     onOpenSettingsTab: (callback) => {
+  222 |       const subscription = (_, tab) => callback(tab);
+  223 |       import_electron.ipcRenderer.on("settings:open-tab", subscription);
+  224 |       return () => {
+  225 |         import_electron.ipcRenderer.removeListener("settings:open-tab", subscription);
+  226 |       };
+  227 |     },
+  228 |     openExternal: (url) => import_electron.ipcRenderer.invoke("open-external", url),
+  229 |     setUndetectable: (state) => import_electron.ipcRenderer.invoke("set-undetectable", state),
+  230 |     getUndetectable: () => import_electron.ipcRenderer.invoke("get-undetectable"),
+  231 |     setOverlayMousePassthrough: (enabled) => import_electron.ipcRenderer.invoke("set-overlay-mouse-passthrough", enabled),
+  232 |     toggleOverlayMousePassthrough: () => import_electron.ipcRenderer.invoke("toggle-overlay-mouse-passthrough"),
+  233 |     getOverlayMousePassthrough: () => import_electron.ipcRenderer.invoke("get-overlay-mouse-passthrough"),
+  234 |     setOpenAtLogin: (open) => import_electron.ipcRenderer.invoke("set-open-at-login", open),
+  235 |     getOpenAtLogin: () => import_electron.ipcRenderer.invoke("get-open-at-login"),
+  236 |     setDisguise: (mode) => import_electron.ipcRenderer.invoke("set-disguise", mode),
+  237 |     getDisguise: () => import_electron.ipcRenderer.invoke("get-disguise"),
+  238 |     onDisguiseChanged: (callback) => {
+  239 |       const subscription = (_, mode) => callback(mode);
+  240 |       import_electron.ipcRenderer.on("disguise-changed", subscription);
+  241 |       return () => {
+  242 |         import_electron.ipcRenderer.removeListener("disguise-changed", subscription);
+  243 |       };
+  244 |     },
+  245 |     // Phone Mirror — stream live AI responses to a paired phone over the LAN.
+  246 |     phoneMirrorGetInfo: () => import_electron.ipcRenderer.invoke("phone-mirror:get-info"),
+  247 |     phoneMirrorEnable: (exposeOnLan) => import_electron.ipcRenderer.invoke("phone-mirror:enable", exposeOnLan),
+  248 |     phoneMirrorDisable: () => import_electron.ipcRenderer.invoke("phone-mirror:disable"),
+  249 |     phoneMirrorSetLan: (exposeOnLan) => import_electron.ipcRenderer.invoke("phone-mirror:set-lan", exposeOnLan),
+  250 |     phoneMirrorRotateToken: () => import_electron.ipcRenderer.invoke("phone-mirror:rotate-token"),
+  251 |     onPhoneMirrorStatus: (callback) => {
+  252 |       const subscription = (_, info) => callback(info);
+  253 |       import_electron.ipcRenderer.on("phone-mirror:status", subscription);
+  254 |       return () => {
+  255 |         import_electron.ipcRenderer.removeListener("phone-mirror:status", subscription);
+  256 |       };
+  257 |     },
+  258 |     onSettingsVisibilityChange: (callback) => {
+  259 |       const subscription = (_, isVisible) => callback(isVisible);
+  260 |       import_electron.ipcRenderer.on("settings-visibility-changed", subscription);
+  261 |       return () => {
+  262 |         import_electron.ipcRenderer.removeListener("settings-visibility-changed", subscription);
+  263 |       };
+  264 |     },
+  265 |     onToggleExpand: (callback) => {
+  266 |       const subscription = () => callback();
+  267 |       import_electron.ipcRenderer.on("toggle-expand", subscription);
+  268 |       return () => {
+  269 |         import_electron.ipcRenderer.removeListener("toggle-expand", subscription);
+  270 |       };
+  271 |     },
+  272 |     // LLM Model Management
+  273 |     getCurrentLlmConfig: () => import_electron.ipcRenderer.invoke("get-current-llm-config"),
+  274 |     getAvailableOllamaModels: () => import_electron.ipcRenderer.invoke("get-available-ollama-models"),
+  275 |     switchToOllama: (model, url) => import_electron.ipcRenderer.invoke("switch-to-ollama", model, url),
+  276 |     switchToGemini: (apiKey, modelId) => import_electron.ipcRenderer.invoke("switch-to-gemini", apiKey, modelId),
+  277 |     testLlmConnection: (provider, apiKey) => import_electron.ipcRenderer.invoke("test-llm-connection", provider, apiKey),
+  278 |     selectServiceAccount: () => import_electron.ipcRenderer.invoke("select-service-account"),
+  279 |     // API Key Management
+  280 |     setGeminiApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-gemini-api-key", apiKey),
+  281 |     setGroqApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-groq-api-key", apiKey),
+  282 |     setOpenaiApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-openai-api-key", apiKey),
+  283 |     setClaudeApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-claude-api-key", apiKey),
+  284 |     setNativelyApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-natively-api-key", apiKey),
+  285 |     getNativelyUsage: () => import_electron.ipcRenderer.invoke("get-natively-usage"),
+  286 |     getStoredCredentials: () => import_electron.ipcRenderer.invoke("get-stored-credentials"),
+  287 |     // Permissions
+  288 |     checkPermissions: () => import_electron.ipcRenderer.invoke("permissions:check"),
+  289 |     requestMicPermission: () => import_electron.ipcRenderer.invoke("permissions:request-mic"),
+  290 |     // Free Trial
+  291 |     startTrial: () => import_electron.ipcRenderer.invoke("trial:start"),
+  292 |     getTrialStatus: () => import_electron.ipcRenderer.invoke("trial:status"),
+  293 |     getLocalTrial: () => import_electron.ipcRenderer.invoke("trial:get-local"),
+  294 |     convertTrial: (choice) => import_electron.ipcRenderer.invoke("trial:convert", choice),
+  295 |     endTrialByok: () => import_electron.ipcRenderer.invoke("trial:end-byok"),
+  296 |     wipeTrialProfileData: () => import_electron.ipcRenderer.invoke("trial:wipe-profile-data"),
+  297 |     onTrialEnded: (cb) => {
+  298 |       const sub = (_, data) => cb(data);
+  299 |       import_electron.ipcRenderer.on("trial-ended", sub);
+  300 |       return () => import_electron.ipcRenderer.removeListener("trial-ended", sub);
+  301 |     },
+  302 |     // STT Provider Management
+  303 |     setSttProvider: (provider) => import_electron.ipcRenderer.invoke("set-stt-provider", provider),
+  304 |     getSttProvider: () => import_electron.ipcRenderer.invoke("get-stt-provider"),
+  305 |     setGroqSttApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-groq-stt-api-key", apiKey),
+  306 |     setOpenAiSttApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-openai-stt-api-key", apiKey),
+  307 |     setOpenAiSttBaseUrl: (url) => import_electron.ipcRenderer.invoke("set-openai-stt-base-url", url),
+  308 |     setDeepgramApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-deepgram-api-key", apiKey),
+  309 |     setElevenLabsApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-elevenlabs-api-key", apiKey),
+  310 |     setAzureApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-azure-api-key", apiKey),
+  311 |     setAzureRegion: (region) => import_electron.ipcRenderer.invoke("set-azure-region", region),
+  312 |     setIbmWatsonApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-ibmwatson-api-key", apiKey),
+  313 |     setGroqSttModel: (model) => import_electron.ipcRenderer.invoke("set-groq-stt-model", model),
+  314 |     setSonioxApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-soniox-api-key", apiKey),
+  315 |     setIbmWatsonRegion: (region) => import_electron.ipcRenderer.invoke("set-ibmwatson-region", region),
+  316 |     testSttConnection: (provider, apiKey, region) => import_electron.ipcRenderer.invoke("test-stt-connection", provider, apiKey, region),
+  317 |     setSpeechmaticsSttApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-speechmatics-stt-api-key", apiKey),
+  318 |     getSpeechmaticsSttApiKey: () => import_electron.ipcRenderer.invoke("get-speechmatics-stt-api-key"),
+  319 |     testSpeechmaticsConnection: (apiKey) => import_electron.ipcRenderer.invoke("test-speechmatics-connection", apiKey),
+  320 |     localWhisperGetModels: () => import_electron.ipcRenderer.invoke("local-whisper-get-models"),
+  321 |     localWhisperSetModel: (modelId) => import_electron.ipcRenderer.invoke("local-whisper-set-model", modelId),
+  322 |     localWhisperDeleteModel: (modelId) => import_electron.ipcRenderer.invoke("local-whisper-delete-model", modelId),
+  323 |     localWhisperStartDownload: (modelId) => import_electron.ipcRenderer.invoke("local-whisper-start-download", modelId),
+  324 |     onLocalWhisperDownloadProgress: (cb) => {
+  325 |       const listener = (_, data) => cb(data);
+  326 |       import_electron.ipcRenderer.on("local-whisper-download-progress", listener);
+  327 |       return () => import_electron.ipcRenderer.removeListener("local-whisper-download-progress", listener);
+  328 |     },
+  329 |     onLocalWhisperDownloadComplete: (cb) => {
+  330 |       const listener = (_, data) => cb(data);
+  331 |       import_electron.ipcRenderer.on("local-whisper-download-complete", listener);
+  332 |       return () => import_electron.ipcRenderer.removeListener("local-whisper-download-complete", listener);
+  333 |     },
+  334 |     onLocalWhisperDownloadError: (cb) => {
+  335 |       const listener = (_, data) => cb(data);
+  336 |       import_electron.ipcRenderer.on("local-whisper-download-error", listener);
+  337 |       return () => import_electron.ipcRenderer.removeListener("local-whisper-download-error", listener);
+  338 |     },
+  339 |     localWhisperPreload: (modelId) => import_electron.ipcRenderer.invoke("local-whisper-preload", modelId),
+  340 |     localWhisperGetHardware: () => import_electron.ipcRenderer.invoke("local-whisper-get-hardware"),
+  341 |     // STT Config Events (Adapted from public PR #173 — verify premium interaction)
+  342 |     onSttConfigChanged: (callback) => {
+  343 |       const subscription = (_, data) => callback(data);
+  344 |       import_electron.ipcRenderer.on("stt-config-changed", subscription);
+  345 |       return () => {
+  346 |         import_electron.ipcRenderer.removeListener("stt-config-changed", subscription);
+  347 |       };
+  348 |     },
+  349 |     onCredentialsChanged: (callback) => {
+  350 |       const subscription = () => callback();
+  351 |       import_electron.ipcRenderer.on("credentials-changed", subscription);
+  352 |       return () => {
+  353 |         import_electron.ipcRenderer.removeListener("credentials-changed", subscription);
+  354 |       };
+  355 |     },
+  356 |     // Native Audio Service Events
+  357 |     onNativeAudioTranscript: (callback) => {
+  358 |       const subscription = (_, data) => callback(data);
+  359 |       import_electron.ipcRenderer.on("native-audio-transcript", subscription);
+  360 |       return () => {
+  361 |         import_electron.ipcRenderer.removeListener("native-audio-transcript", subscription);
+  362 |       };
+  363 |     },
+  364 |     onNativeAudioSuggestion: (callback) => {
+  365 |       const subscription = (_, data) => callback(data);
+  366 |       import_electron.ipcRenderer.on("native-audio-suggestion", subscription);
+  367 |       return () => {
+  368 |         import_electron.ipcRenderer.removeListener("native-audio-suggestion", subscription);
+  369 |       };
+  370 |     },
+  371 |     onNativeAudioConnected: (callback) => {
+  372 |       const subscription = () => callback();
+  373 |       import_electron.ipcRenderer.on("native-audio-connected", subscription);
+  374 |       return () => {
+  375 |         import_electron.ipcRenderer.removeListener("native-audio-connected", subscription);
+  376 |       };
+  377 |     },
+  378 |     onNativeAudioDisconnected: (callback) => {
+  379 |       const subscription = () => callback();
+  380 |       import_electron.ipcRenderer.on("native-audio-disconnected", subscription);
+  381 |       return () => {
+  382 |         import_electron.ipcRenderer.removeListener("native-audio-disconnected", subscription);
+  383 |       };
+  384 |     },
+  385 |     onSuggestionGenerated: (callback) => {
+  386 |       const subscription = (_, data) => callback(data);
+  387 |       import_electron.ipcRenderer.on("suggestion-generated", subscription);
+  388 |       return () => {
+  389 |         import_electron.ipcRenderer.removeListener("suggestion-generated", subscription);
+  390 |       };
+  391 |     },
+  392 |     onSuggestionProcessingStart: (callback) => {
+  393 |       const subscription = () => callback();
+  394 |       import_electron.ipcRenderer.on("suggestion-processing-start", subscription);
+  395 |       return () => {
+  396 |         import_electron.ipcRenderer.removeListener("suggestion-processing-start", subscription);
+  397 |       };
+  398 |     },
+  399 |     onSuggestionError: (callback) => {
+  400 |       const subscription = (_, data) => callback(data);
+  401 |       import_electron.ipcRenderer.on("suggestion-error", subscription);
+  402 |       return () => {
+  403 |         import_electron.ipcRenderer.removeListener("suggestion-error", subscription);
+  404 |       };
+  405 |     },
+  406 |     generateSuggestion: (context, lastQuestion) => import_electron.ipcRenderer.invoke("generate-suggestion", context, lastQuestion),
+  407 |     getNativeAudioStatus: () => import_electron.ipcRenderer.invoke("native-audio-status"),
+  408 |     getInputDevices: () => import_electron.ipcRenderer.invoke("get-input-devices"),
+  409 |     getOutputDevices: () => import_electron.ipcRenderer.invoke("get-output-devices"),
+  410 |     setRecognitionLanguage: (key) => import_electron.ipcRenderer.invoke("set-recognition-language", key),
+  411 |     getAiResponseLanguages: () => import_electron.ipcRenderer.invoke("get-ai-response-languages"),
+  412 |     setAiResponseLanguage: (language) => import_electron.ipcRenderer.invoke("set-ai-response-language", language),
+  413 |     getSttLanguage: () => import_electron.ipcRenderer.invoke("get-stt-language"),
+  414 |     getAiResponseLanguage: () => import_electron.ipcRenderer.invoke("get-ai-response-language"),
+  415 |     onSttLanguageAutoDetected: (callback) => {
+  416 |       const subscription = (_, bcp47) => callback(bcp47);
+  417 |       import_electron.ipcRenderer.on("stt-language-auto-detected", subscription);
+  418 |       return () => {
+  419 |         import_electron.ipcRenderer.removeListener("stt-language-auto-detected", subscription);
+  420 |       };
+  421 |     },
+  422 |     onSystemAudioPermissionDenied: (callback) => {
+  423 |       const subscription = (_, message) => callback(message);
+  424 |       import_electron.ipcRenderer.on("system-audio-permission-denied", subscription);
+  425 |       return () => {
+  426 |         import_electron.ipcRenderer.removeListener("system-audio-permission-denied", subscription);
+  427 |       };
+  428 |     },
+  429 |     onDeviceSelectionApplied: (callback) => {
+  430 |       const subscription = (_, payload) => callback(payload);
+  431 |       import_electron.ipcRenderer.on("device-selection-applied", subscription);
+  432 |       return () => {
+  433 |         import_electron.ipcRenderer.removeListener("device-selection-applied", subscription);
+  434 |       };
+  435 |     },
+  436 |     onAudioCaptureFailed: (callback) => {
+  437 |       const subscription = (_, payload) => callback(payload);
+  438 |       import_electron.ipcRenderer.on("audio-capture-failed", subscription);
+  439 |       return () => {
+  440 |         import_electron.ipcRenderer.removeListener("audio-capture-failed", subscription);
+  441 |       };
+  442 |     },
+  443 |     // STT Status Events
+  444 |     onSttStatusChanged: (callback) => {
+  445 |       const subscription = (_, data) => callback(data);
+  446 |       import_electron.ipcRenderer.on("stt-status", subscription);
+  447 |       return () => {
+  448 |         import_electron.ipcRenderer.removeListener("stt-status", subscription);
+  449 |       };
+  450 |     },
+  451 |     // Intelligence Mode IPC
+  452 |     generateAssist: () => import_electron.ipcRenderer.invoke("generate-assist"),
+  453 |     generateWhatToSay: (question, imagePaths, options) => import_electron.ipcRenderer.invoke("generate-what-to-say", question, imagePaths, options),
+  454 |     generateClarify: () => import_electron.ipcRenderer.invoke("generate-clarify"),
+  455 |     generateCodeHint: (imagePaths, problemStatement) => import_electron.ipcRenderer.invoke("generate-code-hint", imagePaths, problemStatement),
+  456 |     generateBrainstorm: (imagePaths, problemStatement) => import_electron.ipcRenderer.invoke("generate-brainstorm", imagePaths, problemStatement),
+  457 |     generateFollowUp: (intent, userRequest) => import_electron.ipcRenderer.invoke("generate-follow-up", intent, userRequest),
+  458 |     generateFollowUpQuestions: () => import_electron.ipcRenderer.invoke("generate-follow-up-questions"),
+  459 |     generateRecap: () => import_electron.ipcRenderer.invoke("generate-recap"),
+  460 |     submitManualQuestion: (question) => import_electron.ipcRenderer.invoke("submit-manual-question", question),
+  461 |     getIntelligenceContext: () => import_electron.ipcRenderer.invoke("get-intelligence-context"),
+  462 |     testInjectTranscript: (segment) => import_electron.ipcRenderer.invoke("test-inject-transcript", segment),
+  463 |     testGetModeContext: () => import_electron.ipcRenderer.invoke("test-get-mode-context"),
+  464 |     resetIntelligence: () => import_electron.ipcRenderer.invoke("reset-intelligence"),
+  465 |     // Action Button Mode (Dynamic Recap / Brainstorm toggle)
+  466 |     getActionButtonMode: () => import_electron.ipcRenderer.invoke("get-action-button-mode"),
+  467 |     setActionButtonMode: (mode) => import_electron.ipcRenderer.invoke("set-action-button-mode", mode),
+  468 |     onActionButtonModeChanged: (callback) => {
+  469 |       const subscription = (_, mode) => callback(mode);
+  470 |       import_electron.ipcRenderer.on("action-button-mode-changed", subscription);
+  471 |       return () => {
+  472 |         import_electron.ipcRenderer.removeListener("action-button-mode-changed", subscription);
+  473 |       };
+  474 |     },
+  475 |     onModeChanged: (callback) => {
+  476 |       const subscription = (_, data) => callback(data);
+  477 |       import_electron.ipcRenderer.on("mode-changed", subscription);
+  478 |       return () => {
+  479 |         import_electron.ipcRenderer.removeListener("mode-changed", subscription);
+  480 |       };
+  481 |     },
+  482 |     // Meeting Lifecycle
+  483 |     startMeeting: (metadata) => import_electron.ipcRenderer.invoke("start-meeting", metadata),
+  484 |     endMeeting: () => import_electron.ipcRenderer.invoke("end-meeting"),
+  485 |     finalizeMicSTT: () => import_electron.ipcRenderer.invoke("finalize-mic-stt"),
+  486 |     getRecentMeetings: () => import_electron.ipcRenderer.invoke("get-recent-meetings"),
+  487 |     getMeetingDetails: (id) => import_electron.ipcRenderer.invoke("get-meeting-details", id),
+  488 |     updateMeetingTitle: (id, title) => import_electron.ipcRenderer.invoke("update-meeting-title", { id, title }),
+  489 |     updateMeetingSummary: (id, updates) => import_electron.ipcRenderer.invoke("update-meeting-summary", { id, updates }),
+  490 |     deleteMeeting: (id) => import_electron.ipcRenderer.invoke("delete-meeting", id),
+  491 |     onMeetingsUpdated: (callback) => {
+  492 |       const subscription = () => callback();
+  493 |       import_electron.ipcRenderer.on("meetings-updated", subscription);
+  494 |       return () => {
+  495 |         import_electron.ipcRenderer.removeListener("meetings-updated", subscription);
+  496 |       };
+  497 |     },
+  498 |     // Window Mode
+  499 |     setWindowMode: (mode, inactive) => import_electron.ipcRenderer.invoke("set-window-mode", mode, inactive),
+  500 |     // Intelligence Mode Events
+  501 |     onIntelligenceAssistUpdate: (callback) => {
+  502 |       const subscription = (_, data) => callback(data);
+  503 |       import_electron.ipcRenderer.on("intelligence-assist-update", subscription);
+  504 |       return () => {
+  505 |         import_electron.ipcRenderer.removeListener("intelligence-assist-update", subscription);
+  506 |       };
+  507 |     },
+  508 |     // Phase 3 — Dynamic Action Cards
+  509 |     onIntelligenceDynamicAction: (callback) => {
+  510 |       const subscription = (_, data) => callback(data);
+  511 |       import_electron.ipcRenderer.on("intelligence-dynamic-action", subscription);
+  512 |       return () => {
+  513 |         import_electron.ipcRenderer.removeListener("intelligence-dynamic-action", subscription);
+  514 |       };
+  515 |     },
+  516 |     acceptDynamicAction: (actionId) => import_electron.ipcRenderer.invoke("dynamic-action:accept", actionId),
+  517 |     dismissDynamicAction: (actionId) => import_electron.ipcRenderer.invoke("dynamic-action:dismiss", actionId),
+  518 |     listDynamicActions: () => import_electron.ipcRenderer.invoke("dynamic-action:list"),
+  519 |     onIntelligenceSuggestedAnswerToken: (callback) => {
+  520 |       const subscription = (_, data) => callback(data);
+  521 |       import_electron.ipcRenderer.on("intelligence-suggested-answer-token", subscription);
+  522 |       return () => {
+  523 |         import_electron.ipcRenderer.removeListener("intelligence-suggested-answer-token", subscription);
+  524 |       };
+  525 |     },
+  526 |     onIntelligenceSuggestedAnswer: (callback) => {
+  527 |       const subscription = (_, data) => callback(data);
+  528 |       import_electron.ipcRenderer.on("intelligence-suggested-answer", subscription);
+  529 |       return () => {
+  530 |         import_electron.ipcRenderer.removeListener("intelligence-suggested-answer", subscription);
+  531 |       };
+  532 |     },
+  533 |     // Sprint 7: dedicated negotiation-coaching channel.
+  534 |     onIntelligenceNegotiationCoaching: (callback) => {
+  535 |       const subscription = (_, data) => callback(data);
+  536 |       import_electron.ipcRenderer.on("intelligence-negotiation-coaching", subscription);
+  537 |       return () => {
+  538 |         import_electron.ipcRenderer.removeListener("intelligence-negotiation-coaching", subscription);
+  539 |       };
+  540 |     },
+  541 |     // Sprint 9: time-batched IPC token channel.
+  542 |     onIntelligenceTokenBatch: (callback) => {
+  543 |       const subscription = (_, data) => callback(data);
+  544 |       import_electron.ipcRenderer.on("intelligence-token-batch", subscription);
+  545 |       return () => {
+  546 |         import_electron.ipcRenderer.removeListener("intelligence-token-batch", subscription);
+  547 |       };
+  548 |     },
+  549 |     onIntelligenceRefinedAnswerToken: (callback) => {
+  550 |       const subscription = (_, data) => callback(data);
+  551 |       import_electron.ipcRenderer.on("intelligence-refined-answer-token", subscription);
+  552 |       return () => {
+  553 |         import_electron.ipcRenderer.removeListener("intelligence-refined-answer-token", subscription);
+  554 |       };
+  555 |     },
+  556 |     onIntelligenceRefinedAnswer: (callback) => {
+  557 |       const subscription = (_, data) => callback(data);
+  558 |       import_electron.ipcRenderer.on("intelligence-refined-answer", subscription);
+  559 |       return () => {
+  560 |         import_electron.ipcRenderer.removeListener("intelligence-refined-answer", subscription);
+  561 |       };
+  562 |     },
+  563 |     onIntelligenceRecapToken: (callback) => {
+  564 |       const subscription = (_, data) => callback(data);
+  565 |       import_electron.ipcRenderer.on("intelligence-recap-token", subscription);
+  566 |       return () => {
+  567 |         import_electron.ipcRenderer.removeListener("intelligence-recap-token", subscription);
+  568 |       };
+  569 |     },
+  570 |     onIntelligenceRecap: (callback) => {
+  571 |       const subscription = (_, data) => callback(data);
+  572 |       import_electron.ipcRenderer.on("intelligence-recap", subscription);
+  573 |       return () => {
+  574 |         import_electron.ipcRenderer.removeListener("intelligence-recap", subscription);
+  575 |       };
+  576 |     },
+  577 |     onIntelligenceClarifyToken: (callback) => {
+  578 |       const subscription = (_, data) => callback(data);
+  579 |       import_electron.ipcRenderer.on("intelligence-clarify-token", subscription);
+  580 |       return () => {
+  581 |         import_electron.ipcRenderer.removeListener("intelligence-clarify-token", subscription);
+  582 |       };
+  583 |     },
+  584 |     onIntelligenceClarify: (callback) => {
+  585 |       const subscription = (_, data) => callback(data);
+  586 |       import_electron.ipcRenderer.on("intelligence-clarify", subscription);
+  587 |       return () => {
+  588 |         import_electron.ipcRenderer.removeListener("intelligence-clarify", subscription);
+  589 |       };
+  590 |     },
+  591 |     onIntelligenceFollowUpQuestionsToken: (callback) => {
+  592 |       const subscription = (_, data) => callback(data);
+  593 |       import_electron.ipcRenderer.on("intelligence-follow-up-questions-token", subscription);
+  594 |       return () => {
+  595 |         import_electron.ipcRenderer.removeListener("intelligence-follow-up-questions-token", subscription);
+  596 |       };
+  597 |     },
+  598 |     onIntelligenceFollowUpQuestionsUpdate: (callback) => {
+  599 |       const subscription = (_, data) => callback(data);
+  600 |       import_electron.ipcRenderer.on("intelligence-follow-up-questions-update", subscription);
+  601 |       return () => {
+  602 |         import_electron.ipcRenderer.removeListener("intelligence-follow-up-questions-update", subscription);
+  603 |       };
+  604 |     },
+  605 |     onIntelligenceManualStarted: (callback) => {
+  606 |       const subscription = () => callback();
+  607 |       import_electron.ipcRenderer.on("intelligence-manual-started", subscription);
+  608 |       return () => {
+  609 |         import_electron.ipcRenderer.removeListener("intelligence-manual-started", subscription);
+  610 |       };
+  611 |     },
+  612 |     onIntelligenceManualResult: (callback) => {
+  613 |       const subscription = (_, data) => callback(data);
+  614 |       import_electron.ipcRenderer.on("intelligence-manual-result", subscription);
+  615 |       return () => {
+  616 |         import_electron.ipcRenderer.removeListener("intelligence-manual-result", subscription);
+  617 |       };
+  618 |     },
+  619 |     onIntelligenceModeChanged: (callback) => {
+  620 |       const subscription = (_, data) => callback(data);
+  621 |       import_electron.ipcRenderer.on("intelligence-mode-changed", subscription);
+  622 |       return () => {
+  623 |         import_electron.ipcRenderer.removeListener("intelligence-mode-changed", subscription);
+  624 |       };
+  625 |     },
+  626 |     onIntelligenceError: (callback) => {
+  627 |       const subscription = (_, data) => callback(data);
+  628 |       import_electron.ipcRenderer.on("intelligence-error", subscription);
+  629 |       return () => {
+  630 |         import_electron.ipcRenderer.removeListener("intelligence-error", subscription);
+  631 |       };
+  632 |     },
+  633 |     onSessionReset: (callback) => {
+  634 |       const subscription = () => callback();
+  635 |       import_electron.ipcRenderer.on("session-reset", subscription);
+  636 |       return () => {
+  637 |         import_electron.ipcRenderer.removeListener("session-reset", subscription);
+  638 |       };
+  639 |     },
+  640 |     // Streaming Chat
+  641 |     streamGeminiChat: (message, imagePaths, context, options) => import_electron.ipcRenderer.invoke("gemini-chat-stream", message, imagePaths, context, options),
+  642 |     onGeminiStreamToken: (callback) => {
+  643 |       const subscription = (_, token) => callback(token);
+  644 |       import_electron.ipcRenderer.on("gemini-stream-token", subscription);
+  645 |       return () => {
+  646 |         import_electron.ipcRenderer.removeListener("gemini-stream-token", subscription);
+  647 |       };
+  648 |     },
+  649 |     onGeminiStreamDone: (callback) => {
+  650 |       const subscription = () => callback();
+  651 |       import_electron.ipcRenderer.on("gemini-stream-done", subscription);
+  652 |       return () => {
+  653 |         import_electron.ipcRenderer.removeListener("gemini-stream-done", subscription);
+  654 |       };
+  655 |     },
+  656 |     onGeminiStreamError: (callback) => {
+  657 |       const subscription = (_, error) => callback(error);
+  658 |       import_electron.ipcRenderer.on("gemini-stream-error", subscription);
+  659 |       return () => {
+  660 |         import_electron.ipcRenderer.removeListener("gemini-stream-error", subscription);
+  661 |       };
+  662 |     },
+  663 |     // Model Management
+  664 |     getDefaultModel: () => import_electron.ipcRenderer.invoke("get-default-model"),
+  665 |     setModel: (modelId) => import_electron.ipcRenderer.invoke("set-model", modelId),
+  666 |     setDefaultModel: (modelId) => import_electron.ipcRenderer.invoke("set-default-model", modelId),
+  667 |     toggleModelSelector: (coords) => import_electron.ipcRenderer.invoke("toggle-model-selector", coords),
+  668 |     modelSelectorCloseIfOpen: () => import_electron.ipcRenderer.invoke("model-selector:close-if-open"),
+  669 |     forceRestartOllama: () => import_electron.ipcRenderer.invoke("force-restart-ollama"),
+  670 |     // Settings Window
+  671 |     toggleSettingsWindow: (coords) => import_electron.ipcRenderer.invoke("toggle-settings-window", coords),
+  672 |     closeSettingsWindow: () => import_electron.ipcRenderer.invoke("close-settings-window"),
+  673 |     // Groq Fast Text Mode
+  674 |     getGroqFastTextMode: () => import_electron.ipcRenderer.invoke("get-groq-fast-text-mode"),
+  675 |     setGroqFastTextMode: (enabled) => import_electron.ipcRenderer.invoke("set-groq-fast-text-mode", enabled),
+  676 |     getCodexCliConfig: () => import_electron.ipcRenderer.invoke("get-codex-cli-config"),
+  677 |     setCodexCliConfig: (config) => import_electron.ipcRenderer.invoke("set-codex-cli-config", config),
+  678 |     testCodexCli: (config) => import_electron.ipcRenderer.invoke("test-codex-cli", config),
+  679 |     // Demo
+  680 |     seedDemo: () => import_electron.ipcRenderer.invoke("seed-demo"),
+  681 |     // Custom Providers
+  682 |     saveCustomProvider: (provider) => import_electron.ipcRenderer.invoke("save-custom-provider", provider),
+  683 |     getCustomProviders: () => import_electron.ipcRenderer.invoke("get-custom-providers"),
+  684 |     deleteCustomProvider: (id) => import_electron.ipcRenderer.invoke("delete-custom-provider", id),
+  685 |     // Follow-up Email
+  686 |     generateFollowupEmail: (input) => import_electron.ipcRenderer.invoke("generate-followup-email", input),
+  687 |     extractEmailsFromTranscript: (transcript) => import_electron.ipcRenderer.invoke("extract-emails-from-transcript", transcript),
+  688 |     getCalendarAttendees: (eventId) => import_electron.ipcRenderer.invoke("get-calendar-attendees", eventId),
+  689 |     openMailto: (params) => import_electron.ipcRenderer.invoke("open-mailto", params),
+  690 |     // Audio Test
+  691 |     startAudioTest: (deviceId) => import_electron.ipcRenderer.invoke("start-audio-test", deviceId),
+  692 |     stopAudioTest: () => import_electron.ipcRenderer.invoke("stop-audio-test"),
+  693 |     whisperDownloadModel: (modelName) => import_electron.ipcRenderer.invoke("whisper-download-model", modelName),
+  694 |     ensureOllamaRunning: () => import_electron.ipcRenderer.invoke("ensure-ollama-running"),
+  695 |     getOnlyInterviewerMode: () => import_electron.ipcRenderer.invoke("get-only-interviewer-mode"),
+  696 |     setOnlyInterviewerMode: (enabled) => import_electron.ipcRenderer.invoke("set-only-interviewer-mode", enabled),
+  697 |     getNoiseCancellationEnabled: () => import_electron.ipcRenderer.invoke("get-noise-cancellation-enabled"),
+  698 |     setNoiseCancellationEnabled: (enabled) => import_electron.ipcRenderer.invoke("set-noise-cancellation-enabled", enabled),
+  699 |     getMockInterviewMode: () => import_electron.ipcRenderer.invoke("get-mock-interview-mode"),
+  700 |     setMockInterviewMode: (enabled) => import_electron.ipcRenderer.invoke("set-mock-interview-mode", enabled),
+  701 |     onAudioTestLevel: (callback) => {
+  702 |       const subscription = (_, level) => callback(level);
+  703 |       import_electron.ipcRenderer.on("audio-test-level", subscription);
+  704 |       return () => {
+  705 |         import_electron.ipcRenderer.removeListener("audio-test-level", subscription);
+  706 |       };
+  707 |     },
+  708 |     // Database
+  709 |     flushDatabase: () => import_electron.ipcRenderer.invoke("flush-database"),
+  710 |     onUndetectableChanged: (callback) => {
+  711 |       const subscription = (_, state) => callback(state);
+  712 |       import_electron.ipcRenderer.on("undetectable-changed", subscription);
+  713 |       return () => {
+  714 |         import_electron.ipcRenderer.removeListener("undetectable-changed", subscription);
+  715 |       };
+  716 |     },
+  717 |     onOverlayMousePassthroughChanged: (callback) => {
+  718 |       const subscription = (_, enabled) => callback(enabled);
+  719 |       import_electron.ipcRenderer.on("overlay-mouse-passthrough-changed", subscription);
+  720 |       return () => {
+  721 |         import_electron.ipcRenderer.removeListener("overlay-mouse-passthrough-changed", subscription);
+  722 |       };
+  723 |     },
+  724 |     onGroqFastTextChanged: (callback) => {
+  725 |       const subscription = (_, enabled) => callback(enabled);
+  726 |       import_electron.ipcRenderer.on("groq-fast-text-changed", subscription);
+  727 |       return () => {
+  728 |         import_electron.ipcRenderer.removeListener("groq-fast-text-changed", subscription);
+  729 |       };
+  730 |     },
+  731 |     onModelChanged: (callback) => {
+  732 |       const subscription = (_, modelId) => callback(modelId);
+  733 |       import_electron.ipcRenderer.on("model-changed", subscription);
+  734 |       return () => {
+  735 |         import_electron.ipcRenderer.removeListener("model-changed", subscription);
+  736 |       };
+  737 |     },
+  738 |     onOllamaPullProgress: (callback) => {
+  739 |       const subscription = (_, data) => callback(data);
+  740 |       import_electron.ipcRenderer.on("ollama:pull-progress", subscription);
+  741 |       return () => {
+  742 |         import_electron.ipcRenderer.removeListener("ollama:pull-progress", subscription);
+  743 |       };
+  744 |     },
+  745 |     onOllamaPullComplete: (callback) => {
+  746 |       const subscription = () => callback();
+  747 |       import_electron.ipcRenderer.on("ollama:pull-complete", subscription);
+  748 |       return () => {
+  749 |         import_electron.ipcRenderer.removeListener("ollama:pull-complete", subscription);
+  750 |       };
+  751 |     },
+  752 |     // Theme API
+  753 |     getThemeMode: () => import_electron.ipcRenderer.invoke("theme:get-mode"),
+  754 |     setThemeMode: (mode) => import_electron.ipcRenderer.invoke("theme:set-mode", mode),
+  755 |     onThemeChanged: (callback) => {
+  756 |       const subscription = (_, data) => callback(data);
+  757 |       import_electron.ipcRenderer.on("theme:changed", subscription);
+  758 |       return () => {
+  759 |         import_electron.ipcRenderer.removeListener("theme:changed", subscription);
+  760 |       };
+  761 |     },
+  762 |     // Calendar API
+  763 |     calendarConnect: () => import_electron.ipcRenderer.invoke("calendar-connect"),
+  764 |     calendarDisconnect: () => import_electron.ipcRenderer.invoke("calendar-disconnect"),
+  765 |     getCalendarStatus: () => import_electron.ipcRenderer.invoke("get-calendar-status"),
+  766 |     getUpcomingEvents: () => import_electron.ipcRenderer.invoke("get-upcoming-events"),
+  767 |     calendarRefresh: () => import_electron.ipcRenderer.invoke("calendar-refresh"),
+  768 |     // Auto-Update
+  769 |     onUpdateAvailable: (callback) => {
+  770 |       const subscription = (_, info) => callback(info);
+  771 |       import_electron.ipcRenderer.on("update-available", subscription);
+  772 |       return () => {
+  773 |         import_electron.ipcRenderer.removeListener("update-available", subscription);
+  774 |       };
+  775 |     },
+  776 |     onUpdateDownloaded: (callback) => {
+  777 |       const subscription = (_, info) => callback(info);
+  778 |       import_electron.ipcRenderer.on("update-downloaded", subscription);
+  779 |       return () => {
+  780 |         import_electron.ipcRenderer.removeListener("update-downloaded", subscription);
+  781 |       };
+  782 |     },
+  783 |     onUpdateChecking: (callback) => {
+  784 |       const subscription = () => callback();
+  785 |       import_electron.ipcRenderer.on("update-checking", subscription);
+  786 |       return () => {
+  787 |         import_electron.ipcRenderer.removeListener("update-checking", subscription);
+  788 |       };
+  789 |     },
+  790 |     onUpdateNotAvailable: (callback) => {
+  791 |       const subscription = (_, info) => callback(info);
+  792 |       import_electron.ipcRenderer.on("update-not-available", subscription);
+  793 |       return () => {
+  794 |         import_electron.ipcRenderer.removeListener("update-not-available", subscription);
+  795 |       };
+  796 |     },
+  797 |     onUpdateError: (callback) => {
+  798 |       const subscription = (_, err) => callback(err);
+  799 |       import_electron.ipcRenderer.on("update-error", subscription);
+  800 |       return () => {
+  801 |         import_electron.ipcRenderer.removeListener("update-error", subscription);
+  802 |       };
+  803 |     },
+  804 |     onDownloadProgress: (callback) => {
+  805 |       const subscription = (_, progressObj) => callback(progressObj);
+  806 |       import_electron.ipcRenderer.on("download-progress", subscription);
+  807 |       return () => {
+  808 |         import_electron.ipcRenderer.removeListener("download-progress", subscription);
+  809 |       };
+  810 |     },
+  811 |     restartAndInstall: () => import_electron.ipcRenderer.invoke("quit-and-install-update"),
+  812 |     checkForUpdates: () => import_electron.ipcRenderer.invoke("check-for-updates"),
+  813 |     downloadUpdate: () => import_electron.ipcRenderer.invoke("download-update"),
+  814 |     testReleaseFetch: () => import_electron.ipcRenderer.invoke("test-release-fetch"),
+  815 |     // RAG API
+  816 |     ragQueryMeeting: (meetingId, query) => import_electron.ipcRenderer.invoke("rag:query-meeting", { meetingId, query }),
+  817 |     ragQueryLive: (query) => import_electron.ipcRenderer.invoke("rag:query-live", { query }),
+  818 |     ragQueryGlobal: (query) => import_electron.ipcRenderer.invoke("rag:query-global", { query }),
+  819 |     ragCancelQuery: (options) => import_electron.ipcRenderer.invoke("rag:cancel-query", options),
+  820 |     ragIsMeetingProcessed: (meetingId) => import_electron.ipcRenderer.invoke("rag:is-meeting-processed", meetingId),
+  821 |     ragGetQueueStatus: () => import_electron.ipcRenderer.invoke("rag:get-queue-status"),
+  822 |     ragRetryEmbeddings: () => import_electron.ipcRenderer.invoke("rag:retry-embeddings"),
+  823 |     onIncompatibleProviderWarning: (callback) => {
+  824 |       const subscription = (_, data) => callback(data);
+  825 |       import_electron.ipcRenderer.on("embedding:incompatible-provider-warning", subscription);
+  826 |       return () => {
+  827 |         import_electron.ipcRenderer.removeListener("embedding:incompatible-provider-warning", subscription);
+  828 |       };
+  829 |     },
+  830 |     reindexIncompatibleMeetings: () => import_electron.ipcRenderer.invoke("rag:reindex-incompatible-meetings"),
+  831 |     onRAGStreamChunk: (callback) => {
+  832 |       const subscription = (_, data) => callback(data);
+  833 |       import_electron.ipcRenderer.on("rag:stream-chunk", subscription);
+  834 |       return () => {
+  835 |         import_electron.ipcRenderer.removeListener("rag:stream-chunk", subscription);
+  836 |       };
+  837 |     },
+  838 |     onRAGStreamComplete: (callback) => {
+  839 |       const subscription = (_, data) => callback(data);
+  840 |       import_electron.ipcRenderer.on("rag:stream-complete", subscription);
+  841 |       return () => {
+  842 |         import_electron.ipcRenderer.removeListener("rag:stream-complete", subscription);
+  843 |       };
+  844 |     },
+  845 |     onRAGStreamError: (callback) => {
+  846 |       const subscription = (_, data) => callback(data);
+  847 |       import_electron.ipcRenderer.on("rag:stream-error", subscription);
+  848 |       return () => {
+  849 |         import_electron.ipcRenderer.removeListener("rag:stream-error", subscription);
+  850 |       };
+  851 |     },
+  852 |     // Keybind Management
+  853 |     getKeybinds: () => import_electron.ipcRenderer.invoke("keybinds:get-all"),
+  854 |     setKeybind: (id, accelerator) => import_electron.ipcRenderer.invoke("keybinds:set", id, accelerator),
+  855 |     resetKeybinds: () => import_electron.ipcRenderer.invoke("keybinds:reset"),
+  856 |     onKeybindsUpdate: (callback) => {
+  857 |       const subscription = (_, keybinds) => callback(keybinds);
+  858 |       import_electron.ipcRenderer.on("keybinds:update", subscription);
+  859 |       return () => {
+  860 |         import_electron.ipcRenderer.removeListener("keybinds:update", subscription);
+  861 |       };
+  862 |     },
+  863 |     onKeybindRegistrationFailed: (callback) => {
+  864 |       const subscription = (_, data) => callback(data);
+  865 |       import_electron.ipcRenderer.on("keybinds:registration-failed", subscription);
+  866 |       return () => {
+  867 |         import_electron.ipcRenderer.removeListener("keybinds:registration-failed", subscription);
+  868 |       };
+  869 |     },
+  870 |     // Global shortcut listener — fired stealthily from main process without focusing the window
+  871 |     onGlobalShortcut: (callback) => {
+  872 |       const subscription = (_, data) => callback(data);
+  873 |       import_electron.ipcRenderer.on("global-shortcut", subscription);
+  874 |       return () => {
+  875 |         import_electron.ipcRenderer.removeListener("global-shortcut", subscription);
+  876 |       };
+  877 |     },
+  878 |     // Stealth keyboard tap bridge
+  879 |     stealthTapAvailable: () => import_electron.ipcRenderer.invoke("stealth-tap:available"),
+  880 |     stealthTapPermissionGranted: () => import_electron.ipcRenderer.invoke("stealth-tap:permission-granted"),
+  881 |     stealthTapRequestPermission: () => import_electron.ipcRenderer.invoke("stealth-tap:request-permission"),
+  882 |     stealthTapOpenSettings: () => import_electron.ipcRenderer.invoke("stealth-tap:open-settings"),
+  883 |     stealthTapIsActive: () => import_electron.ipcRenderer.invoke("stealth-tap:is-active"),
+  884 |     stealthTapStop: () => import_electron.ipcRenderer.invoke("stealth-tap:stop"),
+  885 |     stealthTapStart: () => import_electron.ipcRenderer.invoke("stealth-tap:start"),
+  886 |     stealthTapShouldAutoEngage: () => import_electron.ipcRenderer.invoke("stealth-tap:should-auto-engage"),
+  887 |     onStealthTapState: (cb) => {
+  888 |       const sub = (_, state) => cb(state);
+  889 |       import_electron.ipcRenderer.on("stealth-tap-state", sub);
+  890 |       return () => {
+  891 |         import_electron.ipcRenderer.removeListener("stealth-tap-state", sub);
+  892 |       };
+  893 |     },
+  894 |     onStealthKeyCaptured: (cb) => {
+  895 |       const sub = (_, ev) => cb(ev);
+  896 |       import_electron.ipcRenderer.on("stealth-key-captured", sub);
+  897 |       return () => {
+  898 |         import_electron.ipcRenderer.removeListener("stealth-key-captured", sub);
+  899 |       };
+  900 |     },
+  901 |     // Donation API
+  902 |     getDonationStatus: () => import_electron.ipcRenderer.invoke("get-donation-status"),
+  903 |     markDonationToastShown: () => import_electron.ipcRenderer.invoke("mark-donation-toast-shown"),
+  904 |     setDonationComplete: () => import_electron.ipcRenderer.invoke("set-donation-complete"),
+  905 |     // Profile Engine API
+  906 |     profileUploadResume: (filePath) => import_electron.ipcRenderer.invoke("profile:upload-resume", filePath),
+  907 |     profileGetStatus: () => import_electron.ipcRenderer.invoke("profile:get-status"),
+  908 |     profileSetMode: (enabled) => import_electron.ipcRenderer.invoke("profile:set-mode", enabled),
+  909 |     profileDelete: () => import_electron.ipcRenderer.invoke("profile:delete"),
+  910 |     profileGetProfile: () => import_electron.ipcRenderer.invoke("profile:get-profile"),
+  911 |     profileSelectFile: () => import_electron.ipcRenderer.invoke("profile:select-file"),
+  912 |     // JD & Research API
+  913 |     profileUploadJD: (filePath) => import_electron.ipcRenderer.invoke("profile:upload-jd", filePath),
+  914 |     profileDeleteJD: () => import_electron.ipcRenderer.invoke("profile:delete-jd"),
+  915 |     profileResearchCompany: (companyName) => import_electron.ipcRenderer.invoke("profile:research-company", companyName),
+  916 |     profileGenerateNegotiation: (force) => import_electron.ipcRenderer.invoke("profile:generate-negotiation", force),
+  917 |     profileGetNegotiationState: () => import_electron.ipcRenderer.invoke("profile:get-negotiation-state"),
+  918 |     profileResetNegotiation: () => import_electron.ipcRenderer.invoke("profile:reset-negotiation"),
+  919 |     profileGetNotes: () => import_electron.ipcRenderer.invoke("profile:get-notes"),
+  920 |     profileSaveNotes: (content) => import_electron.ipcRenderer.invoke("profile:save-notes", content),
+  921 |     // Tavily Search API
+  922 |     setTavilyApiKey: (apiKey) => import_electron.ipcRenderer.invoke("set-tavily-api-key", apiKey),
+  923 |     // Dynamic Model Discovery
+  924 |     fetchProviderModels: (provider, apiKey) => import_electron.ipcRenderer.invoke("fetch-provider-models", provider, apiKey),
+  925 |     setProviderPreferredModel: (provider, modelId) => import_electron.ipcRenderer.invoke("set-provider-preferred-model", provider, modelId),
+  926 |     // License Management
+  927 |     licenseActivate: (key) => import_electron.ipcRenderer.invoke("license:activate", key),
+  928 |     licenseCheckPremium: () => import_electron.ipcRenderer.invoke("license:check-premium"),
+  929 |     licenseGetDetails: () => import_electron.ipcRenderer.invoke("license:get-details"),
+  930 |     licenseCheckPremiumAsync: () => import_electron.ipcRenderer.invoke("license:check-premium-async"),
+  931 |     licenseDeactivate: () => import_electron.ipcRenderer.invoke("license:deactivate"),
+  932 |     licenseGetHardwareId: () => import_electron.ipcRenderer.invoke("license:get-hardware-id"),
+  933 |     onLicenseStatusChanged: (callback) => {
+  934 |       const subscription = (_, data) => callback(data);
+  935 |       import_electron.ipcRenderer.on("license-status-changed", subscription);
+  936 |       return () => {
+  937 |         import_electron.ipcRenderer.removeListener("license-status-changed", subscription);
+  938 |       };
+  939 |     },
+  940 |     onModesActiveCleared: (callback) => {
+  941 |       const subscription = () => callback();
+  942 |       import_electron.ipcRenderer.on("modes-active-cleared", subscription);
+  943 |       return () => {
+  944 |         import_electron.ipcRenderer.removeListener("modes-active-cleared", subscription);
+  945 |       };
+  946 |     },
+  947 |     // Overlay Opacity (Stealth Mode)
+  948 |     setOverlayOpacity: (opacity) => import_electron.ipcRenderer.invoke("set-overlay-opacity", opacity),
+  949 |     onOverlayOpacityChanged: (callback) => {
+  950 |       const subscription = (_, opacity) => callback(opacity);
+  951 |       import_electron.ipcRenderer.on("overlay-opacity-changed", subscription);
+  952 |       return () => {
+  953 |         import_electron.ipcRenderer.removeListener("overlay-opacity-changed", subscription);
+  954 |       };
+  955 |     },
+  956 |     // Verbose / Debug Logging
+  957 |     getVerboseLogging: () => import_electron.ipcRenderer.invoke("get-verbose-logging"),
+  958 |     setVerboseLogging: (enabled) => import_electron.ipcRenderer.invoke("set-verbose-logging", enabled),
+  959 |     getMeetingRetention: () => import_electron.ipcRenderer.invoke("get-meeting-retention"),
+  960 |     setMeetingRetention: (retention) => import_electron.ipcRenderer.invoke("set-meeting-retention", retention),
+  961 |     onMeetingRetentionChanged: (callback) => {
+  962 |       const subscription = (_, retention) => callback(retention);
+  963 |       import_electron.ipcRenderer.on("meeting-retention-changed", subscription);
+  964 |       return () => {
+  965 |         import_electron.ipcRenderer.removeListener("meeting-retention-changed", subscription);
+  966 |       };
+  967 |     },
+  968 |     getProviderDataScopes: () => import_electron.ipcRenderer.invoke("get-provider-data-scopes"),
+  969 |     setProviderDataScopes: (scopes) => import_electron.ipcRenderer.invoke("set-provider-data-scopes", scopes),
+  970 |     onProviderDataScopesChanged: (callback) => {
+  971 |       const subscription = (_, scopes) => callback(scopes);
+  972 |       import_electron.ipcRenderer.on("provider-data-scopes-changed", subscription);
+  973 |       return () => {
+  974 |         import_electron.ipcRenderer.removeListener("provider-data-scopes-changed", subscription);
+  975 |       };
+  976 |     },
+  977 |     getScreenUnderstandingMode: () => import_electron.ipcRenderer.invoke("get-screen-understanding-mode"),
+  978 |     setScreenUnderstandingMode: (mode) => import_electron.ipcRenderer.invoke("set-screen-understanding-mode", mode),
+  979 |     onScreenUnderstandingModeChanged: (callback) => {
+  980 |       const subscription = (_, mode) => callback(mode);
+  981 |       import_electron.ipcRenderer.on("screen-understanding-mode-changed", subscription);
+  982 |       return () => {
+  983 |         import_electron.ipcRenderer.removeListener("screen-understanding-mode-changed", subscription);
+  984 |       };
+  985 |     },
+  986 |     getTechnicalInterviewVisionFirst: () => import_electron.ipcRenderer.invoke("get-technical-interview-vision-first"),
+  987 |     setTechnicalInterviewVisionFirst: (enabled) => import_electron.ipcRenderer.invoke("set-technical-interview-vision-first", enabled),
+  988 |     onTechnicalInterviewVisionFirstChanged: (callback) => {
+  989 |       const subscription = (_, enabled) => callback(enabled);
+  990 |       import_electron.ipcRenderer.on("technical-interview-vision-first-changed", subscription);
+  991 |       return () => {
+  992 |         import_electron.ipcRenderer.removeListener("technical-interview-vision-first-changed", subscription);
+  993 |       };
+  994 |     },
+  995 |     // Deprecated aliases — kept so renderer builds compiled against the old API keep working.
+  996 |     getTechnicalInterviewDirectVision: () => import_electron.ipcRenderer.invoke("get-technical-interview-direct-vision"),
+  997 |     setTechnicalInterviewDirectVision: (enabled) => import_electron.ipcRenderer.invoke("set-technical-interview-direct-vision", enabled),
+  998 |     onTechnicalInterviewDirectVisionChanged: (callback) => {
+  999 |       const subscription = (_, enabled) => callback(enabled);
+ 1000 |       import_electron.ipcRenderer.on("technical-interview-vision-first-changed", subscription);
+ 1001 |       return () => {
+ 1002 |         import_electron.ipcRenderer.removeListener("technical-interview-vision-first-changed", subscription);
+ 1003 |       };
+ 1004 |     },
+ 1005 |     getLogFilePath: () => import_electron.ipcRenderer.invoke("get-log-file-path"),
+ 1006 |     openLogFile: () => import_electron.ipcRenderer.invoke("open-log-file"),
+ 1007 |     // Arch
+ 1008 |     getArch: () => import_electron.ipcRenderer.invoke("get-arch"),
+ 1009 |     getOsVersion: () => import_electron.ipcRenderer.invoke("get-os-version"),
+ 1010 |     // Cropper API
+ 1011 |     cropperConfirmed: (bounds) => import_electron.ipcRenderer.send("cropper-confirmed", bounds),
+ 1012 |     cropperCancelled: () => import_electron.ipcRenderer.send("cropper-cancelled"),
+ 1013 |     onResetCropper: (callback) => {
+ 1014 |       const subscription = (_, data) => callback(data);
+ 1015 |       import_electron.ipcRenderer.on("reset-cropper", subscription);
+ 1016 |       return () => {
+ 1017 |         import_electron.ipcRenderer.removeListener("reset-cropper", subscription);
+ 1018 |       };
+ 1019 |     },
+ 1020 |     // Platform
+ 1021 |     platform: process.platform,
+ 1022 |     // Modes API
+ 1023 |     modesGetAll: () => import_electron.ipcRenderer.invoke("modes:get-all"),
+ 1024 |     modesGetActive: () => import_electron.ipcRenderer.invoke("modes:get-active"),
+ 1025 |     modesCreate: (params) => import_electron.ipcRenderer.invoke("modes:create", params),
+ 1026 |     modesUpdate: (id, updates) => import_electron.ipcRenderer.invoke("modes:update", id, updates),
+ 1027 |     modesDelete: (id) => import_electron.ipcRenderer.invoke("modes:delete", id),
+ 1028 |     modesSetActive: (id) => import_electron.ipcRenderer.invoke("modes:set-active", id),
+ 1029 |     modesGetReferenceFiles: (modeId) => import_electron.ipcRenderer.invoke("modes:get-reference-files", modeId),
+ 1030 |     modesUploadReferenceFile: (modeId) => import_electron.ipcRenderer.invoke("modes:upload-reference-file", modeId),
+ 1031 |     modesDeleteReferenceFile: (id) => import_electron.ipcRenderer.invoke("modes:delete-reference-file", id),
+ 1032 |     modesGetNoteSections: (modeId) => import_electron.ipcRenderer.invoke("modes:get-note-sections", modeId),
+ 1033 |     modesAddNoteSection: (modeId, title, description) => import_electron.ipcRenderer.invoke("modes:add-note-section", modeId, title, description),
+ 1034 |     modesUpdateNoteSection: (id, updates) => import_electron.ipcRenderer.invoke("modes:update-note-section", id, updates),
+ 1035 |     modesDeleteNoteSection: (id) => import_electron.ipcRenderer.invoke("modes:delete-note-section", id),
+ 1036 |     modesRemoveAllNoteSections: (modeId) => import_electron.ipcRenderer.invoke("modes:remove-all-note-sections", modeId)
+ 1037 |   });
+ 1038 |   electronAPIExposed = true;
+ 1039 | } catch (err) {
+ 1040 |   electronAPIInitError = err instanceof Error ? err.message : String(err);
+ 1041 |   console.error("[Preload] Failed to expose electronAPI:", err);
+ 1042 |   try {
+ 1043 |     import_electron.contextBridge.exposeInMainWorld("electronAPI", {
+ 1044 |       __initError: electronAPIInitError,
+ 1045 |       getInitError: () => electronAPIInitError,
+ 1046 |       isReady: () => electronAPIExposed
+ 1047 |     });
+ 1048 |   } catch (fallbackErr) {
+ 1049 |     console.error("[Preload] Failed to expose fallback electronAPI:", fallbackErr);
+ 1050 |   }
+ 1051 | }
+ 1052 | if (!electronAPIExposed) {
+ 1053 |   try {
+ 1054 |     import_electron.contextBridge.exposeInMainWorld("electronAPI", {
+ 1055 |       __initError: electronAPIInitError,
+ 1056 |       getInitError: () => electronAPIInitError,
+ 1057 |       isReady: () => false
+ 1058 |     });
+ 1059 |   } catch (fallbackErr) {
+ 1060 |     console.error("[Preload] Failed to expose fallback electronAPI:", fallbackErr);
+ 1061 |   }
+ 1062 | }
+ 1063 | (function patchRendererConsole() {
+ 1064 |   let _verbose = false;
+ 1065 |   const _origLog = console.log.bind(console);
+ 1066 |   const _origWarn = console.warn.bind(console);
+ 1067 |   const _origError = console.error.bind(console);
+ 1068 |   function serialize(...args) {
+ 1069 |     return args.map((a) => {
+ 1070 |       if (a instanceof Error) return a.stack || a.message;
+ 1071 |       if (typeof a === "object") {
+ 1072 |         try {
+ 1073 |           return JSON.stringify(a);
+ 1074 |         } catch {
+ 1075 |           return String(a);
+ 1076 |         }
+ 1077 |       }
+ 1078 |       return String(a);
+ 1079 |     }).join(" ");
+ 1080 |   }
+ 1081 |   console.log = (...args) => {
+ 1082 |     _origLog(...args);
+ 1083 |     if (_verbose) import_electron.ipcRenderer.send("forward-log-to-file", "log", serialize(...args));
+ 1084 |   };
+ 1085 |   console.warn = (...args) => {
+ 1086 |     _origWarn(...args);
+ 1087 |     if (_verbose) import_electron.ipcRenderer.send("forward-log-to-file", "warn", serialize(...args));
+ 1088 |   };
+ 1089 |   console.error = (...args) => {
+ 1090 |     _origError(...args);
+ 1091 |     if (_verbose) import_electron.ipcRenderer.send("forward-log-to-file", "error", serialize(...args));
+ 1092 |   };
+ 1093 |   import_electron.ipcRenderer.invoke("get-verbose-logging").then((v) => {
+ 1094 |     _verbose = v;
+ 1095 |   }).catch(() => {
+ 1096 |   });
+ 1097 |   import_electron.ipcRenderer.on("verbose-logging-changed", (_event, enabled) => {
+ 1098 |     _verbose = enabled;
+ 1099 |   });
+ 1100 | })();
+ 1101 | // Annotate the CommonJS export names for ESM import in node:
+ 1102 | 0 && (module.exports = {
+ 1103 |   PROCESSING_EVENTS
+ 1104 | });
+ 1105 | //# sourceMappingURL=preload.js.map
+
+===== FILE: dist-electron/electron/speechPreload.js | total lines: 8 =====
+    1 | // electron/speechPreload.ts
+    2 | var import_electron = require("electron");
+    3 | import_electron.contextBridge.exposeInMainWorld("speechAPI", {
+    4 |   sendTranscript: (data) => import_electron.ipcRenderer.send("web-speech-transcript", data),
+    5 |   sendError: (error) => import_electron.ipcRenderer.send("web-speech-error", error),
+    6 |   sendReady: () => import_electron.ipcRenderer.send("web-speech-ready")
+    7 | });
+    8 | //# sourceMappingURL=speechPreload.js.map
+
+===== FILE: dist-electron/electron/tsconfig.json | total lines: 38 =====
+    1 | 
+    2 | {
+    3 |   "compilerOptions": {
+    4 |     "target": "ESNext",
+    5 |     "module": "CommonJS",
+    6 |     "allowJs": true,
+    7 |     "skipLibCheck": true,
+    8 |     "esModuleInterop": true,
+    9 |     "noImplicitAny": true,
+   10 |     "sourceMap": true,
+   11 |     "jsx": "react-jsx",
+   12 |     "baseUrl": ".",
+   13 |     "rootDir": "..",
+   14 |     "outDir": "../dist-electron",
+   15 |     "moduleResolution": "node",
+   16 |     "resolveJsonModule": true
+   17 |   },
+   18 |   "include": [
+   19 |     "**/*.ts",
+   20 |     "**/*.js",
+   21 |     "../premium/electron/**/*.ts"
+   22 |   ],
+   23 |   "exclude": [
+   24 |     "db/seedDemo.ts",
+   25 |     "db/test-db.ts",
+   26 |     "test/**",
+   27 |     "**/* - Backup.ts",
+   28 |     "**/* - backup*.ts",
+   29 |     "**/* -  backup*.ts",
+   30 |     "EnterpriseArchitecture.ts",
+   31 |     "WindowManager.ts",
+   32 |     "main/AnalyticsService.ts",
+   33 |     "main/SafeIPC.ts",
+   34 |     "main/SidecarManager.ts",
+   35 |     "main/STTErrorHandler.ts",
+   36 |     "sidecar/**"
+   37 |   ]
+   38 | }
+
+===== FILE: dist-electron/electron/verboseLog.js | total lines: 36 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/verboseLog.ts
+   20 | var verboseLog_exports = {};
+   21 | __export(verboseLog_exports, {
+   22 |   isVerboseLogging: () => isVerboseLogging,
+   23 |   setVerboseLoggingFlag: () => setVerboseLoggingFlag
+   24 | });
+   25 | module.exports = __toCommonJS(verboseLog_exports);
+   26 | var _verbose = false;
+   27 | var isVerboseLogging = () => _verbose;
+   28 | var setVerboseLoggingFlag = (enabled) => {
+   29 |   _verbose = enabled;
+   30 | };
+   31 | // Annotate the CommonJS export names for ESM import in node:
+   32 | 0 && (module.exports = {
+   33 |   isVerboseLogging,
+   34 |   setVerboseLoggingFlag
+   35 | });
+   36 | //# sourceMappingURL=verboseLog.js.map
+
+===== FILE: dist-electron/electron/audio/AudioDevices.js | total lines: 285 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __esm = (fn, res) => function __init() {
+    8 |   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // electron/services/SettingsManager.ts
+   33 | var SettingsManager_exports = {};
+   34 | __export(SettingsManager_exports, {
+   35 |   SettingsManager: () => SettingsManager,
+   36 |   VALID_SCREEN_UNDERSTANDING_MODES: () => VALID_SCREEN_UNDERSTANDING_MODES
+   37 | });
+   38 | var import_electron, import_fs, import_path, VALID_SCREEN_UNDERSTANDING_MODES, LEGACY_SCREEN_MODE_MIGRATION, SettingsManager;
+   39 | var init_SettingsManager = __esm({
+   40 |   "electron/services/SettingsManager.ts"() {
+   41 |     import_electron = require("electron");
+   42 |     import_fs = __toESM(require("fs"));
+   43 |     import_path = __toESM(require("path"));
+   44 |     VALID_SCREEN_UNDERSTANDING_MODES = ["vision_first", "vision_only", "private_vision"];
+   45 |     LEGACY_SCREEN_MODE_MIGRATION = {
+   46 |       auto: "vision_first",
+   47 |       balanced: "vision_first",
+   48 |       best: "vision_first",
+   49 |       fast: "vision_first",
+   50 |       ocr_only: "vision_first",
+   51 |       private: "private_vision"
+   52 |     };
+   53 |     SettingsManager = class _SettingsManager {
+   54 |       static instance;
+   55 |       settings = {};
+   56 |       settingsPath;
+   57 |       constructor() {
+   58 |         if (!import_electron.app.isReady()) {
+   59 |           throw new Error("[SettingsManager] Cannot initialize before app.whenReady()");
+   60 |         }
+   61 |         this.settingsPath = import_path.default.join(import_electron.app.getPath("userData"), "settings.json");
+   62 |         this.loadSettings();
+   63 |       }
+   64 |       static getInstance() {
+   65 |         if (!_SettingsManager.instance) {
+   66 |           _SettingsManager.instance = new _SettingsManager();
+   67 |         }
+   68 |         return _SettingsManager.instance;
+   69 |       }
+   70 |       get(key) {
+   71 |         return this.settings[key];
+   72 |       }
+   73 |       set(key, value) {
+   74 |         this.settings[key] = value;
+   75 |         this.saveSettings();
+   76 |       }
+   77 |       // Resolved screen-understanding mode with default and runtime validation.
+   78 |       // Use this instead of get('screenUnderstandingMode') from callers so the default applies consistently.
+   79 |       getScreenUnderstandingMode() {
+   80 |         const stored = this.settings.screenUnderstandingMode;
+   81 |         if (stored && VALID_SCREEN_UNDERSTANDING_MODES.includes(stored)) {
+   82 |           return stored;
+   83 |         }
+   84 |         return "vision_first";
+   85 |       }
+   86 |       setScreenUnderstandingMode(mode) {
+   87 |         if (!VALID_SCREEN_UNDERSTANDING_MODES.includes(mode)) {
+   88 |           throw new Error(`[SettingsManager] Invalid screenUnderstandingMode: ${mode}`);
+   89 |         }
+   90 |         this.settings.screenUnderstandingMode = mode;
+   91 |         this.saveSettings();
+   92 |       }
+   93 |       getTechnicalInterviewVisionFirst() {
+   94 |         return this.settings.technicalInterviewVisionFirst !== false;
+   95 |       }
+   96 |       loadSettings() {
+   97 |         try {
+   98 |           if (import_fs.default.existsSync(this.settingsPath)) {
+   99 |             const data = import_fs.default.readFileSync(this.settingsPath, "utf8");
+  100 |             try {
+  101 |               const parsed = JSON.parse(data);
+  102 |               if (typeof parsed === "object" && parsed !== null) {
+  103 |                 this.settings = parsed;
+  104 |                 this.migrateLegacySettings();
+  105 |                 console.log("[SettingsManager] Settings loaded successfully", { keys: Object.keys(this.settings).length });
+  106 |               } else {
+  107 |                 throw new Error("Settings JSON is not a valid object");
+  108 |               }
+  109 |             } catch (parseError) {
+  110 |               console.error("[SettingsManager] Failed to parse settings.json. Continuing with empty settings. Error:", parseError);
+  111 |               this.settings = {};
+  112 |             }
+  113 |             console.log("[SettingsManager] Settings loaded");
+  114 |           }
+  115 |         } catch (e) {
+  116 |           console.error("[SettingsManager] Failed to read settings file:", e);
+  117 |           this.settings = {};
+  118 |         }
+  119 |       }
+  120 |       // Normalize legacy screen-understanding mode values written by older builds.
+  121 |       // Runs once on load; rewrites settings.json if any migration was applied.
+  122 |       migrateLegacySettings() {
+  123 |         const raw = this.settings.screenUnderstandingMode;
+  124 |         if (!raw) return;
+  125 |         if (VALID_SCREEN_UNDERSTANDING_MODES.includes(raw)) return;
+  126 |         const migrated = LEGACY_SCREEN_MODE_MIGRATION[raw];
+  127 |         if (migrated) {
+  128 |           console.warn(`[SettingsManager] Migrating legacy screenUnderstandingMode "${raw}" \u2192 "${migrated}" (OCR runtime path removed)`);
+  129 |           this.settings.screenUnderstandingMode = migrated;
+  130 |           this.saveSettings();
+  131 |         } else {
+  132 |           console.warn(`[SettingsManager] Unknown legacy screenUnderstandingMode "${raw}" \u2014 defaulting to vision_first`);
+  133 |           this.settings.screenUnderstandingMode = "vision_first";
+  134 |           this.saveSettings();
+  135 |         }
+  136 |       }
+  137 |       saveSettings() {
+  138 |         try {
+  139 |           const tmpPath = this.settingsPath + ".tmp";
+  140 |           import_fs.default.writeFileSync(tmpPath, JSON.stringify(this.settings, null, 2));
+  141 |           import_fs.default.renameSync(tmpPath, this.settingsPath);
+  142 |         } catch (e) {
+  143 |           console.error("[SettingsManager] Failed to save settings:", e);
+  144 |         }
+  145 |       }
+  146 |     };
+  147 |   }
+  148 | });
+  149 | 
+  150 | // electron/audio/AudioDevices.ts
+  151 | var AudioDevices_exports = {};
+  152 | __export(AudioDevices_exports, {
+  153 |   AudioDevices: () => AudioDevices
+  154 | });
+  155 | module.exports = __toCommonJS(AudioDevices_exports);
+  156 | 
+  157 | // electron/audio/nativeModuleLoader.ts
+  158 | var import_path2 = __toESM(require("path"));
+  159 | var REQUIRED_METHODS = ["getHardwareId", "verifyGumroadKey", "getInputDevices", "getOutputDevices"];
+  160 | var REQUIRED_CONSTRUCTORS = ["SystemAudioCapture", "MicrophoneCapture"];
+  161 | var SOFT_REQUIRED_METHODS = ["verifyDodoKey", "validateDodoKey", "deactivateDodoKey"];
+  162 | function validateNativeModule(mod) {
+  163 |   for (const fn of REQUIRED_METHODS) {
+  164 |     if (typeof mod[fn] !== "function") {
+  165 |       throw new Error(`NativeModule: missing or invalid method "${fn}" (expected function, got ${typeof mod[fn]})`);
+  166 |     }
+  167 |   }
+  168 |   for (const cls of REQUIRED_CONSTRUCTORS) {
+  169 |     if (typeof mod[cls] !== "function") {
+  170 |       throw new Error(`NativeModule: missing or invalid constructor "${cls}" (expected constructor, got ${typeof mod[cls]})`);
+  171 |     }
+  172 |   }
+  173 |   for (const fn of SOFT_REQUIRED_METHODS) {
+  174 |     if (typeof mod[fn] !== "function") {
+  175 |       console.warn(
+  176 |         `[nativeModuleLoader] WARNING: optional method "${fn}" not found in binary \u2014 Dodo license validation/deactivation will be unavailable until binary is rebuilt.`
+  177 |       );
+  178 |     }
+  179 |   }
+  180 |   let result;
+  181 |   try {
+  182 |     result = mod.getInputDevices();
+  183 |   } catch (e) {
+  184 |     const msg = e instanceof Error ? e.message : String(e);
+  185 |     throw new Error(`NativeModule: functional smoke-test threw (${msg}) \u2014 likely loaded asar stub instead of real binary`);
+  186 |   }
+  187 |   if (!Array.isArray(result)) {
+  188 |     throw new Error(
+  189 |       `NativeModule: getInputDevices() returned ${typeof result} instead of Array \u2014 likely loaded asar stub instead of real binary`
+  190 |     );
+  191 |   }
+  192 | }
+  193 | function getNativeBinaryName() {
+  194 |   const { platform, arch } = process;
+  195 |   const map = {
+  196 |     win32: {
+  197 |       x64: "index.win32-x64-msvc.node",
+  198 |       ia32: "index.win32-ia32-msvc.node",
+  199 |       arm64: "index.win32-arm64-msvc.node"
+  200 |     },
+  201 |     darwin: { x64: "index.darwin-x64.node", arm64: "index.darwin-arm64.node" },
+  202 |     linux: { x64: "index.linux-x64-gnu.node", arm64: "index.linux-arm64-gnu.node" }
+  203 |   };
+  204 |   return map[platform]?.[arch] ?? `index.${platform}-${arch}.node`;
+  205 | }
+  206 | var cached = void 0;
+  207 | function loadNativeModule() {
+  208 |   if (cached !== void 0) return cached;
+  209 |   let appPath;
+  210 |   let isDev = false;
+  211 |   let verboseLogging = false;
+  212 |   try {
+  213 |     const { app: app2 } = require("electron");
+  214 |     appPath = app2.getAppPath();
+  215 |     isDev = process.env.NODE_ENV === "development" && !app2.isPackaged;
+  216 |   } catch (e) {
+  217 |     console.error("[nativeModuleLoader] app.getAppPath() not available:", e);
+  218 |     cached = null;
+  219 |     return null;
+  220 |   }
+  221 |   try {
+  222 |     const { SettingsManager: SettingsManager2 } = (init_SettingsManager(), __toCommonJS(SettingsManager_exports));
+  223 |     verboseLogging = !!SettingsManager2.getInstance().get("verboseLogging");
+  224 |   } catch {
+  225 |   }
+  226 |   const binary = getNativeBinaryName();
+  227 |   const packagedPath = process.resourcesPath ? import_path2.default.join(process.resourcesPath, "app.asar.unpacked", "native-module", binary) : null;
+  228 |   const devPath = import_path2.default.join(appPath, "native-module", binary);
+  229 |   const devFallbackPath = import_path2.default.join(appPath, "..", "native-module", binary);
+  230 |   const candidates = isDev ? [devPath, devFallbackPath, ...packagedPath ? [packagedPath] : []] : [...packagedPath ? [packagedPath] : [], devPath, devFallbackPath];
+  231 |   for (const filePath of candidates) {
+  232 |     try {
+  233 |       const mod = require(filePath);
+  234 |       validateNativeModule(mod);
+  235 |       cached = mod;
+  236 |       if (verboseLogging) {
+  237 |         console.log(`[nativeModuleLoader] Loaded ${binary} from: ${filePath}`);
+  238 |       }
+  239 |       return cached;
+  240 |     } catch (err) {
+  241 |       const msg = err instanceof Error ? err.message : String(err);
+  242 |       if (verboseLogging) {
+  243 |         console.warn(`[nativeModuleLoader] Could not load from ${filePath}: ${msg}`);
+  244 |       }
+  245 |     }
+  246 |   }
+  247 |   console.error(`[nativeModuleLoader] Failed to load ${binary} from all ${candidates.length} candidate paths.`);
+  248 |   cached = null;
+  249 |   return null;
+  250 | }
+  251 | 
+  252 | // electron/audio/AudioDevices.ts
+  253 | var NativeModule = loadNativeModule();
+  254 | var { getInputDevices, getOutputDevices } = NativeModule || {};
+  255 | var AudioDevices = class {
+  256 |   static getInputDevices() {
+  257 |     if (!getInputDevices) {
+  258 |       console.warn("[AudioDevices] Native functionality not available");
+  259 |       return [];
+  260 |     }
+  261 |     try {
+  262 |       return getInputDevices();
+  263 |     } catch (e) {
+  264 |       console.error("[AudioDevices] Failed to get input devices:", e);
+  265 |       return [];
+  266 |     }
+  267 |   }
+  268 |   static getOutputDevices() {
+  269 |     if (!getOutputDevices) {
+  270 |       console.warn("[AudioDevices] Native functionality not available");
+  271 |       return [];
+  272 |     }
+  273 |     try {
+  274 |       return getOutputDevices();
+  275 |     } catch (e) {
+  276 |       console.error("[AudioDevices] Failed to get output devices:", e);
+  277 |       return [];
+  278 |     }
+  279 |   }
+  280 | };
+  281 | // Annotate the CommonJS export names for ESM import in node:
+  282 | 0 && (module.exports = {
+  283 |   AudioDevices
+  284 | });
+  285 | //# sourceMappingURL=AudioDevices.js.map
+

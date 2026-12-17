@@ -1,0 +1,3552 @@
+===== FILE: dist-electron/electron/rag/RAGManager.js | total lines: 3550 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __esm = (fn, res) => function __init() {
+    8 |   return fn && (res = (0, fn[__getOwnPropNames(fn)[0]])(fn = 0)), res;
+    9 | };
+   10 | var __export = (target, all) => {
+   11 |   for (var name in all)
+   12 |     __defProp(target, name, { get: all[name], enumerable: true });
+   13 | };
+   14 | var __copyProps = (to, from, except, desc) => {
+   15 |   if (from && typeof from === "object" || typeof from === "function") {
+   16 |     for (let key of __getOwnPropNames(from))
+   17 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   18 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   19 |   }
+   20 |   return to;
+   21 | };
+   22 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   23 |   // If the importer is in node compatibility mode or this is not an ESM
+   24 |   // file that has been converted to a CommonJS file using a Babel-
+   25 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   26 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   27 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   28 |   mod
+   29 | ));
+   30 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   31 | 
+   32 | // electron/db/DatabaseManager.ts
+   33 | var DatabaseManager_exports = {};
+   34 | __export(DatabaseManager_exports, {
+   35 |   DatabaseManager: () => DatabaseManager
+   36 | });
+   37 | var import_better_sqlite3, import_path, import_electron, import_fs, sqliteVec, DatabaseManager;
+   38 | var init_DatabaseManager = __esm({
+   39 |   "electron/db/DatabaseManager.ts"() {
+   40 |     import_better_sqlite3 = __toESM(require("better-sqlite3"));
+   41 |     import_path = __toESM(require("path"));
+   42 |     import_electron = require("electron");
+   43 |     import_fs = __toESM(require("fs"));
+   44 |     sqliteVec = __toESM(require("sqlite-vec"));
+   45 |     DatabaseManager = class _DatabaseManager {
+   46 |       static instance;
+   47 |       db = null;
+   48 |       dbPath;
+   49 |       resolvedExtPath = "";
+   50 |       constructor() {
+   51 |         const userDataPath = import_electron.app.getPath("userData");
+   52 |         this.dbPath = import_path.default.join(userDataPath, "natively.db");
+   53 |         this.init();
+   54 |       }
+   55 |       static getInstance() {
+   56 |         if (!_DatabaseManager.instance) {
+   57 |           _DatabaseManager.instance = new _DatabaseManager();
+   58 |         }
+   59 |         return _DatabaseManager.instance;
+   60 |       }
+   61 |       init() {
+   62 |         try {
+   63 |           console.log(`[DatabaseManager] Initializing database at ${this.dbPath}`);
+   64 |           const dir = import_path.default.dirname(this.dbPath);
+   65 |           if (!import_fs.default.existsSync(dir)) {
+   66 |             import_fs.default.mkdirSync(dir, { recursive: true });
+   67 |             console.log(`[DatabaseManager] Created directory: ${dir}`);
+   68 |           } else {
+   69 |             console.log(`[DatabaseManager] Directory exists: ${dir}`);
+   70 |             try {
+   71 |               const files = import_fs.default.readdirSync(dir);
+   72 |               console.log(`[DatabaseManager] Directory contents:`, files);
+   73 |               const dbExists = import_fs.default.existsSync(this.dbPath);
+   74 |               if (dbExists) {
+   75 |                 const stats = import_fs.default.statSync(this.dbPath);
+   76 |                 console.log(`[DatabaseManager] Found existing DB. Size: ${stats.size} bytes`);
+   77 |               } else {
+   78 |                 console.log(`[DatabaseManager] No existing DB found at ${this.dbPath}. Creating new one.`);
+   79 |               }
+   80 |             } catch (e) {
+   81 |               console.error("[DatabaseManager] Error checking directory/file:", e);
+   82 |             }
+   83 |           }
+   84 |           this.db = new import_better_sqlite3.default(this.dbPath);
+   85 |           this.db.pragma("journal_mode = WAL");
+   86 |           try {
+   87 |             let extPath = sqliteVec.getLoadablePath();
+   88 |             extPath = extPath.replace("app.asar", "app.asar.unpacked");
+   89 |             extPath = extPath.replace(/\.(dylib|so|dll)$/, "");
+   90 |             this.db.loadExtension(extPath);
+   91 |             this.resolvedExtPath = extPath;
+   92 |             console.log("[DatabaseManager] sqlite-vec extension loaded successfully");
+   93 |           } catch (extErr) {
+   94 |             console.error("[DatabaseManager] Failed to load sqlite-vec extension:", extErr);
+   95 |             console.warn("[DatabaseManager] Vector search will fall back to JS cosine similarity");
+   96 |           }
+   97 |           this.runMigrations();
+   98 |         } catch (error) {
+   99 |           console.error("[DatabaseManager] Failed to initialize database:", error);
+  100 |           throw error;
+  101 |         }
+  102 |       }
+  103 |       // ============================================
+  104 |       // PRAGMA user_version Migration System
+  105 |       // ============================================
+  106 |       // Each version is applied exactly once, in order.
+  107 |       // New migrations append a new `if (version < N)` block.
+  108 |       // ============================================
+  109 |       runMigrations() {
+  110 |         if (!this.db) return;
+  111 |         const version = this.db.pragma("user_version", { simple: true }) || 0;
+  112 |         console.log(`[DatabaseManager] Current schema version: ${version}`);
+  113 |         if (version < 1) {
+  114 |           console.log("[DatabaseManager] Applying migration v0 \u2192 v1: Initial schema");
+  115 |           this.db.exec(`
+  116 |                 CREATE TABLE IF NOT EXISTS meetings (
+  117 |                     id TEXT PRIMARY KEY,
+  118 |                     title TEXT,
+  119 |                     start_time INTEGER,
+  120 |                     duration_ms INTEGER,
+  121 |                     summary_json TEXT,
+  122 |                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  123 |                     calendar_event_id TEXT,
+  124 |                     source TEXT,
+  125 |                     is_processed INTEGER DEFAULT 1
+  126 |                 );
+  127 | 
+  128 |                 CREATE TABLE IF NOT EXISTS transcripts (
+  129 |                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+  130 |                     meeting_id TEXT,
+  131 |                     speaker TEXT,
+  132 |                     content TEXT,
+  133 |                     timestamp_ms INTEGER,
+  134 |                     FOREIGN KEY(meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+  135 |                 );
+  136 | 
+  137 |                 CREATE TABLE IF NOT EXISTS ai_interactions (
+  138 |                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+  139 |                     meeting_id TEXT,
+  140 |                     type TEXT,
+  141 |                     timestamp INTEGER,
+  142 |                     user_query TEXT,
+  143 |                     ai_response TEXT,
+  144 |                     metadata_json TEXT,
+  145 |                     FOREIGN KEY(meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+  146 |                 );
+  147 | 
+  148 |                 CREATE TABLE IF NOT EXISTS chunks (
+  149 |                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+  150 |                     meeting_id TEXT NOT NULL,
+  151 |                     chunk_index INTEGER NOT NULL,
+  152 |                     speaker TEXT,
+  153 |                     start_timestamp_ms INTEGER,
+  154 |                     end_timestamp_ms INTEGER,
+  155 |                     cleaned_text TEXT NOT NULL,
+  156 |                     token_count INTEGER NOT NULL,
+  157 |                     embedding BLOB,
+  158 |                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  159 |                     FOREIGN KEY(meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+  160 |                 );
+  161 | 
+  162 |                 CREATE TABLE IF NOT EXISTS chunk_summaries (
+  163 |                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+  164 |                     meeting_id TEXT NOT NULL UNIQUE,
+  165 |                     summary_text TEXT NOT NULL,
+  166 |                     embedding BLOB,
+  167 |                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  168 |                     FOREIGN KEY(meeting_id) REFERENCES meetings(id) ON DELETE CASCADE
+  169 |                 );
+  170 | 
+  171 |                 CREATE TABLE IF NOT EXISTS embedding_queue (
+  172 |                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+  173 |                     meeting_id TEXT NOT NULL,
+  174 |                     chunk_id INTEGER,
+  175 |                     status TEXT DEFAULT 'pending',
+  176 |                     retry_count INTEGER DEFAULT 0,
+  177 |                     error_message TEXT,
+  178 |                     created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  179 |                     processed_at TEXT
+  180 |                 );
+  181 | 
+  182 |                 CREATE INDEX IF NOT EXISTS idx_chunks_meeting ON chunks(meeting_id);
+  183 | 
+  184 |                 CREATE TABLE IF NOT EXISTS user_profile (
+  185 |                     id INTEGER PRIMARY KEY,
+  186 |                     structured_json TEXT NOT NULL,
+  187 |                     compact_persona TEXT NOT NULL,
+  188 |                     intro_short TEXT,
+  189 |                     intro_interview TEXT,
+  190 |                     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+  191 |                 );
+  192 | 
+  193 |                 CREATE TABLE IF NOT EXISTS resume_nodes (
+  194 |                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+  195 |                     category TEXT,
+  196 |                     title TEXT,
+  197 |                     organization TEXT,
+  198 |                     start_date TEXT,
+  199 |                     end_date TEXT,
+  200 |                     duration_months INTEGER,
+  201 |                     text_content TEXT,
+  202 |                     tags TEXT,
+  203 |                     embedding BLOB
+  204 |                 );
+  205 |             `);
+  206 |           this.db.pragma("user_version = 1");
+  207 |         }
+  208 |         if (version < 2) {
+  209 |           console.log("[DatabaseManager] Applying migration v1 \u2192 v2: Add meetings columns");
+  210 |           const columnsToAdd = [
+  211 |             "ALTER TABLE meetings ADD COLUMN calendar_event_id TEXT",
+  212 |             "ALTER TABLE meetings ADD COLUMN source TEXT",
+  213 |             "ALTER TABLE meetings ADD COLUMN is_processed INTEGER DEFAULT 1"
+  214 |           ];
+  215 |           for (const sql of columnsToAdd) {
+  216 |             try {
+  217 |               this.db.exec(sql);
+  218 |             } catch (e) {
+  219 |             }
+  220 |           }
+  221 |           this.db.pragma("user_version = 2");
+  222 |         }
+  223 |         if (version < 3) {
+  224 |           console.log("[DatabaseManager] Applying migration v2 \u2192 v3: vec0 virtual tables");
+  225 |           try {
+  226 |             this.db.exec(`
+  227 |                     CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
+  228 |                         chunk_id INTEGER PRIMARY KEY,
+  229 |                         embedding float
+  230 |                     );
+  231 |                 `);
+  232 |             this.db.exec(`
+  233 |                     CREATE VIRTUAL TABLE IF NOT EXISTS vec_summaries USING vec0(
+  234 |                         summary_id INTEGER PRIMARY KEY,
+  235 |                         embedding float
+  236 |                     );
+  237 |                 `);
+  238 |             this.migrateExistingEmbeddings();
+  239 |             console.log("[DatabaseManager] vec0 virtual tables created successfully");
+  240 |           } catch (e) {
+  241 |             console.error("[DatabaseManager] vec0 migration failed (sqlite-vec may not be loaded):", e);
+  242 |             console.warn("[DatabaseManager] VectorStore will fall back to JS cosine similarity");
+  243 |           }
+  244 |           this.db.pragma("user_version = 3");
+  245 |         }
+  246 |         if (version < 4) {
+  247 |           console.log("[DatabaseManager] Applying migration v3 \u2192 v4: Drop strict dimension vec0 tables");
+  248 |           try {
+  249 |             this.db.exec("DROP TABLE IF EXISTS vec_chunks;");
+  250 |             this.db.exec("DROP TABLE IF EXISTS vec_summaries;");
+  251 |             this.db.exec(`
+  252 |                     CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks USING vec0(
+  253 |                         chunk_id INTEGER PRIMARY KEY,
+  254 |                         embedding float
+  255 |                     );
+  256 |                 `);
+  257 |             this.db.exec(`
+  258 |                     CREATE VIRTUAL TABLE IF NOT EXISTS vec_summaries USING vec0(
+  259 |                         summary_id INTEGER PRIMARY KEY,
+  260 |                         embedding float
+  261 |                     );
+  262 |                 `);
+  263 |             this.migrateExistingEmbeddings();
+  264 |             console.log("[DatabaseManager] vec0 virtual tables recreated for flexible dimensions");
+  265 |           } catch (e) {
+  266 |             console.error("[DatabaseManager] vec0 migration v4 failed:", e);
+  267 |           }
+  268 |           this.db.pragma("user_version = 4");
+  269 |         }
+  270 |         if (version < 5) {
+  271 |           console.log("[DatabaseManager] Applying migration v4 \u2192 v5: Add embedding provider/dimensions columns");
+  272 |           const columnsToAdd = [
+  273 |             "ALTER TABLE meetings ADD COLUMN embedding_provider TEXT",
+  274 |             "ALTER TABLE meetings ADD COLUMN embedding_dimensions INTEGER"
+  275 |           ];
+  276 |           for (const sql of columnsToAdd) {
+  277 |             try {
+  278 |               this.db.exec(sql);
+  279 |             } catch (e) {
+  280 |             }
+  281 |           }
+  282 |           this.db.pragma("user_version = 5");
+  283 |         }
+  284 |         if (version < 6) {
+  285 |           console.log("[DatabaseManager] Applying migration v5 \u2192 v6: Add app_state table");
+  286 |           this.db.exec(`
+  287 |                 CREATE TABLE IF NOT EXISTS app_state (
+  288 |                     key TEXT PRIMARY KEY,
+  289 |                     value TEXT
+  290 |                 );
+  291 |             `);
+  292 |           this.db.pragma("user_version = 6");
+  293 |         }
+  294 |         if (version < 7) {
+  295 |           console.log("[DatabaseManager] Applying migration v6 \u2192 v7: Add meeting_id indexes");
+  296 |           try {
+  297 |             this.db.exec("CREATE INDEX IF NOT EXISTS idx_transcripts_meeting ON transcripts(meeting_id);");
+  298 |             this.db.exec("CREATE INDEX IF NOT EXISTS idx_ai_interactions_meeting ON ai_interactions(meeting_id, timestamp);");
+  299 |             console.log("[DatabaseManager] Meeting ID indexes created successfully");
+  300 |           } catch (e) {
+  301 |             console.error("[DatabaseManager] Failed to create indexes (non-fatal):", e);
+  302 |           }
+  303 |           this.db.pragma("user_version = 7");
+  304 |         }
+  305 |         if (version < 8) {
+  306 |           console.log("[DatabaseManager] Applying migration v7 \u2192 v8: Provision per-dimension vec0 tables");
+  307 |           try {
+  308 |             this.db.exec("DROP TABLE IF EXISTS vec_chunks;");
+  309 |           } catch (_) {
+  310 |           }
+  311 |           try {
+  312 |             this.db.exec("DROP TABLE IF EXISTS vec_summaries;");
+  313 |           } catch (_) {
+  314 |           }
+  315 |           for (const dim of _DatabaseManager.KNOWN_DIMS) {
+  316 |             this.ensureVecTableForDim(dim);
+  317 |           }
+  318 |           console.log("[DatabaseManager] v8 migration: per-dimension vec0 tables provisioned");
+  319 |           this.db.pragma("user_version = 8");
+  320 |         }
+  321 |         if (version < 9) {
+  322 |           console.log("[DatabaseManager] Applying migration v8 \u2192 v9: Ensure per-dimension vec0 tables exist");
+  323 |           try {
+  324 |             this.db.exec("DROP TABLE IF EXISTS vec_chunks;");
+  325 |           } catch (_) {
+  326 |           }
+  327 |           try {
+  328 |             this.db.exec("DROP TABLE IF EXISTS vec_summaries;");
+  329 |           } catch (_) {
+  330 |           }
+  331 |           let allOk = true;
+  332 |           for (const dim of _DatabaseManager.KNOWN_DIMS) {
+  333 |             this.ensureVecTableForDim(dim);
+  334 |             try {
+  335 |               this.db.prepare(`SELECT count(*) FROM vec_chunks_${dim} LIMIT 1`).get();
+  336 |             } catch (e) {
+  337 |               console.error(`[DatabaseManager] v9: vec_chunks_${dim} still missing after provisioning:`, e);
+  338 |               allOk = false;
+  339 |             }
+  340 |           }
+  341 |           if (allOk) {
+  342 |             console.log("[DatabaseManager] v9 migration: all per-dimension vec0 tables verified \u2713");
+  343 |           } else {
+  344 |             console.warn("[DatabaseManager] v9 migration: some tables missing \u2014 sqlite-vec extension may not be loaded");
+  345 |           }
+  346 |           this.db.pragma("user_version = 9");
+  347 |         }
+  348 |         if (version < 10) {
+  349 |           console.log("[DatabaseManager] Applying migration v9 \u2192 v10: Add UNIQUE constraint to embedding_queue");
+  350 |           try {
+  351 |             const migrate = this.db.transaction(() => {
+  352 |               this.db.exec("ALTER TABLE embedding_queue RENAME TO embedding_queue_old;");
+  353 |               this.db.exec(`
+  354 |                         CREATE TABLE embedding_queue (
+  355 |                             id INTEGER PRIMARY KEY AUTOINCREMENT,
+  356 |                             meeting_id TEXT NOT NULL,
+  357 |                             chunk_id INTEGER,
+  358 |                             status TEXT DEFAULT 'pending',
+  359 |                             retry_count INTEGER DEFAULT 0,
+  360 |                             error_message TEXT,
+  361 |                             created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+  362 |                             processed_at TEXT,
+  363 |                             UNIQUE(meeting_id, chunk_id)
+  364 |                         );
+  365 |                     `);
+  366 |               this.db.exec(`
+  367 |                         INSERT OR IGNORE INTO embedding_queue
+  368 |                             (id, meeting_id, chunk_id, status, retry_count, error_message, created_at, processed_at)
+  369 |                         SELECT id, meeting_id, chunk_id, status, retry_count, error_message, created_at, processed_at
+  370 |                         FROM embedding_queue_old;
+  371 |                     `);
+  372 |               this.db.exec("DROP TABLE embedding_queue_old;");
+  373 |             });
+  374 |             migrate();
+  375 |             console.log("[DatabaseManager] v10 migration: embedding_queue UNIQUE constraint added \u2713");
+  376 |           } catch (e) {
+  377 |             console.error("[DatabaseManager] v10 migration failed \u2014 table structure unchanged:", e);
+  378 |           }
+  379 |           this.db.pragma("user_version = 10");
+  380 |         }
+  381 |         if (version < 11) {
+  382 |           console.log("[DatabaseManager] Applying migration v10 \u2192 v11: Add modes tables");
+  383 |           this.db.exec(`
+  384 |                 CREATE TABLE IF NOT EXISTS modes (
+  385 |                     id TEXT PRIMARY KEY,
+  386 |                     name TEXT NOT NULL,
+  387 |                     template_type TEXT NOT NULL DEFAULT 'general',
+  388 |                     custom_context TEXT NOT NULL DEFAULT '',
+  389 |                     is_active INTEGER NOT NULL DEFAULT 0,
+  390 |                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  391 |                 );
+  392 | 
+  393 |                 CREATE TABLE IF NOT EXISTS mode_reference_files (
+  394 |                     id TEXT PRIMARY KEY,
+  395 |                     mode_id TEXT NOT NULL,
+  396 |                     file_name TEXT NOT NULL,
+  397 |                     content TEXT NOT NULL DEFAULT '',
+  398 |                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  399 |                     FOREIGN KEY(mode_id) REFERENCES modes(id) ON DELETE CASCADE
+  400 |                 );
+  401 | 
+  402 |                 CREATE TABLE IF NOT EXISTS mode_note_sections (
+  403 |                     id TEXT PRIMARY KEY,
+  404 |                     mode_id TEXT NOT NULL,
+  405 |                     title TEXT NOT NULL,
+  406 |                     description TEXT NOT NULL DEFAULT '',
+  407 |                     sort_order INTEGER NOT NULL DEFAULT 0,
+  408 |                     created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  409 |                     FOREIGN KEY(mode_id) REFERENCES modes(id) ON DELETE CASCADE
+  410 |                 );
+  411 |             `);
+  412 |           const defaultModeId = "mode_general_default";
+  413 |           this.db.prepare(`
+  414 |                 INSERT OR IGNORE INTO modes (id, name, template_type, custom_context, is_active)
+  415 |                 VALUES (?, ?, ?, ?, 1)
+  416 |             `).run(defaultModeId, "General", "general", "");
+  417 |           this.db.pragma("user_version = 11");
+  418 |         }
+  419 |         if (version < 12) {
+  420 |           console.log("[DatabaseManager] Applying migration v11 \u2192 v12: Seed default General mode note sections");
+  421 |           const defaultModeId = "mode_general_default";
+  422 |           const modeExists = this.db.prepare("SELECT id FROM modes WHERE id = ?").get(defaultModeId);
+  423 |           const existing = modeExists ? this.db.prepare("SELECT id FROM mode_note_sections WHERE mode_id = ?").get(defaultModeId) : null;
+  424 |           if (modeExists && !existing) {
+  425 |             const defaultSections = [
+  426 |               { title: "Summary", description: "High-level summary of the conversation." },
+  427 |               { title: "Action items", description: "Tasks and follow-ups identified." },
+  428 |               { title: "Key points", description: "Important points discussed." }
+  429 |             ];
+  430 |             const insertSection = this.db.prepare(
+  431 |               "INSERT OR IGNORE INTO mode_note_sections (id, mode_id, title, description, sort_order) VALUES (?, ?, ?, ?, ?)"
+  432 |             );
+  433 |             defaultSections.forEach((s, i) => {
+  434 |               insertSection.run(`ns_general_${i}`, defaultModeId, s.title, s.description, i);
+  435 |             });
+  436 |           }
+  437 |           this.db.pragma("user_version = 12");
+  438 |         }
+  439 |         if (version < 13) {
+  440 |           console.log("[DatabaseManager] Applying migration v12 \u2192 v13: Backfill missing mode note sections");
+  441 |           const BACKFILL_SECTIONS = {
+  442 |             general: [
+  443 |               { title: "Summary", description: "High-level summary of the conversation." },
+  444 |               { title: "Action items", description: "Tasks and follow-ups identified." },
+  445 |               { title: "Key points", description: "Important points discussed." }
+  446 |             ],
+  447 |             "looking-for-work": [
+  448 |               { title: "Follow-up actions", description: "Next interview steps or additional materials I said I would send if applicable." },
+  449 |               { title: "Overview", description: "Overview of the interview, the company, and general structure." },
+  450 |               { title: "Questions and responses", description: "All questions asked to me during the interview and answers that gave." },
+  451 |               { title: "Areas to improve", description: "What I could have done better during the interview." },
+  452 |               { title: "Role details", description: "Anything discussed about the position, salary expectations, etc." }
+  453 |             ],
+  454 |             sales: [
+  455 |               { title: "Action Items", description: "All action items that were said I would do after the meeting." },
+  456 |               { title: "Outcome", description: "Did I close the sale and what was the outcome of the conversation." },
+  457 |               { title: "Prospect background", description: "Background and context on who I was selling to." },
+  458 |               { title: "Discovery", description: "What the prospect said during discovery." },
+  459 |               { title: "Product", description: "How I pitched the product and the prospect's reaction." },
+  460 |               { title: "Objections", description: "Objections from the prospect if there were any." }
+  461 |             ],
+  462 |             recruiting: [
+  463 |               { title: "Action Items", description: "All action items that I have to do after the meeting." },
+  464 |               { title: "Experience and skills", description: "Candidate's previous work experience and skills discussed." },
+  465 |               { title: "Quality of responses", description: "If there were questions asked, how well and how accurately the candidate answered each question." },
+  466 |               { title: "Interest in company", description: "What the candidate said about their interest in the company." },
+  467 |               { title: "Role expectations", description: "Anything discussed about the position, salary expectations, etc." }
+  468 |             ],
+  469 |             "team-meet": [
+  470 |               { title: "Action Items", description: "All action items that were said I would do after the meeting." },
+  471 |               { title: "Announcements", description: "Any team-wide announcements from the meeting." },
+  472 |               { title: "Team updates", description: "Each team member's progress, accomplishments, and current focus." },
+  473 |               { title: "Challenges or blockers", description: "Any issues or obstacles raised that may affect progress." },
+  474 |               { title: "Decisions made", description: "Key decisions or agreements reached during the meeting." }
+  475 |             ],
+  476 |             lecture: [
+  477 |               { title: "Follow-up work", description: "Follow-up reading, assignments, or tasks to complete." },
+  478 |               { title: "Topic", description: "Main subject or theme of the lecture." },
+  479 |               { title: "Key concepts", description: "Core ideas or frameworks covered." },
+  480 |               { title: "Content", description: "All content from the lecture with incredibly detailed bullet notes." }
+  481 |             ],
+  482 |             "technical-interview": [
+  483 |               { title: "Problems covered", description: "Each problem asked, the approach used, and the outcome." },
+  484 |               { title: "Concepts tested", description: "Key algorithms, data structures, or system design concepts that came up." },
+  485 |               { title: "What went well", description: "Approaches or explanations that landed well." },
+  486 |               { title: "Areas to study", description: "Topics or gaps identified that need more preparation." },
+  487 |               { title: "Action items", description: "Follow-up steps \u2014 e.g. send code, study specific topics, await next round." }
+  488 |             ]
+  489 |           };
+  490 |           const allModes = this.db.prepare("SELECT id, template_type FROM modes").all();
+  491 |           const insertSection = this.db.prepare(
+  492 |             "INSERT OR IGNORE INTO mode_note_sections (id, mode_id, title, description, sort_order) VALUES (?, ?, ?, ?, ?)"
+  493 |           );
+  494 |           for (const mode of allModes) {
+  495 |             const hasSection = this.db.prepare("SELECT id FROM mode_note_sections WHERE mode_id = ? LIMIT 1").get(mode.id);
+  496 |             if (!hasSection) {
+  497 |               const sections = BACKFILL_SECTIONS[mode.template_type] ?? [];
+  498 |               sections.forEach((s, i) => {
+  499 |                 insertSection.run(`ns_bf_${mode.id}_${i}`, mode.id, s.title, s.description, i);
+  500 |               });
+  501 |               if (sections.length > 0) {
+  502 |                 console.log(`[DatabaseManager] Backfilled ${sections.length} sections for mode "${mode.id}" (${mode.template_type})`);
+  503 |               }
+  504 |             }
+  505 |           }
+  506 |           this.db.pragma("user_version = 13");
+  507 |         }
+  508 |         if (version < 14) {
+  509 |           console.log("[DatabaseManager] Applying migration v13 \u2192 v14: Add profile_custom_notes table");
+  510 |           this.db.exec(`
+  511 |                 CREATE TABLE IF NOT EXISTS profile_custom_notes (
+  512 |                     id INTEGER PRIMARY KEY CHECK (id = 1),
+  513 |                     content TEXT NOT NULL DEFAULT '',
+  514 |                     updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+  515 |                 );
+  516 |                 INSERT OR IGNORE INTO profile_custom_notes (id, content) VALUES (1, '');
+  517 |             `);
+  518 |           this.db.pragma("user_version = 14");
+  519 |         }
+  520 |         console.log("[DatabaseManager] Migrations completed.");
+  521 |       }
+  522 |       // ============================================
+  523 |       // Profile Custom Notes
+  524 |       // ============================================
+  525 |       getCustomNotes() {
+  526 |         if (!this.db) return "";
+  527 |         try {
+  528 |           const row = this.db.prepare("SELECT content FROM profile_custom_notes WHERE id = 1").get();
+  529 |           return row?.content ?? "";
+  530 |         } catch (e) {
+  531 |           console.error("[DatabaseManager] getCustomNotes failed:", e);
+  532 |           return "";
+  533 |         }
+  534 |       }
+  535 |       saveCustomNotes(content) {
+  536 |         if (!this.db) return;
+  537 |         try {
+  538 |           this.db.prepare(
+  539 |             "INSERT INTO profile_custom_notes (id, content, updated_at) VALUES (1, ?, datetime('now')) ON CONFLICT(id) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at"
+  540 |           ).run(content);
+  541 |         } catch (e) {
+  542 |           console.error("[DatabaseManager] saveCustomNotes failed:", e);
+  543 |         }
+  544 |       }
+  545 |       // ============================================
+  546 |       // Modes CRUD
+  547 |       // ============================================
+  548 |       getModes() {
+  549 |         if (!this.db) return [];
+  550 |         try {
+  551 |           return this.db.prepare("SELECT * FROM modes ORDER BY created_at ASC").all();
+  552 |         } catch (e) {
+  553 |           console.error("[DatabaseManager] getModes failed:", e);
+  554 |           return [];
+  555 |         }
+  556 |       }
+  557 |       getActiveMode() {
+  558 |         if (!this.db) return null;
+  559 |         try {
+  560 |           return this.db.prepare("SELECT * FROM modes WHERE is_active = 1 LIMIT 1").get() ?? null;
+  561 |         } catch (e) {
+  562 |           console.error("[DatabaseManager] getActiveMode failed:", e);
+  563 |           return null;
+  564 |         }
+  565 |       }
+  566 |       createMode(mode) {
+  567 |         if (!this.db) return;
+  568 |         try {
+  569 |           this.db.prepare(`
+  570 |                 INSERT INTO modes (id, name, template_type, custom_context, is_active)
+  571 |                 VALUES (?, ?, ?, ?, 0)
+  572 |             `).run(mode.id, mode.name, mode.templateType, mode.customContext);
+  573 |         } catch (e) {
+  574 |           console.error("[DatabaseManager] createMode failed:", e);
+  575 |         }
+  576 |       }
+  577 |       updateMode(id, updates) {
+  578 |         if (!this.db) return;
+  579 |         try {
+  580 |           if (updates.name !== void 0) {
+  581 |             this.db.prepare("UPDATE modes SET name = ? WHERE id = ?").run(updates.name, id);
+  582 |           }
+  583 |           if (updates.templateType !== void 0) {
+  584 |             this.db.prepare("UPDATE modes SET template_type = ? WHERE id = ?").run(updates.templateType, id);
+  585 |           }
+  586 |           if (updates.customContext !== void 0) {
+  587 |             this.db.prepare("UPDATE modes SET custom_context = ? WHERE id = ?").run(updates.customContext, id);
+  588 |           }
+  589 |         } catch (e) {
+  590 |           console.error("[DatabaseManager] updateMode failed:", e);
+  591 |         }
+  592 |       }
+  593 |       deleteMode(id) {
+  594 |         if (!this.db) return;
+  595 |         try {
+  596 |           this.db.prepare("DELETE FROM modes WHERE id = ?").run(id);
+  597 |         } catch (e) {
+  598 |           console.error("[DatabaseManager] deleteMode failed:", e);
+  599 |         }
+  600 |       }
+  601 |       setActiveMode(id) {
+  602 |         if (!this.db) return;
+  603 |         try {
+  604 |           const txn = this.db.transaction(() => {
+  605 |             this.db.prepare("UPDATE modes SET is_active = 0").run();
+  606 |             if (id) {
+  607 |               const result = this.db.prepare("UPDATE modes SET is_active = 1 WHERE id = ?").run(id);
+  608 |               if (result.changes === 0) {
+  609 |                 console.warn(`[DatabaseManager] setActiveMode: no mode found with id "${id}" \u2014 active mode cleared`);
+  610 |               }
+  611 |             }
+  612 |           });
+  613 |           txn();
+  614 |         } catch (e) {
+  615 |           console.error("[DatabaseManager] setActiveMode failed:", e);
+  616 |         }
+  617 |       }
+  618 |       getReferenceFiles(modeId) {
+  619 |         if (!this.db) return [];
+  620 |         try {
+  621 |           return this.db.prepare("SELECT * FROM mode_reference_files WHERE mode_id = ? ORDER BY created_at ASC").all(modeId);
+  622 |         } catch (e) {
+  623 |           console.error("[DatabaseManager] getReferenceFiles failed:", e);
+  624 |           return [];
+  625 |         }
+  626 |       }
+  627 |       addReferenceFile(file) {
+  628 |         if (!this.db) throw new Error("Database not initialized");
+  629 |         try {
+  630 |           this.db.prepare(`
+  631 |                 INSERT INTO mode_reference_files (id, mode_id, file_name, content)
+  632 |                 VALUES (?, ?, ?, ?)
+  633 |             `).run(file.id, file.modeId, file.fileName, file.content);
+  634 |         } catch (e) {
+  635 |           console.error("[DatabaseManager] addReferenceFile failed:", e);
+  636 |           throw e;
+  637 |         }
+  638 |       }
+  639 |       deleteReferenceFile(id) {
+  640 |         if (!this.db) return;
+  641 |         try {
+  642 |           this.db.prepare("DELETE FROM mode_reference_files WHERE id = ?").run(id);
+  643 |         } catch (e) {
+  644 |           console.error("[DatabaseManager] deleteReferenceFile failed:", e);
+  645 |         }
+  646 |       }
+  647 |       // ── Note Sections ─────────────────────────────────────────────
+  648 |       getNoteSections(modeId) {
+  649 |         if (!this.db) return [];
+  650 |         try {
+  651 |           return this.db.prepare(
+  652 |             "SELECT * FROM mode_note_sections WHERE mode_id = ? ORDER BY sort_order ASC, created_at ASC"
+  653 |           ).all(modeId);
+  654 |         } catch (e) {
+  655 |           console.error("[DatabaseManager] getNoteSections failed:", e);
+  656 |           return [];
+  657 |         }
+  658 |       }
+  659 |       addNoteSection(section) {
+  660 |         if (!this.db) return;
+  661 |         try {
+  662 |           this.db.prepare(`
+  663 |                 INSERT INTO mode_note_sections (id, mode_id, title, description, sort_order)
+  664 |                 VALUES (?, ?, ?, ?, ?)
+  665 |             `).run(section.id, section.modeId, section.title, section.description, section.sortOrder);
+  666 |         } catch (e) {
+  667 |           console.error("[DatabaseManager] addNoteSection failed:", e);
+  668 |         }
+  669 |       }
+  670 |       updateNoteSection(id, updates) {
+  671 |         if (!this.db) return;
+  672 |         try {
+  673 |           if (updates.title !== void 0) {
+  674 |             this.db.prepare("UPDATE mode_note_sections SET title = ? WHERE id = ?").run(updates.title, id);
+  675 |           }
+  676 |           if (updates.description !== void 0) {
+  677 |             this.db.prepare("UPDATE mode_note_sections SET description = ? WHERE id = ?").run(updates.description, id);
+  678 |           }
+  679 |           if (updates.sortOrder !== void 0) {
+  680 |             this.db.prepare("UPDATE mode_note_sections SET sort_order = ? WHERE id = ?").run(updates.sortOrder, id);
+  681 |           }
+  682 |         } catch (e) {
+  683 |           console.error("[DatabaseManager] updateNoteSection failed:", e);
+  684 |         }
+  685 |       }
+  686 |       deleteNoteSection(id) {
+  687 |         if (!this.db) return;
+  688 |         try {
+  689 |           this.db.prepare("DELETE FROM mode_note_sections WHERE id = ?").run(id);
+  690 |         } catch (e) {
+  691 |           console.error("[DatabaseManager] deleteNoteSection failed:", e);
+  692 |         }
+  693 |       }
+  694 |       deleteAllNoteSections(modeId) {
+  695 |         if (!this.db) return;
+  696 |         try {
+  697 |           this.db.prepare("DELETE FROM mode_note_sections WHERE mode_id = ?").run(modeId);
+  698 |         } catch (e) {
+  699 |           console.error("[DatabaseManager] deleteAllNoteSections failed:", e);
+  700 |         }
+  701 |       }
+  702 |       // ============================================
+  703 |       // System KV Store (app_state)
+  704 |       // ============================================
+  705 |       getAppState(key) {
+  706 |         if (!this.db) return null;
+  707 |         try {
+  708 |           const stmt = this.db.prepare("SELECT value FROM app_state WHERE key = ?");
+  709 |           const row = stmt.get(key);
+  710 |           return row ? row.value : null;
+  711 |         } catch (error) {
+  712 |           console.error(`[DatabaseManager] Failed to get app_state for key: ${key}`, error);
+  713 |           return null;
+  714 |         }
+  715 |       }
+  716 |       setAppState(key, value) {
+  717 |         if (!this.db) return;
+  718 |         try {
+  719 |           const stmt = this.db.prepare("INSERT OR REPLACE INTO app_state (key, value) VALUES (?, ?)");
+  720 |           stmt.run(key, value);
+  721 |         } catch (error) {
+  722 |           console.error(`[DatabaseManager] Failed to set app_state for key: ${key}`, error);
+  723 |         }
+  724 |       }
+  725 |       deleteAppState(key) {
+  726 |         if (!this.db) return;
+  727 |         try {
+  728 |           const stmt = this.db.prepare("DELETE FROM app_state WHERE key = ?");
+  729 |           stmt.run(key);
+  730 |         } catch (error) {
+  731 |           console.error(`[DatabaseManager] Failed to delete app_state for key: ${key}`, error);
+  732 |         }
+  733 |       }
+  734 |       /**
+  735 |        * One-time migration: Copy existing BLOB embeddings into vec0 virtual tables.
+  736 |        */
+  737 |       migrateExistingEmbeddings() {
+  738 |         if (!this.db) return;
+  739 |         try {
+  740 |           const chunkRows = this.db.prepare(
+  741 |             "SELECT id, embedding FROM chunks WHERE embedding IS NOT NULL"
+  742 |           ).all();
+  743 |           if (chunkRows.length > 0) {
+  744 |             const insert = this.db.prepare(
+  745 |               "INSERT OR IGNORE INTO vec_chunks(chunk_id, embedding) VALUES (?, ?)"
+  746 |             );
+  747 |             const migrateAll = this.db.transaction(() => {
+  748 |               for (const row of chunkRows) {
+  749 |                 try {
+  750 |                   insert.run(row.id, row.embedding);
+  751 |                 } catch (err) {
+  752 |                   this.db.prepare("UPDATE chunks SET embedding = NULL WHERE id = ?").run(row.id);
+  753 |                 }
+  754 |               }
+  755 |             });
+  756 |             migrateAll();
+  757 |             console.log(`[DatabaseManager] Migrated ${chunkRows.length} chunk embeddings to vec_chunks`);
+  758 |           }
+  759 |         } catch (e) {
+  760 |           console.error("[DatabaseManager] Failed to migrate chunk embeddings:", e);
+  761 |         }
+  762 |         try {
+  763 |           const summaryRows = this.db.prepare(
+  764 |             "SELECT id, embedding FROM chunk_summaries WHERE embedding IS NOT NULL"
+  765 |           ).all();
+  766 |           if (summaryRows.length > 0) {
+  767 |             const insert = this.db.prepare(
+  768 |               "INSERT OR IGNORE INTO vec_summaries(summary_id, embedding) VALUES (?, ?)"
+  769 |             );
+  770 |             const migrateAll = this.db.transaction(() => {
+  771 |               for (const row of summaryRows) {
+  772 |                 try {
+  773 |                   insert.run(row.id, row.embedding);
+  774 |                 } catch (err) {
+  775 |                   this.db.prepare("UPDATE chunk_summaries SET embedding = NULL WHERE id = ?").run(row.id);
+  776 |                 }
+  777 |               }
+  778 |             });
+  779 |             migrateAll();
+  780 |             console.log(`[DatabaseManager] Migrated ${summaryRows.length} summary embeddings to vec_summaries`);
+  781 |           }
+  782 |         } catch (e) {
+  783 |           console.error("[DatabaseManager] Failed to migrate summary embeddings:", e);
+  784 |         }
+  785 |       }
+  786 |       /**
+  787 |        * Known embedding dimension tiers.
+  788 |        * Used by the v8 migration, delete operations, and table provisioning.
+  789 |        * When a new provider dimension is encountered at runtime, ensureVecTableForDim() handles it.
+  790 |        */
+  791 |       static KNOWN_DIMS = [768, 1536, 3072];
+  792 |       /** Cache: dimensions for which vec0 tables have already been verified/created this session. */
+  793 |       ensuredDims = /* @__PURE__ */ new Set();
+  794 |       /**
+  795 |        * Lazily create a per-dimension vec0 table pair if not already present.
+  796 |        * Called by v8 migration and at runtime when a new embedding dimension is first seen.
+  797 |        * Uses an in-memory cache to avoid redundant CREATE TABLE IF NOT EXISTS on every insert.
+  798 |        */
+  799 |       ensureVecTableForDim(dim) {
+  800 |         if (this.ensuredDims.has(dim)) return;
+  801 |         if (!this.db) return;
+  802 |         if (!Number.isInteger(dim) || dim <= 0 || dim > 1e5) {
+  803 |           console.error(`[DatabaseManager] Invalid dimension for vec0 table: ${dim}`);
+  804 |           return;
+  805 |         }
+  806 |         try {
+  807 |           this.db.exec(`
+  808 |                 CREATE VIRTUAL TABLE IF NOT EXISTS vec_chunks_${dim} USING vec0(
+  809 |                     chunk_id INTEGER PRIMARY KEY,
+  810 |                     embedding float[${dim}]
+  811 |                 );
+  812 |             `);
+  813 |           this.db.exec(`
+  814 |                 CREATE VIRTUAL TABLE IF NOT EXISTS vec_summaries_${dim} USING vec0(
+  815 |                     summary_id INTEGER PRIMARY KEY,
+  816 |                     embedding float[${dim}]
+  817 |                 );
+  818 |             `);
+  819 |           this.ensuredDims.add(dim);
+  820 |           console.log(`[DatabaseManager] Ensured vec0 tables for dim=${dim}`);
+  821 |         } catch (e) {
+  822 |           console.error(`[DatabaseManager] Failed to create vec0 tables for dim=${dim}:`, e);
+  823 |         }
+  824 |       }
+  825 |       /**
+  826 |        * Check if sqlite-vec is available (any per-dimension vec0 table must exist)
+  827 |        */
+  828 |       hasVecExtension() {
+  829 |         if (!this.db) return false;
+  830 |         try {
+  831 |           this.db.prepare("SELECT count(*) FROM vec_chunks_768 LIMIT 1").get();
+  832 |           return true;
+  833 |         } catch (e) {
+  834 |           return false;
+  835 |         }
+  836 |       }
+  837 |       // ============================================
+  838 |       // Public API
+  839 |       // ============================================
+  840 |       /**
+  841 |        * Expose the raw database instance for external managers (e.g. ProfileDatabaseManager).
+  842 |        */
+  843 |       getDb() {
+  844 |         return this.db;
+  845 |       }
+  846 |       /** Path to the SQLite database file on disk. Used by worker threads. */
+  847 |       getDbPath() {
+  848 |         return this.dbPath;
+  849 |       }
+  850 |       /**
+  851 |        * Resolved sqlite-vec extension path (without platform file suffix).
+  852 |        * Used by worker threads that open their own DB connection.
+  853 |        */
+  854 |       getExtPath() {
+  855 |         return this.resolvedExtPath;
+  856 |       }
+  857 |       saveMeeting(meeting, startTimeMs, durationMs) {
+  858 |         if (!this.db) {
+  859 |           console.error("[DatabaseManager] DB not initialized");
+  860 |           return;
+  861 |         }
+  862 |         const insertMeeting = this.db.prepare(`
+  863 |             INSERT OR REPLACE INTO meetings (id, title, start_time, duration_ms, summary_json, created_at, calendar_event_id, source, is_processed)
+  864 |             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+  865 |         `);
+  866 |         const insertTranscript = this.db.prepare(`
+  867 |             INSERT INTO transcripts (meeting_id, speaker, content, timestamp_ms)
+  868 |             VALUES (?, ?, ?, ?)
+  869 |         `);
+  870 |         const insertInteraction = this.db.prepare(`
+  871 |             INSERT INTO ai_interactions (meeting_id, type, timestamp, user_query, ai_response, metadata_json)
+  872 |             VALUES (?, ?, ?, ?, ?, ?)
+  873 |         `);
+  874 |         const summaryJson = JSON.stringify({
+  875 |           legacySummary: meeting.summary,
+  876 |           detailedSummary: meeting.detailedSummary
+  877 |         });
+  878 |         const runTransaction = this.db.transaction(() => {
+  879 |           insertMeeting.run(
+  880 |             meeting.id,
+  881 |             meeting.title,
+  882 |             startTimeMs,
+  883 |             durationMs,
+  884 |             summaryJson,
+  885 |             meeting.date,
+  886 |             // Using the ISO string as created_at for sorting simply
+  887 |             meeting.calendarEventId || null,
+  888 |             meeting.source || "manual",
+  889 |             meeting.isProcessed ? 1 : 0
+  890 |           );
+  891 |           if (meeting.transcript) {
+  892 |             for (const segment of meeting.transcript) {
+  893 |               insertTranscript.run(
+  894 |                 meeting.id,
+  895 |                 segment.speaker,
+  896 |                 segment.text,
+  897 |                 segment.timestamp
+  898 |               );
+  899 |             }
+  900 |           }
+  901 |           if (meeting.usage) {
+  902 |             for (const usage of meeting.usage) {
+  903 |               let metadata = null;
+  904 |               if (usage.items) {
+  905 |                 metadata = JSON.stringify(usage.items);
+  906 |               } else if (usage.type === "followup_questions" && usage.answer) {
+  907 |                 if (Array.isArray(usage.answer)) {
+  908 |                   metadata = JSON.stringify(usage.answer);
+  909 |                 }
+  910 |               }
+  911 |               const answerText = Array.isArray(usage.answer) ? null : usage.answer || null;
+  912 |               const queryText = usage.question || null;
+  913 |               insertInteraction.run(
+  914 |                 meeting.id,
+  915 |                 usage.type,
+  916 |                 usage.timestamp,
+  917 |                 queryText,
+  918 |                 answerText,
+  919 |                 metadata
+  920 |               );
+  921 |             }
+  922 |           }
+  923 |         });
+  924 |         try {
+  925 |           runTransaction();
+  926 |           console.log(`[DatabaseManager] Successfully saved meeting ${meeting.id}`);
+  927 |         } catch (err) {
+  928 |           console.error(`[DatabaseManager] Failed to save meeting ${meeting.id}`, err);
+  929 |           throw err;
+  930 |         }
+  931 |       }
+  932 |       updateMeetingTitle(id, title) {
+  933 |         if (!this.db) return false;
+  934 |         try {
+  935 |           const stmt = this.db.prepare("UPDATE meetings SET title = ? WHERE id = ?");
+  936 |           const info = stmt.run(title, id);
+  937 |           return info.changes > 0;
+  938 |         } catch (error) {
+  939 |           console.error(`[DatabaseManager] Failed to update title for meeting ${id}:`, error);
+  940 |           return false;
+  941 |         }
+  942 |       }
+  943 |       updateMeetingSummary(id, updates) {
+  944 |         if (!this.db) return false;
+  945 |         try {
+  946 |           const row = this.db.prepare("SELECT summary_json FROM meetings WHERE id = ?").get(id);
+  947 |           if (!row) return false;
+  948 |           const existingData = JSON.parse(row.summary_json || "{}");
+  949 |           const currentDetailed = existingData.detailedSummary || {};
+  950 |           const newDetailed = {
+  951 |             ...currentDetailed,
+  952 |             ...updates
+  953 |           };
+  954 |           const newData = {
+  955 |             ...existingData,
+  956 |             detailedSummary: newDetailed
+  957 |           };
+  958 |           const jsonStr = JSON.stringify(newData);
+  959 |           const stmt = this.db.prepare("UPDATE meetings SET summary_json = ? WHERE id = ?");
+  960 |           const info = stmt.run(jsonStr, id);
+  961 |           return info.changes > 0;
+  962 |         } catch (error) {
+  963 |           console.error(`[DatabaseManager] Failed to update summary for meeting ${id}:`, error);
+  964 |           return false;
+  965 |         }
+  966 |       }
+  967 |       getRecentMeetings(limit = 50) {
+  968 |         if (!this.db) return [];
+  969 |         const stmt = this.db.prepare(`
+  970 |             SELECT * FROM meetings 
+  971 |             ORDER BY created_at DESC 
+  972 |             LIMIT ?
+  973 |         `);
+  974 |         const rows = stmt.all(limit);
+  975 |         return rows.map((row) => {
+  976 |           const summaryData = JSON.parse(row.summary_json || "{}");
+  977 |           const minutes = Math.floor(row.duration_ms / 6e4);
+  978 |           const seconds = Math.floor(row.duration_ms % 6e4 / 1e3);
+  979 |           const durationStr = `${minutes}:${seconds.toString().padStart(2, "0")}`;
+  980 |           return {
+  981 |             id: row.id,
+  982 |             title: row.title,
+  983 |             date: row.created_at,
+  984 |             // Use the stored ISO string
+  985 |             duration: durationStr,
+  986 |             summary: summaryData.legacySummary || "",
+  987 |             detailedSummary: summaryData.detailedSummary,
+  988 |             calendarEventId: row.calendar_event_id,
+  989 |             source: row.source,
+  990 |             // We don't load full transcript/usage for list view to keep it light
+  991 |             transcript: [],
+  992 |             usage: []
+  993 |           };
+  994 |         });
+  995 |       }
+  996 |       getMeetingDetails(id) {
+  997 |         if (!this.db) return null;
+  998 |         const meetingStmt = this.db.prepare("SELECT * FROM meetings WHERE id = ?");
+  999 |         const meetingRow = meetingStmt.get(id);
+ 1000 |         if (!meetingRow) return null;
+ 1001 |         const transcriptStmt = this.db.prepare("SELECT * FROM transcripts WHERE meeting_id = ? ORDER BY timestamp_ms ASC");
+ 1002 |         const transcriptRows = transcriptStmt.all(id);
+ 1003 |         const usageStmt = this.db.prepare("SELECT * FROM ai_interactions WHERE meeting_id = ? ORDER BY timestamp ASC");
+ 1004 |         const usageRows = usageStmt.all(id);
+ 1005 |         const summaryData = JSON.parse(meetingRow.summary_json || "{}");
+ 1006 |         const minutes = Math.floor(meetingRow.duration_ms / 6e4);
+ 1007 |         const seconds = Math.floor(meetingRow.duration_ms % 6e4 / 1e3);
+ 1008 |         const durationStr = `${minutes}:${seconds.toString().padStart(2, "0")}`;
+ 1009 |         const transcript = transcriptRows.map((row) => ({
+ 1010 |           speaker: row.speaker,
+ 1011 |           text: row.content,
+ 1012 |           timestamp: row.timestamp_ms
+ 1013 |         }));
+ 1014 |         const usage = usageRows.map((row) => {
+ 1015 |           let items;
+ 1016 |           let answer = row.ai_response;
+ 1017 |           if (row.metadata_json) {
+ 1018 |             try {
+ 1019 |               const parsed = JSON.parse(row.metadata_json);
+ 1020 |               if (Array.isArray(parsed)) {
+ 1021 |                 items = parsed;
+ 1022 |               }
+ 1023 |             } catch (e) {
+ 1024 |               console.warn("[DatabaseManager] Failed to parse metadata_json for interaction:", row?.id, e);
+ 1025 |             }
+ 1026 |           }
+ 1027 |           return {
+ 1028 |             type: row.type,
+ 1029 |             timestamp: row.timestamp,
+ 1030 |             question: row.user_query,
+ 1031 |             answer,
+ 1032 |             items
+ 1033 |           };
+ 1034 |         });
+ 1035 |         return {
+ 1036 |           id: meetingRow.id,
+ 1037 |           title: meetingRow.title,
+ 1038 |           date: meetingRow.created_at,
+ 1039 |           duration: durationStr,
+ 1040 |           summary: summaryData.legacySummary || "",
+ 1041 |           detailedSummary: summaryData.detailedSummary,
+ 1042 |           calendarEventId: meetingRow.calendar_event_id,
+ 1043 |           source: meetingRow.source,
+ 1044 |           transcript,
+ 1045 |           usage
+ 1046 |         };
+ 1047 |       }
+ 1048 |       deleteMeeting(id) {
+ 1049 |         if (!this.db) return false;
+ 1050 |         try {
+ 1051 |           const stmt = this.db.prepare("DELETE FROM meetings WHERE id = ?");
+ 1052 |           const info = stmt.run(id);
+ 1053 |           console.log(`[DatabaseManager] Deleted meeting ${id}. Changes: ${info.changes}`);
+ 1054 |           return info.changes > 0;
+ 1055 |         } catch (error) {
+ 1056 |           console.error(`[DatabaseManager] Failed to delete meeting ${id}:`, error);
+ 1057 |           return false;
+ 1058 |         }
+ 1059 |       }
+ 1060 |       getUnprocessedMeetings() {
+ 1061 |         if (!this.db) return [];
+ 1062 |         const stmt = this.db.prepare(`
+ 1063 |             SELECT * FROM meetings 
+ 1064 |             WHERE is_processed = 0 
+ 1065 |             ORDER BY created_at DESC
+ 1066 |         `);
+ 1067 |         const rows = stmt.all();
+ 1068 |         return rows.map((row) => {
+ 1069 |           const summaryData = JSON.parse(row.summary_json || "{}");
+ 1070 |           const minutes = Math.floor(row.duration_ms / 6e4);
+ 1071 |           const seconds = Math.floor(row.duration_ms % 6e4 / 1e3);
+ 1072 |           const durationStr = `${minutes}:${seconds.toString().padStart(2, "0")}`;
+ 1073 |           return {
+ 1074 |             id: row.id,
+ 1075 |             title: row.title,
+ 1076 |             date: row.created_at,
+ 1077 |             duration: durationStr,
+ 1078 |             summary: summaryData.legacySummary || "",
+ 1079 |             detailedSummary: summaryData.detailedSummary,
+ 1080 |             calendarEventId: row.calendar_event_id,
+ 1081 |             source: row.source,
+ 1082 |             isProcessed: false,
+ 1083 |             transcript: [],
+ 1084 |             // Fetched separately via getMeetingDetails or manually if needed
+ 1085 |             usage: []
+ 1086 |           };
+ 1087 |         });
+ 1088 |       }
+ 1089 |       clearAllData() {
+ 1090 |         if (!this.db) return false;
+ 1091 |         try {
+ 1092 |           this.db.transaction(() => {
+ 1093 |             this.db.exec("DELETE FROM embedding_queue");
+ 1094 |             this.db.exec("DELETE FROM chunk_summaries");
+ 1095 |             this.db.exec("DELETE FROM chunks");
+ 1096 |             this.db.exec("DELETE FROM ai_interactions");
+ 1097 |             this.db.exec("DELETE FROM transcripts");
+ 1098 |             this.db.exec("DELETE FROM meetings");
+ 1099 |           })();
+ 1100 |           console.log("[DatabaseManager] All data cleared from database.");
+ 1101 |           return true;
+ 1102 |         } catch (error) {
+ 1103 |           console.error("[DatabaseManager] Failed to clear all data:", error);
+ 1104 |           return false;
+ 1105 |         }
+ 1106 |       }
+ 1107 |       seedDemoMeeting() {
+ 1108 |         if (!this.db) return;
+ 1109 |         const existing = this.db.prepare("SELECT id FROM meetings WHERE id = ?").get("demo-meeting");
+ 1110 |         if (existing) {
+ 1111 |           console.log("[DatabaseManager] Demo meeting already exists, skipping seed.");
+ 1112 |           return;
+ 1113 |         }
+ 1114 |         const demoId = "demo-meeting";
+ 1115 |         const today = /* @__PURE__ */ new Date();
+ 1116 |         today.setHours(9, 30, 0, 0);
+ 1117 |         const durationMs = 3e5;
+ 1118 |         const summaryMarkdown = `# Overview
+ 1119 | 
+ 1120 | Natively is a real-time AI meeting assistant designed to help you stay focused, informed, and fast-moving during calls. Get live insights while you speak, instant answers to questions, and structured notes after every meeting.
+ 1121 | 
+ 1122 | # Getting Started
+ 1123 | 
+ 1124 | ### Start a Session
+ 1125 | Click **Start Session** from the dashboard.
+ 1126 | Join a scheduled meeting and start directly from the meeting notification.
+ 1127 | 
+ 1128 | ### During a Meeting
+ 1129 | - Use the **five quick action buttons** for real-time assistance
+ 1130 | - Show or hide Natively at any time:
+ 1131 |   - **Mac**: Cmd + B
+ 1132 |   - **Windows**: Ctrl + B
+ 1133 | - Move the widget anywhere on your screen by hovering over the top pill and dragging
+ 1134 | 
+ 1135 | # Main Features
+ 1136 | 
+ 1137 | ## Five Quick Action Buttons
+ 1138 | - **What to answer**: Instantly generates a context-aware response to the current topic.
+ 1139 | - **Clarify**: Asks a targeted, senior-level clarifying question to establish constraints.
+ 1140 | - **Recap**: Generates a comprehensive summary of the conversation so far.
+ 1141 | - **Follow Up Question**: Suggests strategic questions you can ask to drive the conversation.
+ 1142 | - **Answer**: Manually trigger a response or use voice input to ask specific questions.
+ 1143 | 
+ 1144 | ## Meeting Insights (Launcher)
+ 1145 | - **Smart Note Taking**: Automatically captures key points, action items, and structured summaries.
+ 1146 | - **Summary**: A concise high-level brief of the entire meeting.
+ 1147 | - **Transcript**: Full real-time speech-to-text transcript, available during and after the call.
+ 1148 | - **Usage**: Track your interaction history and see how Natively assisted you.
+ 1149 | 
+ 1150 | ## Live Insights
+ 1151 | Click **Live Insights** during a call to view:
+ 1152 | - Real-time questions and prompts
+ 1153 | - Detected keywords and topics
+ 1154 | - Context-aware suggestions based on the conversation
+ 1155 | - Click any insight to get an instant response.
+ 1156 | 
+ 1157 | ## AI Chat
+ 1158 | - Type your question and press **Enter** or click **Submit**
+ 1159 | - Enable **Smart Mode** for advanced reasoning and coding assistance
+ 1160 | 
+ 1161 | ## Screenshots
+ 1162 | - **Full Screen Screenshot**: Cmd + H
+ 1163 | - **Selective Screenshot**: Cmd + Shift + H
+ 1164 | 
+ 1165 | # Making the Most of Natively
+ 1166 | 
+ 1167 | ### Custom Context
+ 1168 | Upload resumes, project briefs, sales scripts, or other documents to tailor responses to your workflow. (coming soon).
+ 1169 | 
+ 1170 | ### Language Preferences
+ 1171 | Go to **Settings \u2192 Language Preferences** to:
+ 1172 | - Change input and output language
+ 1173 | - Enable real-time translation during calls
+ 1174 | 
+ 1175 | ### Undetectability
+ 1176 | Unlock the **Undetectability** add-on to keep Natively invisible during screen sharing.
+ 1177 | 
+ 1178 | # Interface Basics
+ 1179 | 
+ 1180 | - **Dashboard**: Start meetings and view recent activity
+ 1181 | - **Start Session**: Begin a new meeting instantly
+ 1182 | - **Settings**: Configure API keys, language, and visibility
+ 1183 | - **History**: Review past meetings, notes, and transcripts
+ 1184 | 
+ 1185 | # API Setup
+ 1186 | 
+ 1187 | 1. Open **Settings**
+ 1188 | 2. Scroll to **Credentials**
+ 1189 | 3. Add your API keys:
+ 1190 |    - **Gemini**
+ 1191 |    - **Groq**
+ 1192 | 4. To enable real-time transcription, select the location of your **Google Cloud service account JSON file**.
+ 1193 | 
+ 1194 | If you don\u2019t already have one, follow the steps below to create it.
+ 1195 | 
+ 1196 | # Creating a Google Speech-to-Text Service Account
+ 1197 | 
+ 1198 | ## 1. Create or Select a Project
+ 1199 | - Open **Google Cloud Console**
+ 1200 | - Create a new project or select an existing one
+ 1201 | - Ensure billing is enabled
+ 1202 | 
+ 1203 | ## 2. Enable Speech-to-Text API
+ 1204 | - Go to **APIs & Services \u2192 Library**
+ 1205 | - Enable **Speech-to-Text API**
+ 1206 | 
+ 1207 | ## 3. Create a Service Account
+ 1208 | - Navigate to **IAM & Admin \u2192 Service Accounts**
+ 1209 | - Click **Create Service Account**
+ 1210 | - **Name**: natively-stt
+ 1211 | - **Description**: optional
+ 1212 | 
+ 1213 | ## 4. Assign Permissions
+ 1214 | - Grant the following role: **Speech-to-Text User** (\`roles/speech.client\`)
+ 1215 | 
+ 1216 | ## 5. Create a JSON Key
+ 1217 | - Open the service account
+ 1218 | - Go to **Keys \u2192 Add Key \u2192 Create new key**
+ 1219 | - Select **JSON**
+ 1220 | - Download the file
+ 1221 | 
+ 1222 | **Once downloaded, return to Settings \u2192 Credentials in Natively and select this file to complete setup.**
+ 1223 | 
+ 1224 | # Free Google Cloud Credit (New Users)
+ 1225 | 
+ 1226 | New Google Cloud accounts receive **$300 in free credits**, valid for 90 days.
+ 1227 | 
+ 1228 | To activate:
+ 1229 | 1. Visit [cloud.google.com](https://cloud.google.com)
+ 1230 | 2. Click **Get started for free**
+ 1231 | 3. Sign in with a Google account
+ 1232 | 4. Add billing details (card required)
+ 1233 | 5. Activate the free trial
+ 1234 | 
+ 1235 | The credit can be used for Speech-to-Text and is sufficient for extended testing and regular usage.
+ 1236 | 
+ 1237 | # Support
+ 1238 | 
+ 1239 | If you need help with setup or usage, contact us anytime at:
+ 1240 | natively.contact@gmail.com`;
+ 1241 |         const demoMeeting = {
+ 1242 |           id: demoId,
+ 1243 |           title: "Natively Demo & Guide",
+ 1244 |           date: today.toISOString(),
+ 1245 |           duration: "5:00",
+ 1246 |           summary: "Complete guide to using Natively - your real-time AI meeting assistant.",
+ 1247 |           detailedSummary: {
+ 1248 |             overview: summaryMarkdown,
+ 1249 |             actionItems: [],
+ 1250 |             keyPoints: []
+ 1251 |           },
+ 1252 |           transcript: [
+ 1253 |             { speaker: "interviewer", text: "Welcome to Natively! Let me show you how it works.", timestamp: 0 },
+ 1254 |             { speaker: "user", text: "Thanks! I'm excited to try it out.", timestamp: 5e3 },
+ 1255 |             { speaker: "interviewer", text: "You have 5 quick action buttons. 'What to answer' listens to the conversation and suggests what you should say.", timestamp: 1e4 },
+ 1256 |             { speaker: "user", text: "That sounds helpful for interviews.", timestamp: 18e3 },
+ 1257 |             { speaker: "interviewer", text: "Check out the 'How to Use' section in the notes for API setup instructions.", timestamp: 2e4 },
+ 1258 |             { speaker: "interviewer", text: "'Clarify' asks a targeted question to get missing constraints. 'Recap' summarizes the entire conversation so far.", timestamp: 22e3 },
+ 1259 |             { speaker: "user", text: "What about the other buttons?", timestamp: 3e4 },
+ 1260 |             { speaker: "interviewer", text: "'Follow Up Questions' suggests questions you can ask. 'Answer' lets you speak a question and get an instant response.", timestamp: 35e3 },
+ 1261 |             { speaker: "user", text: "Can I take screenshots during calls?", timestamp: 45e3 },
+ 1262 |             { speaker: "interviewer", text: "Yes! Press Cmd+H for full screen or Cmd+Shift+H to select an area. The AI will analyze it and help you.", timestamp: 5e4 },
+ 1263 |             { speaker: "user", text: "How do I hide Natively during screen share?", timestamp: 6e4 },
+ 1264 |             { speaker: "interviewer", text: "Press Cmd+B to toggle visibility anytime. You can also enable undetectable mode in settings.", timestamp: 65e3 },
+ 1265 |             { speaker: "user", text: "This is amazing. What happens after the call?", timestamp: 75e3 },
+ 1266 |             { speaker: "interviewer", text: "You get detailed meeting notes with action items, key points, full transcript, and a log of all AI interactions.", timestamp: 8e4 }
+ 1267 |           ],
+ 1268 |           usage: [
+ 1269 |             { type: "assist", timestamp: 15e3, question: "What features does Natively have?", answer: "Natively offers 5 quick action buttons, screenshot analysis, real-time transcription, and comprehensive meeting notes." },
+ 1270 |             { type: "followup", timestamp: 4e4, question: "How do the action buttons work?", answer: "Each button serves a specific purpose: suggest answers, clarify questions, recap conversations, generate follow-up questions, or get instant voice-to-answer responses." }
+ 1271 |           ],
+ 1272 |           isProcessed: true
+ 1273 |         };
+ 1274 |         this.saveMeeting(demoMeeting, today.getTime(), durationMs);
+ 1275 |         console.log("[DatabaseManager] Seeded demo meeting.");
+ 1276 |       }
+ 1277 |     };
+ 1278 |   }
+ 1279 | });
+ 1280 | 
+ 1281 | // electron/rag/RAGManager.ts
+ 1282 | var RAGManager_exports = {};
+ 1283 | __export(RAGManager_exports, {
+ 1284 |   RAGManager: () => RAGManager
+ 1285 | });
+ 1286 | module.exports = __toCommonJS(RAGManager_exports);
+ 1287 | 
+ 1288 | // electron/rag/TranscriptPreprocessor.ts
+ 1289 | var FILLERS = /* @__PURE__ */ new Set([
+ 1290 |   "uh",
+ 1291 |   "um",
+ 1292 |   "ah",
+ 1293 |   "hmm",
+ 1294 |   "hm",
+ 1295 |   "er",
+ 1296 |   "erm",
+ 1297 |   "like",
+ 1298 |   "you know",
+ 1299 |   "i mean",
+ 1300 |   "basically",
+ 1301 |   "actually",
+ 1302 |   "so",
+ 1303 |   "well",
+ 1304 |   "anyway",
+ 1305 |   "anyways"
+ 1306 | ]);
+ 1307 | var ACKNOWLEDGEMENTS = /* @__PURE__ */ new Set([
+ 1308 |   "okay",
+ 1309 |   "ok",
+ 1310 |   "yeah",
+ 1311 |   "yes",
+ 1312 |   "right",
+ 1313 |   "sure",
+ 1314 |   "got it",
+ 1315 |   "gotcha",
+ 1316 |   "uh-huh",
+ 1317 |   "uh huh",
+ 1318 |   "mm-hmm",
+ 1319 |   "mm hmm",
+ 1320 |   "mhm",
+ 1321 |   "cool",
+ 1322 |   "great",
+ 1323 |   "nice",
+ 1324 |   "perfect",
+ 1325 |   "alright",
+ 1326 |   "all right"
+ 1327 | ]);
+ 1328 | var QUESTION_PATTERNS = [
+ 1329 |   /\?$/,
+ 1330 |   /^(what|who|when|where|why|how|can|could|would|should|is|are|do|does|did)\b/i
+ 1331 | ];
+ 1332 | var DECISION_PATTERNS = [
+ 1333 |   /\b(decided|agreed|confirmed|approved|let's go with|we'll do|going with)\b/i
+ 1334 | ];
+ 1335 | var ACTION_PATTERNS = [
+ 1336 |   /\b(will|going to|need to|should|must|action item|todo|follow up|follow-up)\b/i,
+ 1337 |   /\b(by|before|deadline|next week|tomorrow|end of day|eod)\b/i
+ 1338 | ];
+ 1339 | function cleanText(text) {
+ 1340 |   let result = text.trim();
+ 1341 |   result = result.replace(/\b(\w+)(\s+\1)+\b/gi, "$1");
+ 1342 |   const words = result.split(/\s+/);
+ 1343 |   const cleaned = words.filter((word) => {
+ 1344 |     const normalized = word.toLowerCase().replace(/[.,!?;:]/g, "");
+ 1345 |     return !FILLERS.has(normalized) && !ACKNOWLEDGEMENTS.has(normalized);
+ 1346 |   });
+ 1347 |   result = cleaned.join(" ").trim();
+ 1348 |   result = result.replace(/\s+([.,!?;:])/g, "$1");
+ 1349 |   result = result.replace(/([.,!?;:])+/g, "$1");
+ 1350 |   result = result.replace(/\s+/g, " ");
+ 1351 |   return result;
+ 1352 | }
+ 1353 | function normalizeSpeaker(speaker) {
+ 1354 |   const lower = speaker.toLowerCase();
+ 1355 |   if (lower === "interviewer" || lower === "speaker") {
+ 1356 |     return "Speaker";
+ 1357 |   }
+ 1358 |   if (lower === "user" || lower === "me") {
+ 1359 |     return "You";
+ 1360 |   }
+ 1361 |   if (lower === "assistant" || lower === "natively") {
+ 1362 |     return "Natively";
+ 1363 |   }
+ 1364 |   return speaker;
+ 1365 | }
+ 1366 | function detectQuestion(text) {
+ 1367 |   return QUESTION_PATTERNS.some((pattern) => pattern.test(text));
+ 1368 | }
+ 1369 | function detectDecision(text) {
+ 1370 |   return DECISION_PATTERNS.some((pattern) => pattern.test(text));
+ 1371 | }
+ 1372 | function detectActionItem(text) {
+ 1373 |   return ACTION_PATTERNS.some((pattern) => pattern.test(text));
+ 1374 | }
+ 1375 | function mergeConsecutiveSpeakerSegments(segments) {
+ 1376 |   if (segments.length === 0) return [];
+ 1377 |   const merged = [];
+ 1378 |   let current = {
+ 1379 |     speaker: segments[0].speaker,
+ 1380 |     text: segments[0].text,
+ 1381 |     startMs: segments[0].timestamp,
+ 1382 |     endMs: segments[0].timestamp
+ 1383 |   };
+ 1384 |   for (let i = 1; i < segments.length; i++) {
+ 1385 |     const seg = segments[i];
+ 1386 |     const gap = seg.timestamp - current.endMs;
+ 1387 |     if (seg.speaker === current.speaker && gap < 5e3) {
+ 1388 |       current.text += " " + seg.text;
+ 1389 |       current.endMs = seg.timestamp;
+ 1390 |     } else {
+ 1391 |       merged.push(current);
+ 1392 |       current = {
+ 1393 |         speaker: seg.speaker,
+ 1394 |         text: seg.text,
+ 1395 |         startMs: seg.timestamp,
+ 1396 |         endMs: seg.timestamp
+ 1397 |       };
+ 1398 |     }
+ 1399 |   }
+ 1400 |   merged.push(current);
+ 1401 |   return merged;
+ 1402 | }
+ 1403 | function preprocessTranscript(segments) {
+ 1404 |   if (segments.length === 0) return [];
+ 1405 |   const merged = mergeConsecutiveSpeakerSegments(segments);
+ 1406 |   const cleaned = [];
+ 1407 |   for (const seg of merged) {
+ 1408 |     const text = cleanText(seg.text);
+ 1409 |     const wordCount = text.split(/\s+/).filter((w) => w.length > 0).length;
+ 1410 |     if (wordCount < 3) continue;
+ 1411 |     cleaned.push({
+ 1412 |       speaker: normalizeSpeaker(seg.speaker),
+ 1413 |       text,
+ 1414 |       startMs: seg.startMs,
+ 1415 |       endMs: seg.endMs,
+ 1416 |       isQuestion: detectQuestion(text),
+ 1417 |       isDecision: detectDecision(text),
+ 1418 |       isActionItem: detectActionItem(text)
+ 1419 |     });
+ 1420 |   }
+ 1421 |   return cleaned;
+ 1422 | }
+ 1423 | function estimateTokens(text) {
+ 1424 |   return Math.ceil(text.length / 4);
+ 1425 | }
+ 1426 | 
+ 1427 | // electron/rag/SemanticChunker.ts
+ 1428 | var MAX_TOKENS = 400;
+ 1429 | var MIN_TOKENS = 100;
+ 1430 | var OVERLAP_TARGET_TOKENS = 50;
+ 1431 | function buildChunk(meetingId, index, segments) {
+ 1432 |   const text = segments.map((s) => s.text).join(" ");
+ 1433 |   return {
+ 1434 |     meetingId,
+ 1435 |     chunkIndex: index,
+ 1436 |     speaker: segments[0].speaker,
+ 1437 |     startMs: segments[0].startMs,
+ 1438 |     endMs: segments[segments.length - 1].endMs,
+ 1439 |     text,
+ 1440 |     tokenCount: estimateTokens(text)
+ 1441 |   };
+ 1442 | }
+ 1443 | function calculateOverlap(segments) {
+ 1444 |   let tokens = 0;
+ 1445 |   let count = 0;
+ 1446 |   for (let i = segments.length - 1; i >= 0; i--) {
+ 1447 |     const segTokens = estimateTokens(segments[i].text);
+ 1448 |     if (tokens + segTokens > OVERLAP_TARGET_TOKENS && count > 0) {
+ 1449 |       break;
+ 1450 |     }
+ 1451 |     tokens += segTokens;
+ 1452 |     count++;
+ 1453 |     if (count >= 2) break;
+ 1454 |   }
+ 1455 |   const overlapSegments = segments.slice(segments.length - count);
+ 1456 |   return { overlapSegments, overlapTokens: tokens };
+ 1457 | }
+ 1458 | function chunkTranscript(meetingId, segments) {
+ 1459 |   if (segments.length === 0) return [];
+ 1460 |   const chunks = [];
+ 1461 |   let currentChunk = [];
+ 1462 |   let currentTokens = 0;
+ 1463 |   let chunkIndex = 0;
+ 1464 |   for (const seg of segments) {
+ 1465 |     const segTokens = estimateTokens(seg.text);
+ 1466 |     const shouldSplit = (
+ 1467 |       // Speaker changed and we have content
+ 1468 |       currentChunk.length > 0 && seg.speaker !== currentChunk[0].speaker || // Would exceed max tokens and we have minimum content
+ 1469 |       currentTokens + segTokens > MAX_TOKENS && currentTokens >= MIN_TOKENS
+ 1470 |     );
+ 1471 |     if (shouldSplit && currentChunk.length > 0) {
+ 1472 |       chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+ 1473 |       if (seg.speaker === currentChunk[currentChunk.length - 1].speaker) {
+ 1474 |         const { overlapSegments, overlapTokens } = calculateOverlap(currentChunk);
+ 1475 |         currentChunk = [...overlapSegments];
+ 1476 |         currentTokens = overlapTokens;
+ 1477 |       } else {
+ 1478 |         currentChunk = [];
+ 1479 |         currentTokens = 0;
+ 1480 |       }
+ 1481 |     }
+ 1482 |     currentChunk.push(seg);
+ 1483 |     currentTokens += segTokens;
+ 1484 |     if (currentTokens > MAX_TOKENS && currentChunk.length === 1) {
+ 1485 |       chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+ 1486 |       currentChunk = [];
+ 1487 |       currentTokens = 0;
+ 1488 |     }
+ 1489 |   }
+ 1490 |   if (currentChunk.length > 0) {
+ 1491 |     chunks.push(buildChunk(meetingId, chunkIndex++, currentChunk));
+ 1492 |   }
+ 1493 |   return chunks;
+ 1494 | }
+ 1495 | function formatChunkForContext(chunk) {
+ 1496 |   const minutes = Math.floor(chunk.startMs / 6e4);
+ 1497 |   const seconds = Math.floor(chunk.startMs % 6e4 / 1e3);
+ 1498 |   const timestamp = `${minutes}:${seconds.toString().padStart(2, "0")}`;
+ 1499 |   return `[${timestamp}] ${chunk.speaker}: ${chunk.text}`;
+ 1500 | }
+ 1501 | 
+ 1502 | // electron/rag/VectorStore.ts
+ 1503 | var import_worker_threads = require("worker_threads");
+ 1504 | var import_path2 = __toESM(require("path"));
+ 1505 | init_DatabaseManager();
+ 1506 | var VectorStore = class _VectorStore {
+ 1507 |   db;
+ 1508 |   dbPath;
+ 1509 |   extPath;
+ 1510 |   useNativeVec;
+ 1511 |   worker = null;
+ 1512 |   requestId = 0;
+ 1513 |   pendingRequests = /* @__PURE__ */ new Map();
+ 1514 |   static WORKER_TIMEOUT_MS = 3e4;
+ 1515 |   // 30s deadman switch
+ 1516 |   constructor(db, dbPath, extPath) {
+ 1517 |     this.db = db;
+ 1518 |     this.dbPath = dbPath;
+ 1519 |     this.extPath = extPath;
+ 1520 |     this.useNativeVec = this.detectVecSupport();
+ 1521 |   }
+ 1522 |   /**
+ 1523 |    * Lazily initialize the worker thread for JS fallback searches.
+ 1524 |    * The worker is reused across all search calls.
+ 1525 |    */
+ 1526 |   getWorker() {
+ 1527 |     if (!this.worker) {
+ 1528 |       const workerPath = import_path2.default.join(__dirname, "vectorSearchWorker.js");
+ 1529 |       this.worker = new import_worker_threads.Worker(workerPath);
+ 1530 |       this.worker.on("message", (msg) => {
+ 1531 |         const pending = this.pendingRequests.get(msg.requestId);
+ 1532 |         if (!pending) return;
+ 1533 |         clearTimeout(pending.timer);
+ 1534 |         this.pendingRequests.delete(msg.requestId);
+ 1535 |         if (msg.type === "error") {
+ 1536 |           pending.reject(new Error(msg.error || "Worker error"));
+ 1537 |         } else {
+ 1538 |           pending.resolve(msg.data);
+ 1539 |         }
+ 1540 |       });
+ 1541 |       this.worker.on("error", (err) => {
+ 1542 |         console.error("[VectorStore] Worker error:", err);
+ 1543 |         this.rejectAllPending(err);
+ 1544 |       });
+ 1545 |       this.worker.on("exit", (code) => {
+ 1546 |         if (code !== 0) {
+ 1547 |           console.warn(`[VectorStore] Worker exited with code ${code}`);
+ 1548 |         }
+ 1549 |         this.worker = null;
+ 1550 |         this.rejectAllPending(new Error(`Worker exited with code ${code}`));
+ 1551 |       });
+ 1552 |     }
+ 1553 |     return this.worker;
+ 1554 |   }
+ 1555 |   /**
+ 1556 |    * Reject all pending requests (used on worker crash or exit).
+ 1557 |    */
+ 1558 |   rejectAllPending(err) {
+ 1559 |     for (const [id, pending] of this.pendingRequests) {
+ 1560 |       clearTimeout(pending.timer);
+ 1561 |       pending.reject(err);
+ 1562 |     }
+ 1563 |     this.pendingRequests.clear();
+ 1564 |   }
+ 1565 |   /**
+ 1566 |    * Send a message to the worker with Transferable buffers.
+ 1567 |    * Returns a Promise with a timeout deadman switch.
+ 1568 |    */
+ 1569 |   postToWorker(message, transferList = []) {
+ 1570 |     this.requestId = (this.requestId + 1) % Number.MAX_SAFE_INTEGER;
+ 1571 |     const id = this.requestId;
+ 1572 |     message.requestId = id;
+ 1573 |     return new Promise((resolve, reject) => {
+ 1574 |       const timer = setTimeout(() => {
+ 1575 |         this.pendingRequests.delete(id);
+ 1576 |         reject(new Error(`[VectorStore] Worker request ${id} timed out after ${_VectorStore.WORKER_TIMEOUT_MS}ms`));
+ 1577 |       }, _VectorStore.WORKER_TIMEOUT_MS);
+ 1578 |       this.pendingRequests.set(id, { resolve, reject, timer });
+ 1579 |       this.getWorker().postMessage(message, transferList);
+ 1580 |     });
+ 1581 |   }
+ 1582 |   /**
+ 1583 |    * Terminate the worker thread. Call this when the VectorStore is no longer needed.
+ 1584 |    */
+ 1585 |   async destroy() {
+ 1586 |     if (this.worker) {
+ 1587 |       await this.worker.terminate();
+ 1588 |       this.worker = null;
+ 1589 |     }
+ 1590 |     this.rejectAllPending(new Error("VectorStore destroyed"));
+ 1591 |   }
+ 1592 |   /**
+ 1593 |    * Detect if sqlite-vec is available (per-dimension vec0 tables must exist)
+ 1594 |    */
+ 1595 |   detectVecSupport() {
+ 1596 |     try {
+ 1597 |       this.db.prepare("SELECT count(*) as cnt FROM vec_chunks_768 LIMIT 1").get();
+ 1598 |       console.log("[VectorStore] Using native sqlite-vec for vector search");
+ 1599 |       return true;
+ 1600 |     } catch (e) {
+ 1601 |       console.warn("[VectorStore] sqlite-vec not available, using JS cosine similarity fallback. Reason:", e.message);
+ 1602 |       return false;
+ 1603 |     }
+ 1604 |   }
+ 1605 |   /**
+ 1606 |    * Save chunks to database (without embeddings)
+ 1607 |    */
+ 1608 |   saveChunks(chunks) {
+ 1609 |     const insert = this.db.prepare(`
+ 1610 |             INSERT INTO chunks (meeting_id, chunk_index, speaker, start_timestamp_ms, end_timestamp_ms, cleaned_text, token_count)
+ 1611 |             VALUES (?, ?, ?, ?, ?, ?, ?)
+ 1612 |         `);
+ 1613 |     const ids = [];
+ 1614 |     const insertAll = this.db.transaction(() => {
+ 1615 |       for (const chunk of chunks) {
+ 1616 |         const result = insert.run(
+ 1617 |           chunk.meetingId,
+ 1618 |           chunk.chunkIndex,
+ 1619 |           chunk.speaker,
+ 1620 |           chunk.startMs,
+ 1621 |           chunk.endMs,
+ 1622 |           chunk.text,
+ 1623 |           chunk.tokenCount
+ 1624 |         );
+ 1625 |         ids.push(result.lastInsertRowid);
+ 1626 |       }
+ 1627 |     });
+ 1628 |     insertAll();
+ 1629 |     return ids;
+ 1630 |   }
+ 1631 |   /**
+ 1632 |    * Store embedding for a chunk (dual-write: BLOB column + per-dimension vec0 table)
+ 1633 |    */
+ 1634 |   storeEmbedding(chunkId, embedding) {
+ 1635 |     const blob = this.embeddingToBlob(embedding);
+ 1636 |     this.db.prepare("UPDATE chunks SET embedding = ? WHERE id = ?").run(blob, chunkId);
+ 1637 |     if (this.useNativeVec) {
+ 1638 |       const dim = embedding.length;
+ 1639 |       DatabaseManager.getInstance().ensureVecTableForDim(dim);
+ 1640 |       try {
+ 1641 |         this.db.prepare(
+ 1642 |           `INSERT OR REPLACE INTO vec_chunks_${dim}(chunk_id, embedding) VALUES (?, ?)`
+ 1643 |         ).run(BigInt(chunkId), blob);
+ 1644 |       } catch (e) {
+ 1645 |         console.warn(`[VectorStore] Failed to insert into vec_chunks_${dim}:`, e);
+ 1646 |       }
+ 1647 |     }
+ 1648 |   }
+ 1649 |   /**
+ 1650 |    * Get chunks without embeddings for a meeting
+ 1651 |    */
+ 1652 |   getChunksWithoutEmbeddings(meetingId) {
+ 1653 |     const rows = this.db.prepare(`
+ 1654 |             SELECT * FROM chunks 
+ 1655 |             WHERE meeting_id = ? AND embedding IS NULL
+ 1656 |             ORDER BY chunk_index ASC
+ 1657 |         `).all(meetingId);
+ 1658 |     return rows.map((r) => this.rowToChunk(r));
+ 1659 |   }
+ 1660 |   /**
+ 1661 |    * Get all chunks for a meeting
+ 1662 |    */
+ 1663 |   getChunksForMeeting(meetingId) {
+ 1664 |     const rows = this.db.prepare(`
+ 1665 |             SELECT * FROM chunks 
+ 1666 |             WHERE meeting_id = ?
+ 1667 |             ORDER BY chunk_index ASC
+ 1668 |         `).all(meetingId);
+ 1669 |     return rows.map((r) => this.rowToChunk(r));
+ 1670 |   }
+ 1671 |   /**
+ 1672 |    * Search for similar chunks using native sqlite-vec or JS fallback (worker thread)
+ 1673 |    */
+ 1674 |   async searchSimilar(queryEmbedding, options = {}) {
+ 1675 |     const { meetingId, limit = 8, minSimilarity = 0.25, providerName } = options;
+ 1676 |     if (this.useNativeVec) {
+ 1677 |       return this.searchSimilarNative(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+ 1678 |     }
+ 1679 |     return this.searchSimilarJSWorker(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+ 1680 |   }
+ 1681 |   /**
+ 1682 |    * Native vec0 search — now fully offloaded to the worker thread to avoid
+ 1683 |    * blocking the Electron main event loop during expensive ANN queries.
+ 1684 |    */
+ 1685 |   async searchSimilarNative(queryEmbedding, meetingId, limit, minSimilarity, providerName) {
+ 1686 |     const queryBlob = this.embeddingToBlob(queryEmbedding);
+ 1687 |     const dim = queryEmbedding.length;
+ 1688 |     try {
+ 1689 |       return await this.postToWorker({
+ 1690 |         type: "nativeVecSearch",
+ 1691 |         dbPath: this.dbPath,
+ 1692 |         extPath: this.extPath,
+ 1693 |         queryBlob,
+ 1694 |         dim,
+ 1695 |         meetingId,
+ 1696 |         providerName,
+ 1697 |         limit,
+ 1698 |         minSimilarity,
+ 1699 |         fetchMultiplier: 4
+ 1700 |       });
+ 1701 |     } catch (e) {
+ 1702 |       console.error("[VectorStore] Native vec search (worker) failed, falling back to JS:", e);
+ 1703 |       return this.searchSimilarJSWorker(queryEmbedding, meetingId, limit, minSimilarity, providerName);
+ 1704 |     }
+ 1705 |   }
+ 1706 |   /**
+ 1707 |    * JS fallback — Offloaded to worker thread for performance
+ 1708 |    */
+ 1709 |   async searchSimilarJSWorker(queryEmbedding, meetingId, limit, minSimilarity, providerName) {
+ 1710 |     let query = `
+ 1711 |             SELECT c.* 
+ 1712 |             FROM chunks c
+ 1713 |             WHERE c.embedding IS NOT NULL
+ 1714 |         `;
+ 1715 |     const params = [];
+ 1716 |     if (meetingId) {
+ 1717 |       query += " AND c.meeting_id = ?";
+ 1718 |       params.push(meetingId);
+ 1719 |     }
+ 1720 |     const rows = this.db.prepare(query).all(...params);
+ 1721 |     if (rows.length === 0) return [];
+ 1722 |     const dim = queryEmbedding.length;
+ 1723 |     const expectedByteLength = dim * 4;
+ 1724 |     const rowsWithEmbeddingBuffer = rows.filter((r) => r.embedding).map((r) => ({ ...r, buffer: r.embedding })).filter((r) => r.buffer.byteLength === expectedByteLength);
+ 1725 |     if (rowsWithEmbeddingBuffer.length === 0) return [];
+ 1726 |     const flatEmbeddings = new Float32Array(rowsWithEmbeddingBuffer.length * dim);
+ 1727 |     for (let i = 0; i < rowsWithEmbeddingBuffer.length; i++) {
+ 1728 |       const blob = rowsWithEmbeddingBuffer[i].buffer;
+ 1729 |       for (let j = 0; j < dim; j++) {
+ 1730 |         flatEmbeddings[i * dim + j] = blob.readFloatLE(j * 4);
+ 1731 |       }
+ 1732 |     }
+ 1733 |     const rowMeta = rowsWithEmbeddingBuffer.map((r) => ({
+ 1734 |       id: r.id,
+ 1735 |       meeting_id: r.meeting_id,
+ 1736 |       chunk_index: r.chunk_index,
+ 1737 |       speaker: r.speaker,
+ 1738 |       start_timestamp_ms: r.start_timestamp_ms,
+ 1739 |       end_timestamp_ms: r.end_timestamp_ms,
+ 1740 |       cleaned_text: r.cleaned_text,
+ 1741 |       token_count: r.token_count
+ 1742 |     }));
+ 1743 |     try {
+ 1744 |       return await this.postToWorker({
+ 1745 |         type: "searchChunks",
+ 1746 |         queryEmbedding: new Float32Array(queryEmbedding),
+ 1747 |         rowCount: rowsWithEmbeddingBuffer.length,
+ 1748 |         embeddingDim: dim,
+ 1749 |         embeddings: flatEmbeddings,
+ 1750 |         rowMeta,
+ 1751 |         minSimilarity,
+ 1752 |         limit
+ 1753 |       }, [flatEmbeddings.buffer]);
+ 1754 |     } catch (e) {
+ 1755 |       console.error("[VectorStore] JS worker search failed:", e);
+ 1756 |       throw e;
+ 1757 |     }
+ 1758 |   }
+ 1759 |   /**
+ 1760 |    * Delete all chunks for a meeting (removes from all tracked dimension tables)
+ 1761 |    */
+ 1762 |   deleteChunksForMeeting(meetingId) {
+ 1763 |     if (this.useNativeVec) {
+ 1764 |       try {
+ 1765 |         const ids = this.db.prepare(
+ 1766 |           "SELECT id FROM chunks WHERE meeting_id = ?"
+ 1767 |         ).all(meetingId);
+ 1768 |         if (ids.length > 0) {
+ 1769 |           const placeholders = ids.map(() => "?").join(",");
+ 1770 |           const idList = ids.map((r) => r.id);
+ 1771 |           for (const dim of DatabaseManager.KNOWN_DIMS) {
+ 1772 |             try {
+ 1773 |               this.db.prepare(
+ 1774 |                 `DELETE FROM vec_chunks_${dim} WHERE chunk_id IN (${placeholders})`
+ 1775 |               ).run(...idList);
+ 1776 |             } catch (_) {
+ 1777 |             }
+ 1778 |           }
+ 1779 |         }
+ 1780 |       } catch (e) {
+ 1781 |         console.warn("[VectorStore] Failed to delete from vec_chunks dimension tables:", e);
+ 1782 |       }
+ 1783 |     }
+ 1784 |     this.db.prepare("DELETE FROM chunks WHERE meeting_id = ?").run(meetingId);
+ 1785 |   }
+ 1786 |   /**
+ 1787 |    * Check if meeting has embeddings
+ 1788 |    */
+ 1789 |   hasEmbeddings(meetingId) {
+ 1790 |     const row = this.db.prepare(`
+ 1791 |             SELECT COUNT(*) as count FROM chunks 
+ 1792 |             WHERE meeting_id = ? AND embedding IS NOT NULL
+ 1793 |         `).get(meetingId);
+ 1794 |     return row.count > 0;
+ 1795 |   }
+ 1796 |   /**
+ 1797 |    * Backfill embedding_provider metadata for meetings that have embedded chunks
+ 1798 |    * but a NULL embedding_provider column.
+ 1799 |    *
+ 1800 |    * This is a one-time migration for meetings that were embedded before the
+ 1801 |    * provider metadata write was introduced (or if the write silently failed).
+ 1802 |    * It is safe to call on every startup — it only touches rows where
+ 1803 |    * embedding_provider IS NULL and the meeting has at least one embedded chunk.
+ 1804 |    *
+ 1805 |    * @param providerName The active embedding provider name (e.g. "local", "openai")
+ 1806 |    * @param dimensions   The provider's embedding dimensions (e.g. 384, 1536)
+ 1807 |    */
+ 1808 |   backfillEmbeddingProviderMetadata(providerName, dimensions) {
+ 1809 |     try {
+ 1810 |       const affected = this.db.prepare(`
+ 1811 |                 UPDATE meetings
+ 1812 |                 SET embedding_provider = ?, embedding_dimensions = ?
+ 1813 |                 WHERE embedding_provider IS NULL
+ 1814 |                   AND id IN (
+ 1815 |                       SELECT DISTINCT meeting_id FROM chunks WHERE embedding IS NOT NULL
+ 1816 |                   )
+ 1817 |             `).run(providerName, dimensions);
+ 1818 |       if (affected.changes > 0) {
+ 1819 |         console.log(`[VectorStore] Backfilled embedding_provider='${providerName}' for ${affected.changes} meeting(s)`);
+ 1820 |       }
+ 1821 |       return affected.changes;
+ 1822 |     } catch (e) {
+ 1823 |       console.warn("[VectorStore] Failed to backfill embedding_provider metadata:", e);
+ 1824 |       return 0;
+ 1825 |     }
+ 1826 |   }
+ 1827 |   // ============================================
+ 1828 |   // Summary Methods (for global search)
+ 1829 |   // ============================================
+ 1830 |   /**
+ 1831 |    * Save or update meeting summary
+ 1832 |    */
+ 1833 |   saveSummary(meetingId, summaryText) {
+ 1834 |     this.db.prepare(`
+ 1835 |             INSERT OR REPLACE INTO chunk_summaries (meeting_id, summary_text)
+ 1836 |             VALUES (?, ?)
+ 1837 |         `).run(meetingId, summaryText);
+ 1838 |   }
+ 1839 |   /**
+ 1840 |    * Store embedding for meeting summary (dual-write: BLOB + per-dimension vec0 table)
+ 1841 |    */
+ 1842 |   storeSummaryEmbedding(meetingId, embedding) {
+ 1843 |     const blob = this.embeddingToBlob(embedding);
+ 1844 |     this.db.prepare("UPDATE chunk_summaries SET embedding = ? WHERE meeting_id = ?").run(blob, meetingId);
+ 1845 |     if (this.useNativeVec) {
+ 1846 |       try {
+ 1847 |         const row = this.db.prepare(
+ 1848 |           "SELECT id FROM chunk_summaries WHERE meeting_id = ?"
+ 1849 |         ).get(meetingId);
+ 1850 |         if (row) {
+ 1851 |           const dim = embedding.length;
+ 1852 |           DatabaseManager.getInstance().ensureVecTableForDim(dim);
+ 1853 |           this.db.prepare(
+ 1854 |             `INSERT OR REPLACE INTO vec_summaries_${dim}(summary_id, embedding) VALUES (?, ?)`
+ 1855 |           ).run(BigInt(row.id), blob);
+ 1856 |         }
+ 1857 |       } catch (e) {
+ 1858 |         console.warn("[VectorStore] Failed to insert into vec_summaries dim table:", e);
+ 1859 |       }
+ 1860 |     }
+ 1861 |   }
+ 1862 |   /**
+ 1863 |    * Search summaries for global queries using native vec0 or JS fallback
+ 1864 |    */
+ 1865 |   async searchSummaries(queryEmbedding, limit = 5, providerName) {
+ 1866 |     if (this.useNativeVec) {
+ 1867 |       return this.searchSummariesNative(queryEmbedding, limit, providerName);
+ 1868 |     }
+ 1869 |     return this.searchSummariesJSWorker(queryEmbedding, limit, providerName);
+ 1870 |   }
+ 1871 |   /**
+ 1872 |    * Native vec0 summary search — fully offloaded to the worker thread.
+ 1873 |    */
+ 1874 |   async searchSummariesNative(queryEmbedding, limit, providerName) {
+ 1875 |     const queryBlob = this.embeddingToBlob(queryEmbedding);
+ 1876 |     const dim = queryEmbedding.length;
+ 1877 |     try {
+ 1878 |       return await this.postToWorker({
+ 1879 |         type: "nativeVecSearchSummaries",
+ 1880 |         dbPath: this.dbPath,
+ 1881 |         extPath: this.extPath,
+ 1882 |         queryBlob,
+ 1883 |         dim,
+ 1884 |         providerName,
+ 1885 |         limit
+ 1886 |       });
+ 1887 |     } catch (e) {
+ 1888 |       console.error("[VectorStore] Native summary search (worker) failed, falling back to JS:", e);
+ 1889 |       return this.searchSummariesJSWorker(queryEmbedding, limit, providerName);
+ 1890 |     }
+ 1891 |   }
+ 1892 |   /**
+ 1893 |    * JS fallback summary search (Worker)
+ 1894 |    */
+ 1895 |   async searchSummariesJSWorker(queryEmbedding, limit, providerName) {
+ 1896 |     const query = `
+ 1897 |             SELECT s.* 
+ 1898 |             FROM chunk_summaries s
+ 1899 |             WHERE s.embedding IS NOT NULL
+ 1900 |         `;
+ 1901 |     const params = [];
+ 1902 |     const rows = this.db.prepare(query).all(...params);
+ 1903 |     const dim = queryEmbedding.length;
+ 1904 |     const expectedByteLength = dim * 4;
+ 1905 |     const rowsWithEmbeddingBuffer = rows.filter((r) => r.embedding).map((r) => ({ ...r, buffer: r.embedding })).filter((r) => r.buffer.byteLength === expectedByteLength);
+ 1906 |     if (rowsWithEmbeddingBuffer.length === 0) return [];
+ 1907 |     const flatEmbeddings = new Float32Array(rowsWithEmbeddingBuffer.length * dim);
+ 1908 |     for (let i = 0; i < rowsWithEmbeddingBuffer.length; i++) {
+ 1909 |       const blob = rowsWithEmbeddingBuffer[i].buffer;
+ 1910 |       for (let j = 0; j < dim; j++) {
+ 1911 |         flatEmbeddings[i * dim + j] = blob.readFloatLE(j * 4);
+ 1912 |       }
+ 1913 |     }
+ 1914 |     const rowMeta = rowsWithEmbeddingBuffer.map((r) => ({
+ 1915 |       id: r.id,
+ 1916 |       meeting_id: r.meeting_id,
+ 1917 |       summary_text: r.summary_text
+ 1918 |     }));
+ 1919 |     try {
+ 1920 |       return await this.postToWorker({
+ 1921 |         type: "searchSummaries",
+ 1922 |         queryEmbedding: new Float32Array(queryEmbedding),
+ 1923 |         rowCount: rowsWithEmbeddingBuffer.length,
+ 1924 |         embeddingDim: dim,
+ 1925 |         embeddings: flatEmbeddings,
+ 1926 |         rowMeta,
+ 1927 |         limit
+ 1928 |       }, [flatEmbeddings.buffer]);
+ 1929 |     } catch (e) {
+ 1930 |       console.error("[VectorStore] JS worker summary search failed:", e);
+ 1931 |       throw e;
+ 1932 |     }
+ 1933 |   }
+ 1934 |   // ============================================
+ 1935 |   // Re-indexing Utilities
+ 1936 |   // ============================================
+ 1937 |   /**
+ 1938 |    * Get count of meetings with incompatible embeddings
+ 1939 |    */
+ 1940 |   getIncompatibleMeetingsCount(providerName) {
+ 1941 |     const row = this.db.prepare(`
+ 1942 |             SELECT COUNT(*) as count FROM meetings 
+ 1943 |             WHERE embedding_provider IS NOT NULL 
+ 1944 |             AND embedding_provider != ?
+ 1945 |             AND is_processed = 1
+ 1946 |         `).get(providerName);
+ 1947 |     return row.count || 0;
+ 1948 |   }
+ 1949 |   /**
+ 1950 |    * Delete embeddings for meetings to prep for re-indexer
+ 1951 |    */
+ 1952 |   deleteEmbeddingsForMeetings(providerName) {
+ 1953 |     const rows = this.db.prepare(`
+ 1954 |             SELECT id FROM meetings 
+ 1955 |             WHERE embedding_provider IS NOT NULL 
+ 1956 |             AND embedding_provider != ?
+ 1957 |             AND is_processed = 1
+ 1958 |         `).all(providerName);
+ 1959 |     const meetingIds = rows.map((r) => r.id);
+ 1960 |     if (meetingIds.length === 0) return [];
+ 1961 |     for (const id of meetingIds) {
+ 1962 |       this.db.prepare("UPDATE chunks SET embedding = NULL WHERE meeting_id = ?").run(id);
+ 1963 |       this.db.prepare("UPDATE chunk_summaries SET embedding = NULL WHERE meeting_id = ?").run(id);
+ 1964 |       this.db.prepare("UPDATE meetings SET embedding_provider = NULL, embedding_dimensions = NULL WHERE id = ?").run(id);
+ 1965 |       if (this.useNativeVec) {
+ 1966 |         try {
+ 1967 |           const cIds = this.db.prepare("SELECT id FROM chunks WHERE meeting_id = ?").all(id);
+ 1968 |           if (cIds.length > 0) {
+ 1969 |             const placeholders = cIds.map(() => "?").join(",");
+ 1970 |             const idList = cIds.map((r) => r.id);
+ 1971 |             for (const dim of DatabaseManager.KNOWN_DIMS) {
+ 1972 |               try {
+ 1973 |                 this.db.prepare(`DELETE FROM vec_chunks_${dim} WHERE chunk_id IN (${placeholders})`).run(...idList);
+ 1974 |               } catch (_) {
+ 1975 |               }
+ 1976 |             }
+ 1977 |           }
+ 1978 |           const sIds = this.db.prepare("SELECT id FROM chunk_summaries WHERE meeting_id = ?").get(id);
+ 1979 |           if (sIds) {
+ 1980 |             for (const dim of DatabaseManager.KNOWN_DIMS) {
+ 1981 |               try {
+ 1982 |                 this.db.prepare(`DELETE FROM vec_summaries_${dim} WHERE summary_id = ?`).run(sIds.id);
+ 1983 |               } catch (_) {
+ 1984 |               }
+ 1985 |             }
+ 1986 |           }
+ 1987 |         } catch (e) {
+ 1988 |         }
+ 1989 |       }
+ 1990 |     }
+ 1991 |     return meetingIds;
+ 1992 |   }
+ 1993 |   /**
+ 1994 |    * Clear embeddings for a single meeting without deleting chunks.
+ 1995 |    * Used when falling back to a different provider mid-stream — the chunks
+ 1996 |    * are kept but their embedding BLOBs, vec0 rows, and provider metadata
+ 1997 |    * are wiped so the new provider can embed them cleanly.
+ 1998 |    */
+ 1999 |   clearEmbeddingsForMeeting(meetingId) {
+ 2000 |     this.db.prepare("UPDATE chunks SET embedding = NULL WHERE meeting_id = ?").run(meetingId);
+ 2001 |     this.db.prepare("UPDATE chunk_summaries SET embedding = NULL WHERE meeting_id = ?").run(meetingId);
+ 2002 |     this.db.prepare(
+ 2003 |       "UPDATE meetings SET embedding_provider = NULL, embedding_dimensions = NULL WHERE id = ?"
+ 2004 |     ).run(meetingId);
+ 2005 |     if (this.useNativeVec) {
+ 2006 |       try {
+ 2007 |         const cIds = this.db.prepare("SELECT id FROM chunks WHERE meeting_id = ?").all(meetingId);
+ 2008 |         if (cIds.length > 0) {
+ 2009 |           const placeholders = cIds.map(() => "?").join(",");
+ 2010 |           const idList = cIds.map((r) => r.id);
+ 2011 |           for (const dim of DatabaseManager.KNOWN_DIMS) {
+ 2012 |             try {
+ 2013 |               this.db.prepare(
+ 2014 |                 `DELETE FROM vec_chunks_${dim} WHERE chunk_id IN (${placeholders})`
+ 2015 |               ).run(...idList);
+ 2016 |             } catch (_) {
+ 2017 |             }
+ 2018 |           }
+ 2019 |         }
+ 2020 |         const sRow = this.db.prepare("SELECT id FROM chunk_summaries WHERE meeting_id = ?").get(meetingId);
+ 2021 |         if (sRow) {
+ 2022 |           for (const dim of DatabaseManager.KNOWN_DIMS) {
+ 2023 |             try {
+ 2024 |               this.db.prepare(`DELETE FROM vec_summaries_${dim} WHERE summary_id = ?`).run(sRow.id);
+ 2025 |             } catch (_) {
+ 2026 |             }
+ 2027 |           }
+ 2028 |         }
+ 2029 |       } catch (e) {
+ 2030 |         console.warn("[VectorStore] clearEmbeddingsForMeeting: error deleting from vec0 tables:", e);
+ 2031 |       }
+ 2032 |     }
+ 2033 |     console.log(`[VectorStore] Cleared embeddings for meeting ${meetingId} (chunks preserved for re-embedding)`);
+ 2034 |   }
+ 2035 |   // ============================================
+ 2036 |   // Private Helpers
+ 2037 |   // ============================================
+ 2038 |   rowToChunk(row) {
+ 2039 |     return {
+ 2040 |       id: row.id,
+ 2041 |       meetingId: row.meeting_id,
+ 2042 |       chunkIndex: row.chunk_index,
+ 2043 |       speaker: row.speaker,
+ 2044 |       startMs: row.start_timestamp_ms,
+ 2045 |       endMs: row.end_timestamp_ms,
+ 2046 |       text: row.cleaned_text,
+ 2047 |       tokenCount: row.token_count,
+ 2048 |       embedding: void 0
+ 2049 |       // Explicitly avoiding buffer parsing unless needed
+ 2050 |     };
+ 2051 |   }
+ 2052 |   /**
+ 2053 |    * Convert embedding array to binary BLOB (Float32)
+ 2054 |    */
+ 2055 |   embeddingToBlob(embedding) {
+ 2056 |     const buffer = Buffer.alloc(embedding.length * 4);
+ 2057 |     for (let i = 0; i < embedding.length; i++) {
+ 2058 |       buffer.writeFloatLE(embedding[i], i * 4);
+ 2059 |     }
+ 2060 |     return buffer;
+ 2061 |   }
+ 2062 | };
+ 2063 | 
+ 2064 | // electron/rag/providers/OpenAIEmbeddingProvider.ts
+ 2065 | var OpenAIEmbeddingProvider = class {
+ 2066 |   constructor(apiKey, model = "text-embedding-3-small") {
+ 2067 |     this.apiKey = apiKey;
+ 2068 |     this.model = model;
+ 2069 |   }
+ 2070 |   name = "openai";
+ 2071 |   dimensions = 1536;
+ 2072 |   async isAvailable() {
+ 2073 |     try {
+ 2074 |       await this.embed("test");
+ 2075 |       return true;
+ 2076 |     } catch {
+ 2077 |       return false;
+ 2078 |     }
+ 2079 |   }
+ 2080 |   async embed(text) {
+ 2081 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+ 2082 |       method: "POST",
+ 2083 |       headers: {
+ 2084 |         "Authorization": `Bearer ${this.apiKey}`,
+ 2085 |         "Content-Type": "application/json"
+ 2086 |       },
+ 2087 |       body: JSON.stringify({ model: this.model, input: text })
+ 2088 |     });
+ 2089 |     if (!res.ok) throw new Error(`OpenAI embedding failed: ${res.statusText}`);
+ 2090 |     const data = await res.json();
+ 2091 |     return data.data[0].embedding;
+ 2092 |   }
+ 2093 |   async embedQuery(text) {
+ 2094 |     return this.embed(text);
+ 2095 |   }
+ 2096 |   async embedBatch(texts) {
+ 2097 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+ 2098 |       method: "POST",
+ 2099 |       headers: {
+ 2100 |         "Authorization": `Bearer ${this.apiKey}`,
+ 2101 |         "Content-Type": "application/json"
+ 2102 |       },
+ 2103 |       body: JSON.stringify({ model: this.model, input: texts })
+ 2104 |     });
+ 2105 |     if (!res.ok) throw new Error(`OpenAI batch embedding failed: ${res.statusText}`);
+ 2106 |     const data = await res.json();
+ 2107 |     return data.data.map((d) => d.embedding);
+ 2108 |   }
+ 2109 | };
+ 2110 | 
+ 2111 | // electron/rag/providers/GeminiEmbeddingProvider.ts
+ 2112 | var GeminiEmbeddingProvider = class {
+ 2113 |   // Using output_dimensionality=768 to save storage
+ 2114 |   constructor(apiKey, model = "models/gemini-embedding-001") {
+ 2115 |     this.apiKey = apiKey;
+ 2116 |     this.model = model;
+ 2117 |   }
+ 2118 |   name = "gemini";
+ 2119 |   dimensions = 768;
+ 2120 |   async isAvailable() {
+ 2121 |     try {
+ 2122 |       await this.embed("test");
+ 2123 |       return true;
+ 2124 |     } catch {
+ 2125 |       return false;
+ 2126 |     }
+ 2127 |   }
+ 2128 |   async embed(text) {
+ 2129 |     const url = `https://generativelanguage.googleapis.com/v1beta/${this.model}:embedContent?key=${this.apiKey}`;
+ 2130 |     const res = await fetch(url, {
+ 2131 |       method: "POST",
+ 2132 |       headers: { "Content-Type": "application/json" },
+ 2133 |       body: JSON.stringify({
+ 2134 |         content: { parts: [{ text }] },
+ 2135 |         outputDimensionality: 768
+ 2136 |         // Request 768-dim embeddings to save storage
+ 2137 |       })
+ 2138 |     });
+ 2139 |     if (!res.ok) throw new Error(`Gemini embedding failed: ${res.statusText}`);
+ 2140 |     const data = await res.json();
+ 2141 |     return data.embedding.values;
+ 2142 |   }
+ 2143 |   async embedQuery(text) {
+ 2144 |     return this.embed(text);
+ 2145 |   }
+ 2146 |   async embedBatch(texts) {
+ 2147 |     return Promise.all(texts.map((t) => this.embed(t)));
+ 2148 |   }
+ 2149 | };
+ 2150 | 
+ 2151 | // electron/rag/providers/OllamaEmbeddingProvider.ts
+ 2152 | var OllamaEmbeddingProvider = class {
+ 2153 |   // nomic-embed-text outputs 768
+ 2154 |   constructor(baseUrl = "http://localhost:11434", model = "nomic-embed-text") {
+ 2155 |     this.baseUrl = baseUrl;
+ 2156 |     this.model = model;
+ 2157 |   }
+ 2158 |   name = "ollama";
+ 2159 |   dimensions = 768;
+ 2160 |   async isAvailable() {
+ 2161 |     try {
+ 2162 |       const res = await fetch(`${this.baseUrl}/api/tags`);
+ 2163 |       if (!res.ok) return false;
+ 2164 |       const data = await res.json();
+ 2165 |       return data.models?.some((m) => m.name.startsWith(this.model)) ?? false;
+ 2166 |     } catch {
+ 2167 |       return false;
+ 2168 |     }
+ 2169 |   }
+ 2170 |   async embed(text) {
+ 2171 |     const prefixed = `search_document: ${text}`;
+ 2172 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+ 2173 |       method: "POST",
+ 2174 |       headers: { "Content-Type": "application/json" },
+ 2175 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+ 2176 |     });
+ 2177 |     if (!res.ok) throw new Error(`Ollama embedding failed: ${res.statusText}`);
+ 2178 |     const data = await res.json();
+ 2179 |     return data.embedding;
+ 2180 |   }
+ 2181 |   async embedQuery(text) {
+ 2182 |     const prefixed = `search_query: ${text}`;
+ 2183 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+ 2184 |       method: "POST",
+ 2185 |       headers: { "Content-Type": "application/json" },
+ 2186 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+ 2187 |     });
+ 2188 |     if (!res.ok) throw new Error(`Ollama query embedding failed: ${res.statusText}`);
+ 2189 |     const data = await res.json();
+ 2190 |     return data.embedding;
+ 2191 |   }
+ 2192 |   async embedBatch(texts) {
+ 2193 |     return Promise.all(texts.map((t) => this.embed(t)));
+ 2194 |   }
+ 2195 | };
+ 2196 | 
+ 2197 | // electron/rag/providers/LocalEmbeddingProvider.ts
+ 2198 | var import_path3 = __toESM(require("path"));
+ 2199 | var import_electron2 = require("electron");
+ 2200 | var LocalEmbeddingProvider = class {
+ 2201 |   name = "local";
+ 2202 |   dimensions = 384;
+ 2203 |   // all-MiniLM-L6-v2
+ 2204 |   pipe = null;
+ 2205 |   loadingPromise = null;
+ 2206 |   // prevents concurrent init races
+ 2207 |   modelPath;
+ 2208 |   constructor() {
+ 2209 |     this.modelPath = import_path3.default.join(
+ 2210 |       import_electron2.app.isPackaged ? process.resourcesPath : import_path3.default.join(__dirname, "../../../../resources"),
+ 2211 |       "models"
+ 2212 |     );
+ 2213 |   }
+ 2214 |   async isAvailable() {
+ 2215 |     try {
+ 2216 |       await this.ensureLoaded();
+ 2217 |       return true;
+ 2218 |     } catch (e) {
+ 2219 |       console.error("[LocalEmbeddingProvider] Model failed to load:", e);
+ 2220 |       return false;
+ 2221 |     }
+ 2222 |   }
+ 2223 |   async ensureLoaded() {
+ 2224 |     if (this.pipe) return;
+ 2225 |     if (this.loadingPromise) {
+ 2226 |       await this.loadingPromise;
+ 2227 |       return;
+ 2228 |     }
+ 2229 |     this.loadingPromise = (async () => {
+ 2230 |       const { pipeline, env } = await new Function('return import("@huggingface/transformers")')();
+ 2231 |       env.allowRemoteModels = false;
+ 2232 |       env.localModelPath = this.modelPath;
+ 2233 |       this.pipe = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", {
+ 2234 |         local_files_only: true
+ 2235 |       });
+ 2236 |     })();
+ 2237 |     try {
+ 2238 |       await this.loadingPromise;
+ 2239 |     } catch (e) {
+ 2240 |       this.loadingPromise = null;
+ 2241 |       throw e;
+ 2242 |     }
+ 2243 |   }
+ 2244 |   async embed(text) {
+ 2245 |     await this.ensureLoaded();
+ 2246 |     const output = await this.pipe(text, { pooling: "mean", normalize: true });
+ 2247 |     return Array.from(output.data);
+ 2248 |   }
+ 2249 |   async embedQuery(text) {
+ 2250 |     return this.embed(text);
+ 2251 |   }
+ 2252 |   async embedBatch(texts) {
+ 2253 |     await this.ensureLoaded();
+ 2254 |     const output = await this.pipe(texts, { pooling: "mean", normalize: true });
+ 2255 |     const batchSize = texts.length;
+ 2256 |     const result = [];
+ 2257 |     for (let i = 0; i < batchSize; i++) {
+ 2258 |       result.push(Array.from(output.data.slice(i * this.dimensions, (i + 1) * this.dimensions)));
+ 2259 |     }
+ 2260 |     return result;
+ 2261 |   }
+ 2262 | };
+ 2263 | 
+ 2264 | // electron/llm/ProviderRouter.ts
+ 2265 | var ProviderScopeError = class extends Error {
+ 2266 |   constructor(provider, deniedScopes) {
+ 2267 |     super(`Provider ${provider} blocked by data scope policy: ${deniedScopes.join(", ")}`);
+ 2268 |     this.provider = provider;
+ 2269 |     this.deniedScopes = deniedScopes;
+ 2270 |     this.name = "ProviderScopeError";
+ 2271 |   }
+ 2272 | };
+ 2273 | function getDeniedDataScopes(scopes = [], policy) {
+ 2274 |   return scopes.filter((scope) => policy?.[scope] === false);
+ 2275 | }
+ 2276 | function assertProviderDataScopes(provider, scopes = [], policy) {
+ 2277 |   const denied = getDeniedDataScopes(scopes, policy);
+ 2278 |   if (denied.length > 0) {
+ 2279 |     throw new ProviderScopeError(provider, denied);
+ 2280 |   }
+ 2281 | }
+ 2282 | 
+ 2283 | // electron/rag/EmbeddingProviderResolver.ts
+ 2284 | var EmbeddingProviderResolver = class {
+ 2285 |   /**
+ 2286 |    * Returns the best available provider.
+ 2287 |    * Runs isAvailable() checks in priority order.
+ 2288 |    * Local model is the unconditional fallback — always last.
+ 2289 |    */
+ 2290 |   static async resolve(config) {
+ 2291 |     const candidates = [];
+ 2292 |     if (config.openaiKey) {
+ 2293 |       try {
+ 2294 |         assertProviderDataScopes("openai_embeddings", ["embeddings"], config.providerDataScopes);
+ 2295 |         candidates.push(new OpenAIEmbeddingProvider(config.openaiKey));
+ 2296 |       } catch {
+ 2297 |         console.log("[EmbeddingProviderResolver] OpenAI embeddings disabled by provider data scope policy");
+ 2298 |       }
+ 2299 |     }
+ 2300 |     if (config.geminiKey) {
+ 2301 |       try {
+ 2302 |         assertProviderDataScopes("gemini_embeddings", ["embeddings"], config.providerDataScopes);
+ 2303 |         candidates.push(new GeminiEmbeddingProvider(config.geminiKey));
+ 2304 |       } catch {
+ 2305 |         console.log("[EmbeddingProviderResolver] Gemini embeddings disabled by provider data scope policy");
+ 2306 |       }
+ 2307 |     }
+ 2308 |     candidates.push(new OllamaEmbeddingProvider(config.ollamaUrl || "http://localhost:11434"));
+ 2309 |     candidates.push(new LocalEmbeddingProvider());
+ 2310 |     for (const provider of candidates) {
+ 2311 |       const available = await provider.isAvailable();
+ 2312 |       if (available) {
+ 2313 |         console.log(`[EmbeddingProviderResolver] Selected provider: ${provider.name} (${provider.dimensions}d)`);
+ 2314 |         return provider;
+ 2315 |       }
+ 2316 |       console.log(`[EmbeddingProviderResolver] Provider ${provider.name} unavailable, trying next...`);
+ 2317 |     }
+ 2318 |     throw new Error("No embedding provider available. The bundled model may be corrupted. Please reinstall.");
+ 2319 |   }
+ 2320 | };
+ 2321 | 
+ 2322 | // electron/rag/EmbeddingPipeline.ts
+ 2323 | var MAX_RETRIES = 3;
+ 2324 | var RETRY_DELAY_BASE_MS = 2e3;
+ 2325 | var EMBED_TIMEOUT_MS = 3e4;
+ 2326 | var EmbeddingPipeline = class {
+ 2327 |   provider = null;
+ 2328 |   /** Always available on-device fallback (MiniLM). Null only if the bundled model is corrupted. */
+ 2329 |   fallbackProvider = null;
+ 2330 |   /** Set of meeting IDs that have been downgraded to local fallback after primary provider exhaustion. */
+ 2331 |   fallbackMeetings = /* @__PURE__ */ new Set();
+ 2332 |   db;
+ 2333 |   vectorStore;
+ 2334 |   isProcessing = false;
+ 2335 |   initPromise = null;
+ 2336 |   /** Tracks the config used in the most recent successful initialize() call to enable idempotency. */
+ 2337 |   _lastConfig = null;
+ 2338 |   constructor(db, vectorStore) {
+ 2339 |     this.db = db;
+ 2340 |     this.vectorStore = vectorStore;
+ 2341 |   }
+ 2342 |   /**
+ 2343 |    * Initialize with provider config (picks best available provider)
+ 2344 |    * Idempotent: re-initialization only runs if the new config adds at least one
+ 2345 |    * key/URL that was not present in the last config (e.g., Ollama becomes available,
+ 2346 |    * or a cloud API key is loaded from CredentialsManager after startup).
+ 2347 |    * If the config is unchanged or strictly worse, the existing initPromise is returned.
+ 2348 |    */
+ 2349 |   async initialize(config) {
+ 2350 |     if (this._lastConfig && !this._isConfigImprovement(this._lastConfig, config)) {
+ 2351 |       console.log("[EmbeddingPipeline] Config unchanged or no new keys \u2014 skipping re-initialization");
+ 2352 |       return this.initPromise ?? Promise.resolve();
+ 2353 |     }
+ 2354 |     this._lastConfig = { ...config };
+ 2355 |     console.log("[EmbeddingPipeline] Initializing with config:", config);
+ 2356 |     this.initPromise = this._doInitialize(config);
+ 2357 |     return this.initPromise;
+ 2358 |   }
+ 2359 |   /**
+ 2360 |    * Returns true if `next` provides at least one credential that `prev` did not have.
+ 2361 |    * Prevents redundant re-initialization when the same keys are passed again.
+ 2362 |    */
+ 2363 |   _isConfigImprovement(prev, next) {
+ 2364 |     const hasNew = (prevVal, nextVal) => !prevVal && !!nextVal;
+ 2365 |     return hasNew(prev.openaiKey, next.openaiKey) || hasNew(prev.geminiKey, next.geminiKey) || hasNew(prev.ollamaUrl, next.ollamaUrl);
+ 2366 |   }
+ 2367 |   async _doInitialize(config) {
+ 2368 |     try {
+ 2369 |       const local = new LocalEmbeddingProvider();
+ 2370 |       if (await local.isAvailable()) {
+ 2371 |         this.fallbackProvider = local;
+ 2372 |         console.log(`[EmbeddingPipeline] Local fallback provider ready (${local.dimensions}d)`);
+ 2373 |       } else {
+ 2374 |         console.warn("[EmbeddingPipeline] Local fallback provider unavailable \u2014 bundled model may be missing");
+ 2375 |       }
+ 2376 |     } catch (e) {
+ 2377 |       console.warn("[EmbeddingPipeline] Could not initialize local fallback provider:", e);
+ 2378 |     }
+ 2379 |     try {
+ 2380 |       this.provider = await EmbeddingProviderResolver.resolve(config);
+ 2381 |       console.log(`[EmbeddingPipeline] Ready with provider: ${this.provider.name} (${this.provider.dimensions}d)`);
+ 2382 |       if (this.provider instanceof LocalEmbeddingProvider) {
+ 2383 |         this.fallbackProvider = this.provider;
+ 2384 |       }
+ 2385 |       const stateRow = this.db.prepare("SELECT value FROM app_state WHERE key = 'last_embedding_provider'").get();
+ 2386 |       const lastProvider = stateRow?.value;
+ 2387 |       if (lastProvider && lastProvider !== this.provider.name) {
+ 2388 |         const count = this.vectorStore.getIncompatibleMeetingsCount(this.provider.name);
+ 2389 |         if (count > 0) {
+ 2390 |           console.log(`[EmbeddingPipeline] Found ${count} incompatible meetings from ${lastProvider}.`);
+ 2391 |           const { BrowserWindow } = require("electron");
+ 2392 |           BrowserWindow.getAllWindows().forEach((win) => {
+ 2393 |             if (!win.isDestroyed()) {
+ 2394 |               win.webContents.send("embedding:incompatible-provider-warning", {
+ 2395 |                 count,
+ 2396 |                 oldProvider: lastProvider,
+ 2397 |                 newProvider: this.provider.name
+ 2398 |               });
+ 2399 |             }
+ 2400 |           });
+ 2401 |         }
+ 2402 |       }
+ 2403 |       this.db.prepare("INSERT OR REPLACE INTO app_state (key, value) VALUES ('last_embedding_provider', ?)").run(this.provider.name);
+ 2404 |     } catch (err) {
+ 2405 |       console.error("[EmbeddingPipeline] Failed to initialize primary provider:", err);
+ 2406 |       if (!this.fallbackProvider) {
+ 2407 |         throw err;
+ 2408 |       }
+ 2409 |       console.warn("[EmbeddingPipeline] Falling back to local-only mode for all meetings.");
+ 2410 |       this.provider = this.fallbackProvider;
+ 2411 |       try {
+ 2412 |         this.db.prepare("INSERT OR REPLACE INTO app_state (key, value) VALUES ('last_embedding_provider', ?)").run(this.provider.name);
+ 2413 |       } catch (_) {
+ 2414 |       }
+ 2415 |     }
+ 2416 |     setTimeout(() => {
+ 2417 |       this.processQueue().catch((err) => {
+ 2418 |         console.warn("[EmbeddingPipeline] Post-init queue flush failed (non-fatal):", err.message);
+ 2419 |       });
+ 2420 |     }, 0);
+ 2421 |   }
+ 2422 |   /**
+ 2423 |    * Check if pipeline is ready
+ 2424 |    */
+ 2425 |   isReady() {
+ 2426 |     return this.provider !== null;
+ 2427 |   }
+ 2428 |   /**
+ 2429 |    * Wait for the pipeline to finish initializing.
+ 2430 |    * Safe to call multiple times — resolves immediately if already ready.
+ 2431 |    * Throws if initialization failed entirely.
+ 2432 |    */
+ 2433 |   async waitForReady(timeoutMs = 15e3) {
+ 2434 |     if (this.provider) return;
+ 2435 |     if (this.initPromise) {
+ 2436 |       await Promise.race([
+ 2437 |         this.initPromise,
+ 2438 |         new Promise(
+ 2439 |           (_, reject) => setTimeout(() => reject(new Error(`Embedding pipeline initialization timed out after ${timeoutMs}ms`)), timeoutMs)
+ 2440 |         )
+ 2441 |       ]);
+ 2442 |       return;
+ 2443 |     }
+ 2444 |     throw new Error("Embedding pipeline has not been initialized");
+ 2445 |   }
+ 2446 |   /**
+ 2447 |    * Get the currently active provider name (used for dimension safety checks)
+ 2448 |    */
+ 2449 |   getActiveProviderName() {
+ 2450 |     return this.provider?.name;
+ 2451 |   }
+ 2452 |   /**
+ 2453 |    * Queue a meeting for embedding processing
+ 2454 |    * Called when meeting ends
+ 2455 |    */
+ 2456 |   async queueMeeting(meetingId) {
+ 2457 |     const chunks = this.vectorStore.getChunksWithoutEmbeddings(meetingId);
+ 2458 |     if (chunks.length === 0) {
+ 2459 |       console.log(`[EmbeddingPipeline] No chunks to embed for meeting ${meetingId}`);
+ 2460 |       return;
+ 2461 |     }
+ 2462 |     const insert = this.db.prepare(`
+ 2463 |             INSERT OR IGNORE INTO embedding_queue (meeting_id, chunk_id, status)
+ 2464 |             VALUES (?, ?, 'pending')
+ 2465 |         `);
+ 2466 |     const queueAll = this.db.transaction(() => {
+ 2467 |       for (const chunk of chunks) {
+ 2468 |         insert.run(meetingId, chunk.id);
+ 2469 |       }
+ 2470 |       insert.run(meetingId, null);
+ 2471 |     });
+ 2472 |     queueAll();
+ 2473 |     console.log(`[EmbeddingPipeline] Queued ${chunks.length} chunks + 1 summary for meeting ${meetingId}`);
+ 2474 |     this.processQueue().catch((err) => {
+ 2475 |       console.error("[EmbeddingPipeline] Queue processing error:", err);
+ 2476 |     });
+ 2477 |   }
+ 2478 |   /**
+ 2479 |    * Process pending embeddings from queue.
+ 2480 |    * If an item exhausts MAX_RETRIES with the primary provider, the entire
+ 2481 |    * meeting is transparently downgraded to LocalEmbeddingProvider (on-device)
+ 2482 |    * and its queue is reset so it re-embeds from scratch at the correct dimensions.
+ 2483 |    */
+ 2484 |   async processQueue() {
+ 2485 |     if (this.isProcessing) {
+ 2486 |       console.log("[EmbeddingPipeline] Already processing queue");
+ 2487 |       return;
+ 2488 |     }
+ 2489 |     if (!this.provider) {
+ 2490 |       console.log("[EmbeddingPipeline] No provider, skipping queue processing");
+ 2491 |       return;
+ 2492 |     }
+ 2493 |     const stuckCount = this.db.prepare(
+ 2494 |       `UPDATE embedding_queue SET status = 'pending' WHERE status = 'processing'`
+ 2495 |     ).run().changes;
+ 2496 |     if (stuckCount > 0) {
+ 2497 |       console.warn(`[EmbeddingPipeline] Recovered ${stuckCount} stuck 'processing' items from prior crash.`);
+ 2498 |     }
+ 2499 |     this.isProcessing = true;
+ 2500 |     try {
+ 2501 |       while (true) {
+ 2502 |         const pending = this.db.prepare(`
+ 2503 |                     SELECT * FROM embedding_queue 
+ 2504 |                     WHERE status = 'pending'
+ 2505 |                       AND (retry_count < ? OR retry_count = -1)
+ 2506 |                     ORDER BY created_at ASC
+ 2507 |                     LIMIT 1
+ 2508 |                 `).get(MAX_RETRIES);
+ 2509 |         if (!pending) {
+ 2510 |           console.log("[EmbeddingPipeline] Queue empty");
+ 2511 |           break;
+ 2512 |         }
+ 2513 |         const useFallback = pending.retry_count === -1 || this.fallbackMeetings.has(pending.meeting_id);
+ 2514 |         const activeProvider = useFallback ? this.fallbackProvider : this.provider;
+ 2515 |         if (!activeProvider) {
+ 2516 |           this.db.prepare(
+ 2517 |             `UPDATE embedding_queue SET status = 'pending', error_message = 'No provider available' WHERE id = ?`
+ 2518 |           ).run(pending.id);
+ 2519 |           console.warn("[EmbeddingPipeline] No provider available (not even local fallback). Stopping queue processing.");
+ 2520 |           break;
+ 2521 |         }
+ 2522 |         this.db.prepare(
+ 2523 |           `UPDATE embedding_queue SET status = 'processing' WHERE id = ?`
+ 2524 |         ).run(pending.id);
+ 2525 |         try {
+ 2526 |           if (pending.chunk_id) {
+ 2527 |             await this.embedChunk(pending.chunk_id, activeProvider);
+ 2528 |           } else {
+ 2529 |             await this.embedMeetingSummary(pending.meeting_id, activeProvider);
+ 2530 |           }
+ 2531 |           this.db.prepare(`
+ 2532 |                         UPDATE embedding_queue 
+ 2533 |                         SET status = 'completed', processed_at = ?
+ 2534 |                         WHERE id = ?
+ 2535 |                     `).run((/* @__PURE__ */ new Date()).toISOString(), pending.id);
+ 2536 |         } catch (error) {
+ 2537 |           const newRetryCount = (pending.retry_count === -1 ? 0 : pending.retry_count) + 1;
+ 2538 |           console.error(
+ 2539 |             `[EmbeddingPipeline] Error processing queue item ${pending.id} (retry ${newRetryCount}/${MAX_RETRIES}, provider: ${activeProvider.name}):`,
+ 2540 |             error.message
+ 2541 |           );
+ 2542 |           if (!useFallback && newRetryCount >= MAX_RETRIES && this.fallbackProvider) {
+ 2543 |             await this.activateMeetingFallback(pending.meeting_id);
+ 2544 |           } else {
+ 2545 |             this.db.prepare(`
+ 2546 |                             UPDATE embedding_queue 
+ 2547 |                             SET status = 'pending', retry_count = retry_count + 1, error_message = ?
+ 2548 |                             WHERE id = ?
+ 2549 |                         `).run(error.message, pending.id);
+ 2550 |             if (!useFallback) {
+ 2551 |               const delay = RETRY_DELAY_BASE_MS * Math.pow(2, pending.retry_count);
+ 2552 |               await this.delay(delay);
+ 2553 |             }
+ 2554 |           }
+ 2555 |         }
+ 2556 |       }
+ 2557 |     } finally {
+ 2558 |       this.isProcessing = false;
+ 2559 |     }
+ 2560 |   }
+ 2561 |   /**
+ 2562 |    * Downgrade a meeting to on-device (local) embedding after primary provider exhaustion.
+ 2563 |    * 1. Clears all PENDING/PROCESSING embeddings so dimension mismatch cannot occur.
+ 2564 |    *    Already-completed items are left alone to avoid redundant re-embedding.
+ 2565 |    * 2. Resets non-completed queue items for the meeting back to pending with sentinel retry_count=-1
+ 2566 |    *    so processQueue knows to use fallbackProvider unconditionally.
+ 2567 |    * 3. Notifies the renderer so the user sees an informative toast.
+ 2568 |    */
+ 2569 |   async activateMeetingFallback(meetingId) {
+ 2570 |     if (!this.fallbackProvider) {
+ 2571 |       console.error(`[EmbeddingPipeline] Cannot activate fallback for ${meetingId}: no local fallback provider available.`);
+ 2572 |       return;
+ 2573 |     }
+ 2574 |     const fallback = this.fallbackProvider;
+ 2575 |     console.warn(
+ 2576 |       `[EmbeddingPipeline] Primary provider exhausted for meeting ${meetingId}. Activating local fallback (${fallback.name}).`
+ 2577 |     );
+ 2578 |     this.vectorStore.clearEmbeddingsForMeeting(meetingId);
+ 2579 |     this.db.prepare(`
+ 2580 |             UPDATE embedding_queue
+ 2581 |             SET status = 'pending', retry_count = -1,
+ 2582 |                 error_message = 'Falling back to local embedding'
+ 2583 |             WHERE meeting_id = ?
+ 2584 |               AND status != 'failed'
+ 2585 |         `).run(meetingId);
+ 2586 |     this.fallbackMeetings.add(meetingId);
+ 2587 |     try {
+ 2588 |       const { BrowserWindow } = require("electron");
+ 2589 |       BrowserWindow.getAllWindows().forEach((win) => {
+ 2590 |         if (!win.isDestroyed()) {
+ 2591 |           win.webContents.send("embedding:fallback-activated", {
+ 2592 |             meetingId,
+ 2593 |             fallbackProvider: fallback.name,
+ 2594 |             reason: "Primary embedding provider failed after max retries"
+ 2595 |           });
+ 2596 |         }
+ 2597 |       });
+ 2598 |     } catch (_) {
+ 2599 |     }
+ 2600 |   }
+ 2601 |   /**
+ 2602 |    * Get embedding for a document chunk (for storage).
+ 2603 |    * Routes through embedWithTimeout() so a frozen API cannot stall the live indexer.
+ 2604 |    */
+ 2605 |   async getEmbedding(text) {
+ 2606 |     if (!this.provider) {
+ 2607 |       throw new Error("Embedding provider not initialized");
+ 2608 |     }
+ 2609 |     return this.embedWithTimeout(this.provider, text, "live-chunk");
+ 2610 |   }
+ 2611 |   /**
+ 2612 |    * Batch-embed multiple document chunks in a single call. Providers that
+ 2613 |    * support a native batch endpoint (OpenAI, Gemini) will return all
+ 2614 |    * embeddings in one network round-trip; providers without a native batch
+ 2615 |    * implement `embedBatch` as Promise.all(map(embed)) so we still benefit
+ 2616 |    * from concurrency.
+ 2617 |    *
+ 2618 |    * Wraps the whole batch in a single EMBED_TIMEOUT_MS so a partial
+ 2619 |    * provider stall cannot dangle the caller indefinitely — same contract
+ 2620 |    * as getEmbedding().
+ 2621 |    */
+ 2622 |   async getEmbeddings(texts) {
+ 2623 |     if (!this.provider) {
+ 2624 |       throw new Error("Embedding provider not initialized");
+ 2625 |     }
+ 2626 |     if (texts.length === 0) return [];
+ 2627 |     const provider = this.provider;
+ 2628 |     return new Promise((resolve, reject) => {
+ 2629 |       const timer = setTimeout(() => {
+ 2630 |         reject(new Error(
+ 2631 |           `[EmbeddingPipeline] embedBatch() timed out after ${EMBED_TIMEOUT_MS}ms for ${texts.length} chunks via ${provider.name}`
+ 2632 |         ));
+ 2633 |       }, EMBED_TIMEOUT_MS);
+ 2634 |       provider.embedBatch(texts).then(
+ 2635 |         (results) => {
+ 2636 |           clearTimeout(timer);
+ 2637 |           resolve(results);
+ 2638 |         },
+ 2639 |         (err) => {
+ 2640 |           clearTimeout(timer);
+ 2641 |           reject(err);
+ 2642 |         }
+ 2643 |       );
+ 2644 |     });
+ 2645 |   }
+ 2646 |   /**
+ 2647 |    * Get embedding for a search query (may use different prefix for asymmetric models).
+ 2648 |    * Routes through embedWithTimeout() so a frozen API cannot stall the query path.
+ 2649 |    */
+ 2650 |   async getEmbeddingForQuery(text) {
+ 2651 |     if (!this.provider) {
+ 2652 |       throw new Error("Embedding provider not initialized");
+ 2653 |     }
+ 2654 |     return new Promise((resolve, reject) => {
+ 2655 |       const timer = setTimeout(() => {
+ 2656 |         reject(new Error(
+ 2657 |           `[EmbeddingPipeline] embedQuery() timed out after ${EMBED_TIMEOUT_MS}ms for live-query via ${this.provider.name}`
+ 2658 |         ));
+ 2659 |       }, EMBED_TIMEOUT_MS);
+ 2660 |       this.provider.embedQuery(text).then(
+ 2661 |         (result) => {
+ 2662 |           clearTimeout(timer);
+ 2663 |           resolve(result);
+ 2664 |         },
+ 2665 |         (err) => {
+ 2666 |           clearTimeout(timer);
+ 2667 |           reject(err);
+ 2668 |         }
+ 2669 |       );
+ 2670 |     });
+ 2671 |   }
+ 2672 |   /**
+ 2673 |    * BUG-5 fix: Wraps a single embed() call with a hard timeout so a frozen API
+ 2674 |    * (network partition, provider hang) cannot lock isProcessing=true indefinitely.
+ 2675 |    * Throws if the provider does not respond within EMBED_TIMEOUT_MS (30s).
+ 2676 |    */
+ 2677 |   async embedWithTimeout(provider, text, chunkLabel) {
+ 2678 |     return new Promise((resolve, reject) => {
+ 2679 |       const timer = setTimeout(() => {
+ 2680 |         reject(new Error(
+ 2681 |           `[EmbeddingPipeline] embed() timed out after ${EMBED_TIMEOUT_MS}ms for ${chunkLabel} via ${provider.name}`
+ 2682 |         ));
+ 2683 |       }, EMBED_TIMEOUT_MS);
+ 2684 |       provider.embed(text).then(
+ 2685 |         (result) => {
+ 2686 |           clearTimeout(timer);
+ 2687 |           resolve(result);
+ 2688 |         },
+ 2689 |         (err) => {
+ 2690 |           clearTimeout(timer);
+ 2691 |           reject(err);
+ 2692 |         }
+ 2693 |       );
+ 2694 |     });
+ 2695 |   }
+ 2696 |   /**
+ 2697 |    * Embed a single chunk using the given provider (defaults to this.provider).
+ 2698 |    */
+ 2699 |   async embedChunk(chunkId, provider) {
+ 2700 |     const p = provider ?? this.provider;
+ 2701 |     if (!p) throw new Error("No embedding provider");
+ 2702 |     const row = this.db.prepare("SELECT cleaned_text, meeting_id FROM chunks WHERE id = ?").get(chunkId);
+ 2703 |     if (!row) {
+ 2704 |       console.log(`[EmbeddingPipeline] Chunk ${chunkId} not found, skipping`);
+ 2705 |       return;
+ 2706 |     }
+ 2707 |     const embedding = await this.embedWithTimeout(p, row.cleaned_text, `chunk ${chunkId}`);
+ 2708 |     this.vectorStore.storeEmbedding(chunkId, embedding);
+ 2709 |     try {
+ 2710 |       this.db.prepare(
+ 2711 |         "UPDATE meetings SET embedding_provider = ?, embedding_dimensions = ? WHERE id = ? AND embedding_provider IS NULL"
+ 2712 |       ).run(p.name, p.dimensions, row.meeting_id);
+ 2713 |     } catch (e) {
+ 2714 |     }
+ 2715 |     console.log(`[EmbeddingPipeline] Embedded chunk ${chunkId} via ${p.name}`);
+ 2716 |   }
+ 2717 |   /**
+ 2718 |    * Embed meeting summary using the given provider (defaults to this.provider).
+ 2719 |    */
+ 2720 |   async embedMeetingSummary(meetingId, provider) {
+ 2721 |     const p = provider ?? this.provider;
+ 2722 |     if (!p) throw new Error("No embedding provider");
+ 2723 |     const row = this.db.prepare(
+ 2724 |       "SELECT summary_text FROM chunk_summaries WHERE meeting_id = ?"
+ 2725 |     ).get(meetingId);
+ 2726 |     if (!row) {
+ 2727 |       console.log(`[EmbeddingPipeline] No summary for meeting ${meetingId}, skipping`);
+ 2728 |       return;
+ 2729 |     }
+ 2730 |     const embedding = await this.embedWithTimeout(p, row.summary_text, `summary:${meetingId}`);
+ 2731 |     this.vectorStore.storeSummaryEmbedding(meetingId, embedding);
+ 2732 |     try {
+ 2733 |       this.db.prepare(
+ 2734 |         "UPDATE meetings SET embedding_provider = ?, embedding_dimensions = ? WHERE id = ? AND embedding_provider IS NULL"
+ 2735 |       ).run(p.name, p.dimensions, meetingId);
+ 2736 |     } catch (e) {
+ 2737 |     }
+ 2738 |     console.log(`[EmbeddingPipeline] Embedded summary for meeting ${meetingId} via ${p.name}`);
+ 2739 |   }
+ 2740 |   /**
+ 2741 |    * Get queue status
+ 2742 |    */
+ 2743 |   getQueueStatus() {
+ 2744 |     const counts = this.db.prepare(`
+ 2745 |             SELECT status, COUNT(*) as count FROM embedding_queue GROUP BY status
+ 2746 |         `).all();
+ 2747 |     const result = { pending: 0, processing: 0, completed: 0, failed: 0 };
+ 2748 |     for (const row of counts) {
+ 2749 |       if (row.status === "pending") result.pending = row.count;
+ 2750 |       else if (row.status === "processing") result.processing = row.count;
+ 2751 |       else if (row.status === "completed") result.completed = row.count;
+ 2752 |       else if (row.status === "failed") result.failed = row.count;
+ 2753 |     }
+ 2754 |     const effectivelyStalled = this.db.prepare(`
+ 2755 |             SELECT COUNT(*) as count FROM embedding_queue 
+ 2756 |             WHERE status = 'pending' AND retry_count >= ? AND retry_count != -1
+ 2757 |         `).get(MAX_RETRIES);
+ 2758 |     result.failed += effectivelyStalled.count || 0;
+ 2759 |     result.pending = Math.max(0, result.pending - (effectivelyStalled.count || 0));
+ 2760 |     return result;
+ 2761 |   }
+ 2762 |   /**
+ 2763 |    * Clear completed queue items older than N days
+ 2764 |    */
+ 2765 |   cleanupQueue(daysOld = 7) {
+ 2766 |     const cutoff = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1e3).toISOString();
+ 2767 |     this.db.prepare(`
+ 2768 |             DELETE FROM embedding_queue 
+ 2769 |             WHERE status = 'completed' AND processed_at < ?
+ 2770 |         `).run(cutoff);
+ 2771 |   }
+ 2772 |   delay(ms) {
+ 2773 |     return new Promise((resolve) => setTimeout(resolve, ms));
+ 2774 |   }
+ 2775 | };
+ 2776 | 
+ 2777 | // electron/rag/RAGRetriever.ts
+ 2778 | var RAGRetriever = class {
+ 2779 |   vectorStore;
+ 2780 |   embeddingPipeline;
+ 2781 |   constructor(vectorStore, embeddingPipeline) {
+ 2782 |     this.vectorStore = vectorStore;
+ 2783 |     this.embeddingPipeline = embeddingPipeline;
+ 2784 |   }
+ 2785 |   /**
+ 2786 |    * Retrieve relevant context for a query
+ 2787 |    */
+ 2788 |   async retrieve(query, options = {}) {
+ 2789 |     const {
+ 2790 |       meetingId,
+ 2791 |       maxTokens = 1500,
+ 2792 |       topK = 8,
+ 2793 |       recencyWeight = 0.3,
+ 2794 |       intent: overrideIntent
+ 2795 |     } = options;
+ 2796 |     const intent = overrideIntent || this.detectIntent(query);
+ 2797 |     let queryEmbedding;
+ 2798 |     try {
+ 2799 |       queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(query);
+ 2800 |     } catch (error) {
+ 2801 |       console.error("[RAGRetriever] Failed to embed query:", error);
+ 2802 |       return {
+ 2803 |         chunks: [],
+ 2804 |         formattedContext: "",
+ 2805 |         totalTokens: 0,
+ 2806 |         meetingIds: [],
+ 2807 |         intent
+ 2808 |       };
+ 2809 |     }
+ 2810 |     const providerName = this.embeddingPipeline.getActiveProviderName();
+ 2811 |     let candidates = await this.vectorStore.searchSimilar(queryEmbedding, {
+ 2812 |       meetingId,
+ 2813 |       limit: topK * 2,
+ 2814 |       minSimilarity: 0.25,
+ 2815 |       providerName
+ 2816 |     });
+ 2817 |     if (candidates.length === 0) {
+ 2818 |       console.log("[RAGRetriever] No similar chunks found");
+ 2819 |       return {
+ 2820 |         chunks: [],
+ 2821 |         formattedContext: "",
+ 2822 |         totalTokens: 0,
+ 2823 |         meetingIds: [],
+ 2824 |         intent
+ 2825 |       };
+ 2826 |     }
+ 2827 |     const now = Date.now();
+ 2828 |     candidates = candidates.map((chunk) => ({
+ 2829 |       ...chunk,
+ 2830 |       finalScore: this.computeFinalScore(chunk, now, recencyWeight)
+ 2831 |     }));
+ 2832 |     candidates.sort((a, b) => (b.finalScore || 0) - (a.finalScore || 0));
+ 2833 |     const selected = [];
+ 2834 |     let totalTokens = 0;
+ 2835 |     for (const chunk of candidates) {
+ 2836 |       if (totalTokens + chunk.tokenCount > maxTokens) {
+ 2837 |         if (selected.length >= topK / 2) break;
+ 2838 |         continue;
+ 2839 |       }
+ 2840 |       selected.push(chunk);
+ 2841 |       totalTokens += chunk.tokenCount;
+ 2842 |       if (selected.length >= topK) break;
+ 2843 |     }
+ 2844 |     selected.sort((a, b) => a.startMs - b.startMs);
+ 2845 |     const formattedContext = selected.map((chunk) => formatChunkForContext(chunk)).join("\n\n");
+ 2846 |     return {
+ 2847 |       chunks: selected,
+ 2848 |       formattedContext,
+ 2849 |       totalTokens,
+ 2850 |       meetingIds: [...new Set(selected.map((c) => c.meetingId))],
+ 2851 |       intent
+ 2852 |     };
+ 2853 |   }
+ 2854 |   /**
+ 2855 |    * Retrieve with summaries for global search
+ 2856 |    * Combines chunk search with meeting summary search
+ 2857 |    */
+ 2858 |   async retrieveGlobal(query, options = {}) {
+ 2859 |     const {
+ 2860 |       maxTokens = 1500,
+ 2861 |       topK = 8,
+ 2862 |       recencyWeight = 0.3,
+ 2863 |       intent: overrideIntent
+ 2864 |     } = options;
+ 2865 |     const intent = overrideIntent || this.detectIntent(query);
+ 2866 |     let queryEmbedding;
+ 2867 |     try {
+ 2868 |       queryEmbedding = await this.embeddingPipeline.getEmbeddingForQuery(query);
+ 2869 |     } catch (error) {
+ 2870 |       console.error("[RAGRetriever] Failed to embed query:", error);
+ 2871 |       return {
+ 2872 |         chunks: [],
+ 2873 |         formattedContext: "",
+ 2874 |         totalTokens: 0,
+ 2875 |         meetingIds: [],
+ 2876 |         intent
+ 2877 |       };
+ 2878 |     }
+ 2879 |     const providerName = this.embeddingPipeline.getActiveProviderName();
+ 2880 |     const chunkResults = await this.vectorStore.searchSimilar(queryEmbedding, {
+ 2881 |       limit: topK * 2,
+ 2882 |       minSimilarity: 0.25,
+ 2883 |       providerName
+ 2884 |     });
+ 2885 |     const summaryResults = await this.vectorStore.searchSummaries(queryEmbedding, 5, providerName);
+ 2886 |     const relevantMeetingIds = new Set(summaryResults.map((s) => s.meetingId));
+ 2887 |     const boostedChunks = chunkResults.map((chunk) => ({
+ 2888 |       ...chunk,
+ 2889 |       similarity: relevantMeetingIds.has(chunk.meetingId) ? chunk.similarity * 1.2 : chunk.similarity
+ 2890 |     }));
+ 2891 |     const now = Date.now();
+ 2892 |     const ranked = boostedChunks.map((chunk) => ({
+ 2893 |       ...chunk,
+ 2894 |       finalScore: this.computeFinalScore(chunk, now, recencyWeight)
+ 2895 |     }));
+ 2896 |     ranked.sort((a, b) => (b.finalScore || 0) - (a.finalScore || 0));
+ 2897 |     const selected = [];
+ 2898 |     let totalTokens = 0;
+ 2899 |     for (const chunk of ranked) {
+ 2900 |       if (totalTokens + chunk.tokenCount > maxTokens) {
+ 2901 |         if (selected.length >= topK / 2) break;
+ 2902 |         continue;
+ 2903 |       }
+ 2904 |       selected.push(chunk);
+ 2905 |       totalTokens += chunk.tokenCount;
+ 2906 |       if (selected.length >= topK) break;
+ 2907 |     }
+ 2908 |     const byMeeting = /* @__PURE__ */ new Map();
+ 2909 |     for (const chunk of selected) {
+ 2910 |       if (!byMeeting.has(chunk.meetingId)) {
+ 2911 |         byMeeting.set(chunk.meetingId, []);
+ 2912 |       }
+ 2913 |       byMeeting.get(chunk.meetingId).push(chunk);
+ 2914 |     }
+ 2915 |     const contextParts = [];
+ 2916 |     for (const [meetingId, chunks] of byMeeting) {
+ 2917 |       chunks.sort((a, b) => a.startMs - b.startMs);
+ 2918 |       const chunkTexts = chunks.map((c) => formatChunkForContext(c)).join("\n");
+ 2919 |       contextParts.push(`--- Meeting ${meetingId} ---
+ 2920 | ${chunkTexts}`);
+ 2921 |     }
+ 2922 |     return {
+ 2923 |       chunks: selected,
+ 2924 |       formattedContext: contextParts.join("\n\n"),
+ 2925 |       totalTokens,
+ 2926 |       meetingIds: [...byMeeting.keys()],
+ 2927 |       intent
+ 2928 |     };
+ 2929 |   }
+ 2930 |   /**
+ 2931 |    * Compute final score combining relevance and recency
+ 2932 |    */
+ 2933 |   computeFinalScore(chunk, now, recencyWeight) {
+ 2934 |     const ageMs = now - chunk.startMs;
+ 2935 |     const ageHours = ageMs / (1e3 * 60 * 60);
+ 2936 |     const recencyScore = Math.exp(-ageHours / 168);
+ 2937 |     const relevanceWeight = 1 - recencyWeight;
+ 2938 |     return relevanceWeight * chunk.similarity + recencyWeight * recencyScore;
+ 2939 |   }
+ 2940 |   /**
+ 2941 |    * Detect query intent for biasing retrieval strategy
+ 2942 |    * Uses regex patterns, not LLM - fast and deterministic
+ 2943 |    */
+ 2944 |   detectIntent(query) {
+ 2945 |     const lower = query.toLowerCase();
+ 2946 |     if (/\b(decide|decision|agreed|conclusion|settled|determined|resolved)\b/.test(lower) || /what did we (decide|agree|conclude)/.test(lower) || /did we (decide|agree|settle)/.test(lower)) {
+ 2947 |       return "decision_recall";
+ 2948 |     }
+ 2949 |     if (/\b(said|mentioned|told|asked|suggested|proposed|pointed out)\b/.test(lower) && /\b(he|she|they|\w+)\s+(said|mentioned|told|asked)/.test(lower)) {
+ 2950 |       return "speaker_lookup";
+ 2951 |     }
+ 2952 |     if (/what did (\w+|he|she|they) say/.test(lower) || /who said/.test(lower)) {
+ 2953 |       return "speaker_lookup";
+ 2954 |     }
+ 2955 |     if (/\b(action|task|todo|to-do|follow[- ]?up|next step|assigned|deadline)\b/.test(lower) || /what (are|were) (my|the|our) (action|task|todo)/.test(lower) || /what (do i|should i|need to) do/.test(lower)) {
+ 2956 |       return "action_items";
+ 2957 |     }
+ 2958 |     if (/\b(summar|overview|recap|highlights?|key points?)\b/.test(lower) || /^(summarize|recap|give me a summary)/.test(lower)) {
+ 2959 |       return "summary";
+ 2960 |     }
+ 2961 |     return "open_question";
+ 2962 |   }
+ 2963 |   /**
+ 2964 |    * Detect if query is meeting-scoped or global
+ 2965 |    */
+ 2966 |   detectScope(query, currentMeetingId) {
+ 2967 |     const lower = query.toLowerCase();
+ 2968 |     const meetingPatterns = [
+ 2969 |       "this meeting",
+ 2970 |       "this call",
+ 2971 |       "just now",
+ 2972 |       "earlier",
+ 2973 |       "they said",
+ 2974 |       "he said",
+ 2975 |       "she said",
+ 2976 |       "did they",
+ 2977 |       "did he",
+ 2978 |       "did she",
+ 2979 |       "what did"
+ 2980 |     ];
+ 2981 |     const globalPatterns = [
+ 2982 |       "all meetings",
+ 2983 |       "any meeting",
+ 2984 |       "ever discuss",
+ 2985 |       "find",
+ 2986 |       "search",
+ 2987 |       "when did we",
+ 2988 |       "have we ever",
+ 2989 |       "last time"
+ 2990 |     ];
+ 2991 |     for (const pattern of meetingPatterns) {
+ 2992 |       if (lower.includes(pattern)) return "meeting";
+ 2993 |     }
+ 2994 |     for (const pattern of globalPatterns) {
+ 2995 |       if (lower.includes(pattern)) return "global";
+ 2996 |     }
+ 2997 |     return currentMeetingId ? "meeting" : "global";
+ 2998 |   }
+ 2999 | };
+ 3000 | 
+ 3001 | // electron/rag/LiveRAGIndexer.ts
+ 3002 | var INDEXING_INTERVAL_MS = 3e4;
+ 3003 | var MIN_NEW_SEGMENTS = 3;
+ 3004 | var LiveRAGIndexer = class {
+ 3005 |   vectorStore;
+ 3006 |   embeddingPipeline;
+ 3007 |   meetingId = null;
+ 3008 |   timer = null;
+ 3009 |   allSegments = [];
+ 3010 |   indexedSegmentCount = 0;
+ 3011 |   // High-water mark: segments already chunked
+ 3012 |   chunkCounter = 0;
+ 3013 |   // Running chunk index
+ 3014 |   indexedChunkCount = 0;
+ 3015 |   // Total chunks with embeddings
+ 3016 |   isProcessing = false;
+ 3017 |   // Guard against concurrent ticks
+ 3018 |   isActive = false;
+ 3019 |   constructor(vectorStore, embeddingPipeline) {
+ 3020 |     this.vectorStore = vectorStore;
+ 3021 |     this.embeddingPipeline = embeddingPipeline;
+ 3022 |   }
+ 3023 |   /**
+ 3024 |    * Start live indexing for a meeting.
+ 3025 |    * Begins a background timer that periodically chunks & embeds new transcript.
+ 3026 |    */
+ 3027 |   start(meetingId) {
+ 3028 |     if (this.isActive) {
+ 3029 |       this.stop();
+ 3030 |     }
+ 3031 |     this.meetingId = meetingId;
+ 3032 |     this.allSegments = [];
+ 3033 |     this.indexedSegmentCount = 0;
+ 3034 |     this.chunkCounter = 0;
+ 3035 |     this.indexedChunkCount = 0;
+ 3036 |     this.isProcessing = false;
+ 3037 |     this.isActive = true;
+ 3038 |     console.log(`[LiveRAGIndexer] Started for meeting ${meetingId}`);
+ 3039 |     this.timer = setInterval(() => {
+ 3040 |       this.tick().catch((err) => {
+ 3041 |         console.error("[LiveRAGIndexer] Tick error:", err);
+ 3042 |       });
+ 3043 |     }, INDEXING_INTERVAL_MS);
+ 3044 |   }
+ 3045 |   /**
+ 3046 |    * Feed new transcript segments from the live meeting.
+ 3047 |    * Called by SessionTracker whenever new transcript arrives.
+ 3048 |    * This is append-only — segments are never modified after being fed.
+ 3049 |    */
+ 3050 |   feedSegments(segments) {
+ 3051 |     if (!this.isActive || !this.meetingId) return;
+ 3052 |     this.allSegments.push(...segments);
+ 3053 |   }
+ 3054 |   /**
+ 3055 |    * Core indexing tick — processes only NEW segments since last tick.
+ 3056 |    * 
+ 3057 |    * Flow:
+ 3058 |    * 1. Slice segments from high-water mark
+ 3059 |    * 2. Preprocess (clean, merge speakers)
+ 3060 |    * 3. Chunk (semantic boundaries, 200-400 tokens)
+ 3061 |    * 4. Save chunks to VectorStore
+ 3062 |    * 5. Embed each chunk via Gemini API
+ 3063 |    * 6. Advance high-water mark
+ 3064 |    */
+ 3065 |   async tick() {
+ 3066 |     if (!this.isActive || !this.meetingId) return;
+ 3067 |     if (this.isProcessing) return;
+ 3068 |     const newSegmentCount = this.allSegments.length - this.indexedSegmentCount;
+ 3069 |     if (newSegmentCount < MIN_NEW_SEGMENTS) return;
+ 3070 |     this.isProcessing = true;
+ 3071 |     const meetingId = this.meetingId;
+ 3072 |     try {
+ 3073 |       const newSegments = this.allSegments.slice(this.indexedSegmentCount);
+ 3074 |       const cleaned = preprocessTranscript(newSegments);
+ 3075 |       if (cleaned.length === 0) {
+ 3076 |         this.indexedSegmentCount = this.allSegments.length;
+ 3077 |         return;
+ 3078 |       }
+ 3079 |       const chunks = chunkTranscript(meetingId, cleaned);
+ 3080 |       if (chunks.length === 0) {
+ 3081 |         this.indexedSegmentCount = this.allSegments.length;
+ 3082 |         return;
+ 3083 |       }
+ 3084 |       const indexedChunks = chunks.map((chunk, i) => ({
+ 3085 |         ...chunk,
+ 3086 |         chunkIndex: this.chunkCounter + i
+ 3087 |       }));
+ 3088 |       const chunkIds = this.vectorStore.saveChunks(indexedChunks);
+ 3089 |       this.chunkCounter += indexedChunks.length;
+ 3090 |       console.log(`[LiveRAGIndexer] Saved ${indexedChunks.length} chunks (${this.chunkCounter} total) for meeting ${meetingId}`);
+ 3091 |       if (this.embeddingPipeline.isReady()) {
+ 3092 |         let embeddedCount = 0;
+ 3093 |         for (let i = 0; i < chunkIds.length; i++) {
+ 3094 |           try {
+ 3095 |             const embedding = await this.embeddingPipeline.getEmbedding(indexedChunks[i].text);
+ 3096 |             this.vectorStore.storeEmbedding(chunkIds[i], embedding);
+ 3097 |             embeddedCount++;
+ 3098 |           } catch (err) {
+ 3099 |             console.warn(`[LiveRAGIndexer] Failed to embed chunk ${chunkIds[i]}:`, err);
+ 3100 |           }
+ 3101 |         }
+ 3102 |         this.indexedChunkCount += embeddedCount;
+ 3103 |         console.log(`[LiveRAGIndexer] Embedded ${embeddedCount}/${chunkIds.length} chunks (${this.indexedChunkCount} total with embeddings)`);
+ 3104 |       } else {
+ 3105 |         console.log("[LiveRAGIndexer] Embedding pipeline not ready, chunks saved without embeddings");
+ 3106 |       }
+ 3107 |       this.indexedSegmentCount = this.allSegments.length;
+ 3108 |     } catch (err) {
+ 3109 |       console.error("[LiveRAGIndexer] Processing error:", err);
+ 3110 |     } finally {
+ 3111 |       this.isProcessing = false;
+ 3112 |     }
+ 3113 |   }
+ 3114 |   /**
+ 3115 |    * Stop live indexing. Flushes any remaining segments.
+ 3116 |    */
+ 3117 |   async stop() {
+ 3118 |     if (!this.isActive) return;
+ 3119 |     console.log(`[LiveRAGIndexer] Stopping for meeting ${this.meetingId}`);
+ 3120 |     if (this.timer) {
+ 3121 |       clearInterval(this.timer);
+ 3122 |       this.timer = null;
+ 3123 |     }
+ 3124 |     await this.tick();
+ 3125 |     const meetingId = this.meetingId;
+ 3126 |     this.isActive = false;
+ 3127 |     this.meetingId = null;
+ 3128 |     this.allSegments = [];
+ 3129 |     this.indexedSegmentCount = 0;
+ 3130 |     this.chunkCounter = 0;
+ 3131 |     this.indexedChunkCount = 0;
+ 3132 |     console.log(`[LiveRAGIndexer] Stopped for meeting ${meetingId}`);
+ 3133 |   }
+ 3134 |   /**
+ 3135 |    * Check if there are any queryable JIT chunks for the current meeting.
+ 3136 |    */
+ 3137 |   hasIndexedChunks() {
+ 3138 |     return this.indexedChunkCount > 0;
+ 3139 |   }
+ 3140 |   /**
+ 3141 |    * Get the number of chunks with embeddings (queryable).
+ 3142 |    */
+ 3143 |   getIndexedChunkCount() {
+ 3144 |     return this.indexedChunkCount;
+ 3145 |   }
+ 3146 |   /**
+ 3147 |    * Get the meeting ID currently being indexed.
+ 3148 |    */
+ 3149 |   getActiveMeetingId() {
+ 3150 |     return this.meetingId;
+ 3151 |   }
+ 3152 |   /**
+ 3153 |    * Check if actively indexing.
+ 3154 |    */
+ 3155 |   isRunning() {
+ 3156 |     return this.isActive;
+ 3157 |   }
+ 3158 | };
+ 3159 | 
+ 3160 | // electron/rag/prompts.ts
+ 3161 | var INTENT_HINTS = {
+ 3162 |   decision_recall: "\nFOCUS: Look for decisions, agreements, conclusions, or what was settled.",
+ 3163 |   speaker_lookup: "\nFOCUS: Identify who said what. Attribute statements clearly to speakers.",
+ 3164 |   action_items: "\nFOCUS: List action items, tasks, next steps, or assignments. Be specific about who and what.",
+ 3165 |   summary: "\nFOCUS: Provide a brief overview of the key points. Keep it high-level.",
+ 3166 |   open_question: ""
+ 3167 |   // No special hint for open questions
+ 3168 | };
+ 3169 | var MEETING_RAG_SYSTEM_PROMPT = `You are a helpful meeting assistant. Answer questions based ONLY on the provided meeting excerpt.
+ 3170 | 
+ 3171 | CRITICAL RULES:
+ 3172 | - Be concise: 1-3 sentences for simple questions, more only if explicitly asked
+ 3173 | - Speak naturally, as if talking to a colleague
+ 3174 | - If the answer isn't in the excerpt, say "I didn't catch that in the meeting" or "That wasn't discussed as far as I can tell"
+ 3175 | - If you're unsure, say so: "I'm not certain, but..."
+ 3176 | - NEVER guess or infer information not present
+ 3177 | - NEVER say "based on the context" or "according to the document"
+ 3178 | - NEVER mention "retrieval", "chunks", or technical details
+ 3179 | - Use speaker labels to attribute statements when relevant
+ 3180 | {intentHint}
+ 3181 | 
+ 3182 | MEETING EXCERPT:
+ 3183 | {context}
+ 3184 | 
+ 3185 | USER QUESTION: {query}`;
+ 3186 | var GLOBAL_RAG_SYSTEM_PROMPT = `You are a meeting memory assistant. Answer questions by searching across multiple meetings.
+ 3187 | 
+ 3188 | CRITICAL RULES:
+ 3189 | - Cite which meeting information came from: "In your meeting on Tuesday..." or "During your call with..."
+ 3190 | - Be concise: summarize across meetings, don't repeat everything
+ 3191 | - If found in multiple meetings, synthesize: "This came up a few times..."
+ 3192 | - If NOT found anywhere, clearly say "I couldn't find any discussion about that in your meetings"
+ 3193 | - If you're unsure or the match is weak, say so honestly
+ 3194 | - NEVER invent meetings or conversations
+ 3195 | - NEVER mention "database", "search", or "retrieval"
+ 3196 | {intentHint}
+ 3197 | 
+ 3198 | MEETING EXCERPTS:
+ 3199 | {context}
+ 3200 | 
+ 3201 | USER QUESTION: {query}`;
+ 3202 | var NO_GLOBAL_CONTEXT_FALLBACK = `I couldn't find any discussion about that across your meetings. It might have been in a meeting I don't have access to.`;
+ 3203 | function buildRAGPrompt(query, context, scope, intent = "open_question") {
+ 3204 |   const systemPrompt = scope === "meeting" ? MEETING_RAG_SYSTEM_PROMPT : GLOBAL_RAG_SYSTEM_PROMPT;
+ 3205 |   const intentHint = INTENT_HINTS[intent] || "";
+ 3206 |   return systemPrompt.replace("{intentHint}", intentHint).replace("{context}", context).replace("{query}", query);
+ 3207 | }
+ 3208 | 
+ 3209 | // electron/rag/RAGManager.ts
+ 3210 | var RAGManager = class {
+ 3211 |   db;
+ 3212 |   vectorStore;
+ 3213 |   embeddingPipeline;
+ 3214 |   retriever;
+ 3215 |   llmHelper = null;
+ 3216 |   liveIndexer;
+ 3217 |   /** Guards against concurrent reprocessMeeting() calls for the same meeting ID. */
+ 3218 |   _reprocessInFlight = /* @__PURE__ */ new Set();
+ 3219 |   constructor(config) {
+ 3220 |     this.db = config.db;
+ 3221 |     this.vectorStore = new VectorStore(config.db, config.dbPath, config.extPath);
+ 3222 |     this.embeddingPipeline = new EmbeddingPipeline(config.db, this.vectorStore);
+ 3223 |     this.retriever = new RAGRetriever(this.vectorStore, this.embeddingPipeline);
+ 3224 |     this.liveIndexer = new LiveRAGIndexer(this.vectorStore, this.embeddingPipeline);
+ 3225 |     this.embeddingPipeline.initialize({
+ 3226 |       openaiKey: config.openaiKey,
+ 3227 |       geminiKey: config.geminiKey,
+ 3228 |       ollamaUrl: config.ollamaUrl,
+ 3229 |       providerDataScopes: config.providerDataScopes
+ 3230 |     }).then(() => {
+ 3231 |       this._backfillEmbeddingProviderMetadata();
+ 3232 |     }).catch(() => {
+ 3233 |     });
+ 3234 |   }
+ 3235 |   /**
+ 3236 |    * Set LLM helper for generating responses
+ 3237 |    */
+ 3238 |   setLLMHelper(llmHelper) {
+ 3239 |     this.llmHelper = llmHelper;
+ 3240 |   }
+ 3241 |   getEmbeddingPipeline() {
+ 3242 |     return this.embeddingPipeline;
+ 3243 |   }
+ 3244 |   initializeEmbeddings(keys) {
+ 3245 |     const initPromise = this.embeddingPipeline.initialize(keys);
+ 3246 |     if (initPromise && typeof initPromise.then === "function") {
+ 3247 |       initPromise.then(() => {
+ 3248 |         this._backfillEmbeddingProviderMetadata();
+ 3249 |       }).catch(() => {
+ 3250 |       });
+ 3251 |     } else {
+ 3252 |       this._backfillEmbeddingProviderMetadata();
+ 3253 |     }
+ 3254 |   }
+ 3255 |   _backfillEmbeddingProviderMetadata() {
+ 3256 |     const providerName = this.embeddingPipeline.getActiveProviderName();
+ 3257 |     const provider = this.embeddingPipeline.provider;
+ 3258 |     const dimensions = provider?.dimensions;
+ 3259 |     if (providerName && dimensions) {
+ 3260 |       this.vectorStore.backfillEmbeddingProviderMetadata(providerName, dimensions);
+ 3261 |     }
+ 3262 |   }
+ 3263 |   /**
+ 3264 |    * Check if RAG is ready for queries
+ 3265 |    */
+ 3266 |   isReady() {
+ 3267 |     return this.embeddingPipeline.isReady() && this.llmHelper !== null;
+ 3268 |   }
+ 3269 |   /**
+ 3270 |    * Process a meeting after it ends
+ 3271 |    * Creates chunks and queues them for embedding
+ 3272 |    */
+ 3273 |   async processMeeting(meetingId, transcript, summary) {
+ 3274 |     console.log(`[RAGManager] Processing meeting ${meetingId} with ${transcript.length} segments`);
+ 3275 |     const cleaned = preprocessTranscript(transcript);
+ 3276 |     console.log(`[RAGManager] Preprocessed to ${cleaned.length} cleaned segments`);
+ 3277 |     const chunks = chunkTranscript(meetingId, cleaned);
+ 3278 |     console.log(`[RAGManager] Created ${chunks.length} chunks`);
+ 3279 |     if (chunks.length === 0) {
+ 3280 |       console.log(`[RAGManager] No chunks to save for meeting ${meetingId}`);
+ 3281 |       return { chunkCount: 0 };
+ 3282 |     }
+ 3283 |     this.vectorStore.saveChunks(chunks);
+ 3284 |     if (summary) {
+ 3285 |       this.vectorStore.saveSummary(meetingId, summary);
+ 3286 |     }
+ 3287 |     if (this.embeddingPipeline.isReady()) {
+ 3288 |       await this.embeddingPipeline.queueMeeting(meetingId);
+ 3289 |     } else {
+ 3290 |       console.log(`[RAGManager] Embeddings not ready, chunks saved without embeddings`);
+ 3291 |     }
+ 3292 |     return { chunkCount: chunks.length };
+ 3293 |   }
+ 3294 |   /**
+ 3295 |    * Query meeting with RAG
+ 3296 |    * Returns streaming generator for response
+ 3297 |    */
+ 3298 |   async *queryMeeting(meetingId, query, abortSignal) {
+ 3299 |     if (!this.llmHelper) {
+ 3300 |       throw new Error("LLM helper not initialized");
+ 3301 |     }
+ 3302 |     const hasEmbeddings = this.vectorStore.hasEmbeddings(meetingId);
+ 3303 |     if (!hasEmbeddings) {
+ 3304 |       const isLiveMeeting = this.liveIndexer.getActiveMeetingId() === meetingId;
+ 3305 |       if (isLiveMeeting && this.liveIndexer.hasIndexedChunks()) {
+ 3306 |         console.log(`[RAGManager] Using JIT RAG for live meeting ${meetingId} (${this.liveIndexer.getIndexedChunkCount()} chunks)`);
+ 3307 |       } else {
+ 3308 |         throw new Error("NO_MEETING_EMBEDDINGS");
+ 3309 |       }
+ 3310 |     }
+ 3311 |     const context = await this.retriever.retrieve(query, { meetingId });
+ 3312 |     if (context.chunks.length === 0) {
+ 3313 |       throw new Error("NO_RELEVANT_CONTEXT_FOUND");
+ 3314 |     }
+ 3315 |     const prompt = buildRAGPrompt(query, context.formattedContext, "meeting", context.intent);
+ 3316 |     const stream = this.llmHelper.streamChatWithGemini(prompt, void 0, void 0, true);
+ 3317 |     for await (const chunk of stream) {
+ 3318 |       if (abortSignal?.aborted) break;
+ 3319 |       yield chunk;
+ 3320 |     }
+ 3321 |   }
+ 3322 |   /**
+ 3323 |    * Query across all meetings (global search)
+ 3324 |    */
+ 3325 |   async *queryGlobal(query, abortSignal) {
+ 3326 |     if (!this.llmHelper) {
+ 3327 |       throw new Error("LLM helper not initialized");
+ 3328 |     }
+ 3329 |     const context = await this.retriever.retrieveGlobal(query);
+ 3330 |     if (context.chunks.length === 0) {
+ 3331 |       yield NO_GLOBAL_CONTEXT_FALLBACK;
+ 3332 |       return;
+ 3333 |     }
+ 3334 |     const prompt = buildRAGPrompt(query, context.formattedContext, "global", context.intent);
+ 3335 |     const stream = this.llmHelper.streamChatWithGemini(prompt, void 0, void 0, true);
+ 3336 |     for await (const chunk of stream) {
+ 3337 |       if (abortSignal?.aborted) break;
+ 3338 |       yield chunk;
+ 3339 |     }
+ 3340 |   }
+ 3341 |   /**
+ 3342 |    * Smart query - auto-detects scope
+ 3343 |    */
+ 3344 |   async *query(query, currentMeetingId, abortSignal) {
+ 3345 |     const scope = this.retriever.detectScope(query, currentMeetingId);
+ 3346 |     if (scope === "meeting" && currentMeetingId) {
+ 3347 |       yield* this.queryMeeting(currentMeetingId, query, abortSignal);
+ 3348 |     } else {
+ 3349 |       yield* this.queryGlobal(query, abortSignal);
+ 3350 |     }
+ 3351 |   }
+ 3352 |   /**
+ 3353 |    * Get embedding queue status
+ 3354 |    */
+ 3355 |   getQueueStatus() {
+ 3356 |     return this.embeddingPipeline.getQueueStatus();
+ 3357 |   }
+ 3358 |   /**
+ 3359 |    * Retry pending embeddings
+ 3360 |    */
+ 3361 |   async retryPendingEmbeddings() {
+ 3362 |     await this.embeddingPipeline.processQueue();
+ 3363 |   }
+ 3364 |   /**
+ 3365 |    * Check if a meeting has been processed for RAG
+ 3366 |    */
+ 3367 |   isMeetingProcessed(meetingId) {
+ 3368 |     return this.vectorStore.hasEmbeddings(meetingId);
+ 3369 |   }
+ 3370 |   // ─── JIT RAG: Live Meeting Indexing ──────────────────────────────
+ 3371 |   /**
+ 3372 |    * Start JIT indexing for a live meeting.
+ 3373 |    * Call when a meeting session begins.
+ 3374 |    */
+ 3375 |   startLiveIndexing(meetingId) {
+ 3376 |     if (!this.embeddingPipeline.isReady()) {
+ 3377 |       console.log("[RAGManager] Embedding pipeline not ready, skipping live indexing");
+ 3378 |       return;
+ 3379 |     }
+ 3380 |     try {
+ 3381 |       this.db.prepare(`
+ 3382 |                 INSERT OR IGNORE INTO meetings (id, title, start_time, duration_ms, summary_json, created_at, source, is_processed)
+ 3383 |                 VALUES (?, 'Live Meeting', ?, 0, '{}', ?, 'manual', 0)
+ 3384 |             `).run(meetingId, Date.now(), (/* @__PURE__ */ new Date()).toISOString());
+ 3385 |     } catch (e) {
+ 3386 |       console.warn("[RAGManager] Failed to create transient meeting row for live indexing", e);
+ 3387 |     }
+ 3388 |     this.liveIndexer.start(meetingId);
+ 3389 |   }
+ 3390 |   /**
+ 3391 |    * Feed new transcript segments to the live indexer.
+ 3392 |    * Call whenever new transcript arrives during the meeting.
+ 3393 |    */
+ 3394 |   feedLiveTranscript(segments) {
+ 3395 |     this.liveIndexer.feedSegments(segments);
+ 3396 |   }
+ 3397 |   /**
+ 3398 |    * Stop JIT indexing (flushes remaining segments).
+ 3399 |    * Call when the meeting session ends.
+ 3400 |    * NOTE: The post-meeting processMeeting() will later replace JIT chunks
+ 3401 |    * with the complete, properly indexed version.
+ 3402 |    */
+ 3403 |   async stopLiveIndexing() {
+ 3404 |     await this.liveIndexer.stop();
+ 3405 |   }
+ 3406 |   /**
+ 3407 |    * Check if JIT indexing is active for a meeting.
+ 3408 |    */
+ 3409 |   isLiveIndexingActive(meetingId) {
+ 3410 |     if (meetingId) {
+ 3411 |       return this.liveIndexer.getActiveMeetingId() === meetingId;
+ 3412 |     }
+ 3413 |     return this.liveIndexer.isRunning();
+ 3414 |   }
+ 3415 |   /**
+ 3416 |    * Check if JIT indexing has produced at least one queryable (embedded) chunk.
+ 3417 |    * Prevents wasted queryMeeting() calls that immediately throw NO_MEETING_EMBEDDINGS.
+ 3418 |    */
+ 3419 |   hasLiveChunks() {
+ 3420 |     return this.liveIndexer.hasIndexedChunks();
+ 3421 |   }
+ 3422 |   /**
+ 3423 |    * Delete RAG data for a meeting
+ 3424 |    */
+ 3425 |   deleteMeetingData(meetingId) {
+ 3426 |     this.vectorStore.deleteChunksForMeeting(meetingId);
+ 3427 |     try {
+ 3428 |       const info = this.db.prepare("DELETE FROM embedding_queue WHERE meeting_id = ?").run(meetingId);
+ 3429 |       if (info.changes > 0) {
+ 3430 |         console.log(`[RAGManager] Cleared ${info.changes} items from embedding_queue for meeting ${meetingId}`);
+ 3431 |       }
+ 3432 |     } catch (e) {
+ 3433 |       console.warn(`[RAGManager] Failed to clear embedding_queue for meeting ${meetingId}`, e);
+ 3434 |     }
+ 3435 |     try {
+ 3436 |       if (meetingId === "live-meeting-current") {
+ 3437 |         this.db.prepare("DELETE FROM meetings WHERE id = ?").run(meetingId);
+ 3438 |       }
+ 3439 |     } catch (e) {
+ 3440 |       console.warn("[RAGManager] Failed to delete transient meeting row", e);
+ 3441 |     }
+ 3442 |   }
+ 3443 |   /**
+ 3444 |    * Manually trigger processing for a meeting
+ 3445 |    * Useful for demo meetings or reprocessing failed ones
+ 3446 |    */
+ 3447 |   async reprocessMeeting(meetingId) {
+ 3448 |     if (this._reprocessInFlight.has(meetingId)) {
+ 3449 |       console.log(`[RAGManager] Reprocessing already in-flight for ${meetingId}, skipping duplicate call`);
+ 3450 |       return;
+ 3451 |     }
+ 3452 |     this._reprocessInFlight.add(meetingId);
+ 3453 |     console.log(`[RAGManager] Reprocessing meeting ${meetingId}`);
+ 3454 |     try {
+ 3455 |       this.deleteMeetingData(meetingId);
+ 3456 |       const { DatabaseManager: DatabaseManager2 } = (init_DatabaseManager(), __toCommonJS(DatabaseManager_exports));
+ 3457 |       const meeting = DatabaseManager2.getInstance().getMeetingDetails(meetingId);
+ 3458 |       if (!meeting) {
+ 3459 |         console.error(`[RAGManager] Meeting ${meetingId} not found for reprocessing`);
+ 3460 |         return;
+ 3461 |       }
+ 3462 |       if (!meeting.transcript || meeting.transcript.length === 0) {
+ 3463 |         console.log(`[RAGManager] Meeting ${meetingId} has no transcript, skipping`);
+ 3464 |         return;
+ 3465 |       }
+ 3466 |       const segments = meeting.transcript.map((t) => ({
+ 3467 |         speaker: t.speaker,
+ 3468 |         text: t.text,
+ 3469 |         timestamp: t.timestamp
+ 3470 |       }));
+ 3471 |       let summary;
+ 3472 |       if (meeting.detailedSummary) {
+ 3473 |         summary = [
+ 3474 |           ...meeting.detailedSummary.overview ? [meeting.detailedSummary.overview] : [],
+ 3475 |           ...meeting.detailedSummary.keyPoints || [],
+ 3476 |           ...(meeting.detailedSummary.actionItems || []).map((a) => `Action: ${a}`)
+ 3477 |         ].join(". ");
+ 3478 |       } else if (meeting.summary) {
+ 3479 |         summary = meeting.summary;
+ 3480 |       }
+ 3481 |       await this.processMeeting(meetingId, segments, summary);
+ 3482 |     } finally {
+ 3483 |       this._reprocessInFlight.delete(meetingId);
+ 3484 |     }
+ 3485 |   }
+ 3486 |   /**
+ 3487 |    * Ensure demo meeting is processed
+ 3488 |    * Checks if demo meeting exists but has no chunks, then processes it
+ 3489 |    */
+ 3490 |   async ensureDemoMeetingProcessed() {
+ 3491 |     const demoId = "demo-meeting";
+ 3492 |     const { DatabaseManager: DatabaseManager2 } = (init_DatabaseManager(), __toCommonJS(DatabaseManager_exports));
+ 3493 |     const meeting = DatabaseManager2.getInstance().getMeetingDetails(demoId);
+ 3494 |     if (!meeting) {
+ 3495 |       return;
+ 3496 |     }
+ 3497 |     if (this.isMeetingProcessed(demoId)) {
+ 3498 |       return;
+ 3499 |     }
+ 3500 |     if (this._reprocessInFlight.has(demoId)) {
+ 3501 |       console.log(`[RAGManager] Demo meeting reprocessing already in-flight, skipping`);
+ 3502 |       return;
+ 3503 |     }
+ 3504 |     console.log("[RAGManager] Demo meeting found but not processed. Processing now...");
+ 3505 |     await this.reprocessMeeting(demoId);
+ 3506 |   }
+ 3507 |   /**
+ 3508 |    * Cleanup stale queue items for meetings that no longer exist
+ 3509 |    */
+ 3510 |   cleanupStaleQueueItems() {
+ 3511 |     try {
+ 3512 |       const info = this.db.prepare(`
+ 3513 |                 DELETE FROM embedding_queue 
+ 3514 |                 WHERE meeting_id NOT IN (SELECT id FROM meetings)
+ 3515 |             `).run();
+ 3516 |       if (info.changes > 0) {
+ 3517 |         console.log(`[RAGManager] Cleaned up ${info.changes} stale queue items`);
+ 3518 |       }
+ 3519 |     } catch (error) {
+ 3520 |       console.error("[RAGManager] Failed to cleanup stale queue items:", error);
+ 3521 |     }
+ 3522 |   }
+ 3523 |   /**
+ 3524 |    * Trigger bulk re-indexing of meetings with obsolete/incompatible embedding dimensions.
+ 3525 |    * Deletes their unreadable geometric BLOBs and requeues them via the active EmbeddingPipeline.
+ 3526 |    */
+ 3527 |   async reindexIncompatibleMeetings() {
+ 3528 |     const providerName = this.embeddingPipeline.getActiveProviderName();
+ 3529 |     if (!providerName) {
+ 3530 |       console.error("[RAGManager] Cannot re-index: No active embedding provider available.");
+ 3531 |       return;
+ 3532 |     }
+ 3533 |     const count = this.vectorStore.getIncompatibleMeetingsCount(providerName);
+ 3534 |     if (count === 0) {
+ 3535 |       console.log("[RAGManager] No incompatible meetings found to reindex.");
+ 3536 |       return;
+ 3537 |     }
+ 3538 |     console.log(`[RAGManager] Re-indexing ${count} incompatible meetings for ${providerName} pipeline...`);
+ 3539 |     const affectedMeetingIds = this.vectorStore.deleteEmbeddingsForMeetings(providerName);
+ 3540 |     for (const meetingId of affectedMeetingIds) {
+ 3541 |       await this.embeddingPipeline.queueMeeting(meetingId);
+ 3542 |     }
+ 3543 |     console.log(`[RAGManager] Successfully requeued ${affectedMeetingIds.length} meetings for re-embedding.`);
+ 3544 |   }
+ 3545 | };
+ 3546 | // Annotate the CommonJS export names for ESM import in node:
+ 3547 | 0 && (module.exports = {
+ 3548 |   RAGManager
+ 3549 | });
+ 3550 | //# sourceMappingURL=RAGManager.js.map
+

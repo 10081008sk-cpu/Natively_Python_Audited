@@ -1,0 +1,911 @@
+===== FILE: dist-electron/electron/services/ModelVersionManager.js | total lines: 909 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/services/ModelVersionManager.ts
+   30 | var ModelVersionManager_exports = {};
+   31 | __export(ModelVersionManager_exports, {
+   32 |   ModelFamily: () => ModelFamily,
+   33 |   ModelVersionManager: () => ModelVersionManager,
+   34 |   TEXT_PROVIDER_ORDER: () => TEXT_PROVIDER_ORDER,
+   35 |   TextModelFamily: () => TextModelFamily,
+   36 |   VISION_PROVIDER_ORDER: () => VISION_PROVIDER_ORDER,
+   37 |   classifyModel: () => classifyModel,
+   38 |   classifyTextModel: () => classifyTextModel,
+   39 |   compareVersions: () => compareVersions,
+   40 |   parseModelVersion: () => parseModelVersion,
+   41 |   versionDistance: () => versionDistance
+   42 | });
+   43 | module.exports = __toCommonJS(ModelVersionManager_exports);
+   44 | var import_electron = require("electron");
+   45 | var import_path = __toESM(require("path"));
+   46 | var import_fs = __toESM(require("fs"));
+   47 | var ModelFamily = /* @__PURE__ */ ((ModelFamily2) => {
+   48 |   ModelFamily2["OPENAI"] = "openai";
+   49 |   ModelFamily2["GEMINI_FLASH"] = "gemini_flash";
+   50 |   ModelFamily2["GEMINI_PRO"] = "gemini_pro";
+   51 |   ModelFamily2["CLAUDE"] = "claude";
+   52 |   ModelFamily2["GROQ_LLAMA"] = "groq_llama";
+   53 |   return ModelFamily2;
+   54 | })(ModelFamily || {});
+   55 | var TextModelFamily = /* @__PURE__ */ ((TextModelFamily2) => {
+   56 |   TextModelFamily2["OPENAI"] = "text_openai";
+   57 |   TextModelFamily2["GEMINI_FLASH"] = "text_gemini_flash";
+   58 |   TextModelFamily2["GEMINI_PRO"] = "text_gemini_pro";
+   59 |   TextModelFamily2["CLAUDE"] = "text_claude";
+   60 |   TextModelFamily2["GROQ"] = "text_groq";
+   61 |   return TextModelFamily2;
+   62 | })(TextModelFamily || {});
+   63 | var BASELINE_MODELS = {
+   64 |   ["openai" /* OPENAI */]: "gpt-5.4",
+   65 |   ["gemini_flash" /* GEMINI_FLASH */]: "gemini-3.1-flash-lite-preview",
+   66 |   ["gemini_pro" /* GEMINI_PRO */]: "gemini-3.1-pro-preview",
+   67 |   ["claude" /* CLAUDE */]: "claude-sonnet-4-6",
+   68 |   ["groq_llama" /* GROQ_LLAMA */]: "meta-llama/llama-4-scout-17b-16e-instruct"
+   69 | };
+   70 | var TEXT_BASELINE_MODELS = {
+   71 |   ["text_openai" /* OPENAI */]: "gpt-5.4",
+   72 |   ["text_gemini_flash" /* GEMINI_FLASH */]: "gemini-3.1-flash-lite-preview",
+   73 |   ["text_gemini_pro" /* GEMINI_PRO */]: "gemini-3.1-pro-preview",
+   74 |   ["text_claude" /* CLAUDE */]: "claude-sonnet-4-6",
+   75 |   ["text_groq" /* GROQ */]: "llama-3.3-70b-versatile"
+   76 | };
+   77 | var VISION_PROVIDER_ORDER = [
+   78 |   "openai" /* OPENAI */,
+   79 |   "gemini_flash" /* GEMINI_FLASH */,
+   80 |   "claude" /* CLAUDE */,
+   81 |   "gemini_pro" /* GEMINI_PRO */,
+   82 |   "groq_llama" /* GROQ_LLAMA */
+   83 | ];
+   84 | var TEXT_PROVIDER_ORDER = [
+   85 |   "text_groq" /* GROQ */,
+   86 |   "text_openai" /* OPENAI */,
+   87 |   "text_claude" /* CLAUDE */,
+   88 |   "text_gemini_flash" /* GEMINI_FLASH */,
+   89 |   "text_gemini_pro" /* GEMINI_PRO */
+   90 | ];
+   91 | var SCHEMA_VERSION = 4;
+   92 | var DISCOVERY_INTERVAL_MS = 14 * 24 * 60 * 60 * 1e3;
+   93 | var PERSISTENCE_FILENAME = "model_versions.json";
+   94 | var MAX_DISCOVERY_FAILURES_BEFORE_BACKOFF = 3;
+   95 | var DISCOVERY_BACKOFF_MULTIPLIER = 2;
+   96 | var EVENT_DISCOVERY_COOLDOWN_MS = 60 * 60 * 1e3;
+   97 | function parseModelVersion(modelId) {
+   98 |   let cleaned = modelId.replace(/^meta-llama\//, "").replace(/-chat-latest$/, "").replace(/-lite-preview$/, "").replace(/-preview$/, "").replace(/-latest$/, "").replace(/-instruct$/, "").replace(/-\d+b(-\d+e)?$/, "").replace(/-\d+b$/, "");
+   99 |   const dotVersion = cleaned.match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  100 |   if (dotVersion) {
+  101 |     return {
+  102 |       major: parseInt(dotVersion[1], 10),
+  103 |       minor: parseInt(dotVersion[2], 10),
+  104 |       patch: dotVersion[3] ? parseInt(dotVersion[3], 10) : 0,
+  105 |       raw: modelId
+  106 |     };
+  107 |   }
+  108 |   const claudePattern = cleaned.match(/claude-(?:sonnet|opus|haiku)-(\d+)-(\d+)/);
+  109 |   if (claudePattern) {
+  110 |     return {
+  111 |       major: parseInt(claudePattern[1], 10),
+  112 |       minor: parseInt(claudePattern[2], 10),
+  113 |       patch: 0,
+  114 |       raw: modelId
+  115 |     };
+  116 |   }
+  117 |   const llamaPattern = cleaned.match(/llama-(\d+)-/);
+  118 |   if (llamaPattern) {
+  119 |     return {
+  120 |       major: parseInt(llamaPattern[1], 10),
+  121 |       minor: 0,
+  122 |       patch: 0,
+  123 |       raw: modelId
+  124 |     };
+  125 |   }
+  126 |   const trailingVersion = cleaned.match(/(\d+)-(\d+)$/);
+  127 |   if (trailingVersion) {
+  128 |     return {
+  129 |       major: parseInt(trailingVersion[1], 10),
+  130 |       minor: parseInt(trailingVersion[2], 10),
+  131 |       patch: 0,
+  132 |       raw: modelId
+  133 |     };
+  134 |   }
+  135 |   const singleVersion = cleaned.match(/[a-z]-(\d+)(?:$|-[a-z])/i);
+  136 |   if (singleVersion) {
+  137 |     return {
+  138 |       major: parseInt(singleVersion[1], 10),
+  139 |       minor: 0,
+  140 |       patch: 0,
+  141 |       raw: modelId
+  142 |     };
+  143 |   }
+  144 |   console.warn(`[ModelVersionManager] \u26A0\uFE0F Could not parse version from model ID: "${modelId}"`);
+  145 |   return null;
+  146 | }
+  147 | function compareVersions(a, b) {
+  148 |   if (a.major !== b.major) return a.major - b.major;
+  149 |   if (a.minor !== b.minor) return a.minor - b.minor;
+  150 |   return a.patch - b.patch;
+  151 | }
+  152 | function versionDistance(older, newer) {
+  153 |   if (newer.major > older.major) {
+  154 |     return (newer.major - older.major) * 10 + (newer.minor - older.minor);
+  155 |   }
+  156 |   return newer.minor - older.minor + (newer.patch - older.patch) * 0.1;
+  157 | }
+  158 | function classifyModel(modelId) {
+  159 |   const lower = modelId.toLowerCase();
+  160 |   if (lower.startsWith("gpt-") && !lower.includes("instruct")) {
+  161 |     return "openai" /* OPENAI */;
+  162 |   }
+  163 |   if (lower.includes("gemini") && (lower.includes("flash") || lower.includes("lite"))) {
+  164 |     return "gemini_flash" /* GEMINI_FLASH */;
+  165 |   }
+  166 |   if (lower.includes("gemini") && lower.includes("pro")) {
+  167 |     return "gemini_pro" /* GEMINI_PRO */;
+  168 |   }
+  169 |   if (lower.startsWith("claude-") && (lower.includes("sonnet") || lower.includes("opus") || lower.includes("haiku"))) {
+  170 |     return "claude" /* CLAUDE */;
+  171 |   }
+  172 |   if (lower.includes("llama") && lower.includes("scout")) {
+  173 |     return "groq_llama" /* GROQ_LLAMA */;
+  174 |   }
+  175 |   return null;
+  176 | }
+  177 | function classifyTextModel(modelId) {
+  178 |   const lower = modelId.toLowerCase();
+  179 |   if (lower.startsWith("gpt-") && !lower.includes("instruct")) {
+  180 |     return "text_openai" /* OPENAI */;
+  181 |   }
+  182 |   if (lower.includes("gemini") && (lower.includes("flash") || lower.includes("lite"))) {
+  183 |     return "text_gemini_flash" /* GEMINI_FLASH */;
+  184 |   }
+  185 |   if (lower.includes("gemini") && lower.includes("pro")) {
+  186 |     return "text_gemini_pro" /* GEMINI_PRO */;
+  187 |   }
+  188 |   if (lower.startsWith("claude-") && (lower.includes("sonnet") || lower.includes("opus") || lower.includes("haiku"))) {
+  189 |     return "text_claude" /* CLAUDE */;
+  190 |   }
+  191 |   if (lower.includes("llama") || lower.includes("mixtral") || lower.includes("gemma")) {
+  192 |     return "text_groq" /* GROQ */;
+  193 |   }
+  194 |   return null;
+  195 | }
+  196 | var ModelVersionManager = class {
+  197 |   state;
+  198 |   persistPath;
+  199 |   discoveryTimer = null;
+  200 |   lastEventTriggeredDiscovery = 0;
+  201 |   // Provider API keys (set externally via setApiKeys)
+  202 |   openaiApiKey = null;
+  203 |   geminiApiKey = null;
+  204 |   claudeApiKey = null;
+  205 |   groqApiKey = null;
+  206 |   constructor() {
+  207 |     this.persistPath = import_path.default.join(import_electron.app.getPath("userData"), PERSISTENCE_FILENAME);
+  208 |     this.state = this.loadState();
+  209 |   }
+  210 |   // ─── Client Configuration ──────────────────────────────────────────
+  211 |   setApiKeys(keys) {
+  212 |     if (keys.openai !== void 0) this.openaiApiKey = keys.openai;
+  213 |     if (keys.gemini !== void 0) this.geminiApiKey = keys.gemini;
+  214 |     if (keys.claude !== void 0) this.claudeApiKey = keys.claude;
+  215 |     if (keys.groq !== void 0) this.groqApiKey = keys.groq;
+  216 |   }
+  217 |   // ─── Tier Retrieval ────────────────────────────────────────────────
+  218 |   /**
+  219 |    * Get the tiered model IDs for a given family.
+  220 |    *
+  221 |    * Tier 1 = promoted stable
+  222 |    * Tier 2 = latest discovered
+  223 |    * Tier 3 = same as Tier 2 (pure retry pass with exponential backoff)
+  224 |    *
+  225 |    * If no discovery has happened yet, all tiers return the baseline immediately.
+  226 |    */
+  227 |   getTieredModels(family) {
+  228 |     const familyState = this.state.families[family];
+  229 |     if (!familyState) {
+  230 |       const baseline = BASELINE_MODELS[family];
+  231 |       return { tier1: baseline, tier2: baseline, tier3: baseline };
+  232 |     }
+  233 |     const latestOrTier1 = familyState.latest || familyState.tier1;
+  234 |     return {
+  235 |       tier1: familyState.tier1,
+  236 |       tier2: latestOrTier1,
+  237 |       tier3: latestOrTier1
+  238 |     };
+  239 |   }
+  240 |   /**
+  241 |    * Get all tiered models for every vision provider in priority order.
+  242 |    */
+  243 |   getAllVisionTiers() {
+  244 |     return VISION_PROVIDER_ORDER.map((family) => ({
+  245 |       family,
+  246 |       ...this.getTieredModels(family)
+  247 |     }));
+  248 |   }
+  249 |   // ─── Text Tier Retrieval ─────────────────────────────────────────────
+  250 |   /**
+  251 |    * Get the tiered text model IDs for a given text family.
+  252 |    * Same tier logic as vision but with separate baselines.
+  253 |    */
+  254 |   getTextTieredModels(family) {
+  255 |     const familyState = this.state.families[family];
+  256 |     if (!familyState) {
+  257 |       const baseline = TEXT_BASELINE_MODELS[family];
+  258 |       return { tier1: baseline, tier2: baseline, tier3: baseline };
+  259 |     }
+  260 |     const latestOrTier1 = familyState.latest || familyState.tier1;
+  261 |     return {
+  262 |       tier1: familyState.tier1,
+  263 |       tier2: latestOrTier1,
+  264 |       tier3: latestOrTier1
+  265 |     };
+  266 |   }
+  267 |   /**
+  268 |    * Get all tiered text models for every text provider in priority order.
+  269 |    */
+  270 |   getAllTextTiers() {
+  271 |     return TEXT_PROVIDER_ORDER.map((family) => ({
+  272 |       family,
+  273 |       ...this.getTextTieredModels(family)
+  274 |     }));
+  275 |   }
+  276 |   // ─── Event-Driven Discovery ────────────────────────────────────────
+  277 |   /**
+  278 |    * Trigger discovery in response to a model-not-found error (404, deprecated, etc).
+  279 |    * Throttled to at most once per hour to prevent API hammering.
+  280 |    */
+  281 |   async onModelError(failedModelId) {
+  282 |     const now = Date.now();
+  283 |     if (now - this.lastEventTriggeredDiscovery < EVENT_DISCOVERY_COOLDOWN_MS) {
+  284 |       console.log(`[ModelVersionManager] Event-driven discovery skipped (cooldown active)`);
+  285 |       return;
+  286 |     }
+  287 |     console.log(`[ModelVersionManager] \u{1F525} Model error on "${failedModelId}" \u2014 triggering discovery`);
+  288 |     this.lastEventTriggeredDiscovery = now;
+  289 |     try {
+  290 |       await this.runDiscoveryAndUpgrade();
+  291 |     } catch (err) {
+  292 |       console.warn(`[ModelVersionManager] Event-driven discovery failed: ${err.message}`);
+  293 |     }
+  294 |   }
+  295 |   // ─── Rollback ──────────────────────────────────────────────────────
+  296 |   /**
+  297 |    * Roll back a specific family (vision or text) to its previous tier state.
+  298 |    * Useful if a newly promoted model shows degraded performance.
+  299 |    */
+  300 |   rollback(family) {
+  301 |     const familyState = this.state.families[family];
+  302 |     if (!familyState) return false;
+  303 |     const rolledBack = !!(familyState.previousTier1 || familyState.previousLatest);
+  304 |     if (familyState.previousTier1) {
+  305 |       console.log(`[ModelVersionManager] \u21A9\uFE0F Rolling back ${family} Tier1: ${familyState.tier1} \u2192 ${familyState.previousTier1}`);
+  306 |       familyState.tier1 = familyState.previousTier1;
+  307 |       familyState.tier1Version = parseModelVersion(familyState.previousTier1);
+  308 |       familyState.previousTier1 = null;
+  309 |     }
+  310 |     if (familyState.previousLatest) {
+  311 |       console.log(`[ModelVersionManager] \u21A9\uFE0F Rolling back ${family} Latest: ${familyState.latest} \u2192 ${familyState.previousLatest}`);
+  312 |       familyState.latest = familyState.previousLatest;
+  313 |       familyState.latestVersion = parseModelVersion(familyState.previousLatest);
+  314 |       familyState.previousLatest = null;
+  315 |     }
+  316 |     if (rolledBack) this.persistState();
+  317 |     return rolledBack;
+  318 |   }
+  319 |   // ─── Discovery ─────────────────────────────────────────────────────
+  320 |   /**
+  321 |    * Initialize: run first discovery if stale/never run, then start scheduler.
+  322 |    *
+  323 |    * IMPORTANT: This method is always called async (fire-and-forget) from the
+  324 |    * app startup path. It NEVER blocks the UI thread. If discovery fails or
+  325 |    * hasn't completed yet, all tiers fall back to the hardcoded baseline
+  326 |    * models immediately — the app is always usable.
+  327 |    */
+  328 |   async initialize() {
+  329 |     const timeSinceLastDiscovery = Date.now() - this.state.lastDiscoveryTimestamp;
+  330 |     if (timeSinceLastDiscovery >= DISCOVERY_INTERVAL_MS || this.state.lastDiscoveryTimestamp === 0) {
+  331 |       console.log("[ModelVersionManager] Running initial model discovery (non-blocking)...");
+  332 |       try {
+  333 |         await this.runDiscoveryAndUpgrade();
+  334 |       } catch (err) {
+  335 |         console.warn(`[ModelVersionManager] Initial discovery failed (using baselines): ${err.message}`);
+  336 |       }
+  337 |     } else {
+  338 |       const daysUntilNext = Math.round((DISCOVERY_INTERVAL_MS - timeSinceLastDiscovery) / (24 * 60 * 60 * 1e3));
+  339 |       console.log(`[ModelVersionManager] Next scheduled discovery in ~${daysUntilNext} days`);
+  340 |     }
+  341 |     this.startBackgroundScheduler();
+  342 |   }
+  343 |   /**
+  344 |    * Query all provider APIs for available models, find the latest in each family,
+  345 |    * then apply upgrade rules. Each provider query is individually error-handled.
+  346 |    */
+  347 |   async runDiscoveryAndUpgrade() {
+  348 |     console.log("[ModelVersionManager] \u{1F50D} Starting model discovery...");
+  349 |     const discovered = /* @__PURE__ */ new Map();
+  350 |     const textDiscovered = /* @__PURE__ */ new Map();
+  351 |     const discoveryPromises = [];
+  352 |     if (this.openaiApiKey && this.shouldAttemptDiscovery("openai")) {
+  353 |       discoveryPromises.push(this.discoverOpenAIModels(discovered, textDiscovered));
+  354 |     }
+  355 |     if (this.geminiApiKey && this.shouldAttemptDiscovery("gemini")) {
+  356 |       discoveryPromises.push(this.discoverGeminiModels(discovered, textDiscovered));
+  357 |     }
+  358 |     if (this.claudeApiKey && this.shouldAttemptDiscovery("anthropic")) {
+  359 |       discoveryPromises.push(this.discoverClaudeModels(discovered, textDiscovered));
+  360 |     }
+  361 |     if (this.groqApiKey && this.shouldAttemptDiscovery("groq")) {
+  362 |       discoveryPromises.push(this.discoverGroqModels(discovered, textDiscovered));
+  363 |     }
+  364 |     await Promise.allSettled(discoveryPromises);
+  365 |     let upgraded = false;
+  366 |     for (const [family, { modelId, version }] of discovered) {
+  367 |       const changed = this.applyUpgradeRules(family, modelId, version);
+  368 |       if (changed) upgraded = true;
+  369 |     }
+  370 |     for (const [family, { modelId, version }] of textDiscovered) {
+  371 |       const changed = this.applyUpgradeRulesForTextFamily(family, modelId, version);
+  372 |       if (changed) upgraded = true;
+  373 |     }
+  374 |     this.state.lastDiscoveryTimestamp = Date.now();
+  375 |     this.persistState();
+  376 |     if (upgraded) {
+  377 |       console.log("[ModelVersionManager] \u2705 Model tiers updated and persisted.");
+  378 |     } else {
+  379 |       console.log("[ModelVersionManager] \u2705 Discovery complete. No tier changes needed.");
+  380 |     }
+  381 |   }
+  382 |   // ─── Rate-Limiting for Discovery ───────────────────────────────────
+  383 |   /**
+  384 |    * Check if we should attempt discovery for a provider based on failure history.
+  385 |    * After MAX_DISCOVERY_FAILURES_BEFORE_BACKOFF consecutive failures, we back off
+  386 |    * exponentially (2x, 4x, 8x of the base interval) before retrying.
+  387 |    */
+  388 |   shouldAttemptDiscovery(provider) {
+  389 |     const failures = this.state.discoveryFailureCounts[provider] || 0;
+  390 |     if (failures < MAX_DISCOVERY_FAILURES_BEFORE_BACKOFF) return true;
+  391 |     const backoffFactor = Math.pow(DISCOVERY_BACKOFF_MULTIPLIER, failures - MAX_DISCOVERY_FAILURES_BEFORE_BACKOFF);
+  392 |     const effectiveInterval = DISCOVERY_INTERVAL_MS * backoffFactor;
+  393 |     const timeSinceLast = Date.now() - this.state.lastDiscoveryTimestamp;
+  394 |     if (timeSinceLast < effectiveInterval) {
+  395 |       console.log(`[ModelVersionManager] Skipping ${provider} discovery (${failures} consecutive failures, backoff ${Math.round(effectiveInterval / (24 * 60 * 60 * 1e3))}d)`);
+  396 |       return false;
+  397 |     }
+  398 |     return true;
+  399 |   }
+  400 |   recordDiscoverySuccess(provider) {
+  401 |     this.state.discoveryFailureCounts[provider] = 0;
+  402 |   }
+  403 |   recordDiscoveryFailure(provider) {
+  404 |     this.state.discoveryFailureCounts[provider] = (this.state.discoveryFailureCounts[provider] || 0) + 1;
+  405 |   }
+  406 |   // ─── Provider Discovery Implementations ────────────────────────────
+  407 |   async discoverOpenAIModels(discovered, textDiscovered) {
+  408 |     try {
+  409 |       const response = await fetch("https://api.openai.com/v1/models", {
+  410 |         headers: { Authorization: `Bearer ${this.openaiApiKey}` },
+  411 |         signal: AbortSignal.timeout(15e3)
+  412 |       });
+  413 |       if (!response.ok) {
+  414 |         this.recordDiscoveryFailure("openai");
+  415 |         console.warn(`[ModelVersionManager] OpenAI model listing failed: ${response.status}`);
+  416 |         return;
+  417 |       }
+  418 |       const json = await response.json();
+  419 |       const models = (json.data || []).map((m) => m.id);
+  420 |       this.findLatestInFamily(models, "openai" /* OPENAI */, discovered);
+  421 |       this.findLatestInTextFamily(models, "text_openai" /* OPENAI */, textDiscovered);
+  422 |       this.recordDiscoverySuccess("openai");
+  423 |     } catch (err) {
+  424 |       this.recordDiscoveryFailure("openai");
+  425 |       console.warn(`[ModelVersionManager] OpenAI discovery error: ${err.message}`);
+  426 |     }
+  427 |   }
+  428 |   async discoverGeminiModels(discovered, textDiscovered) {
+  429 |     try {
+  430 |       const response = await fetch(
+  431 |         `https://generativelanguage.googleapis.com/v1beta/models?key=${this.geminiApiKey}`,
+  432 |         { signal: AbortSignal.timeout(15e3) }
+  433 |       );
+  434 |       if (!response.ok) {
+  435 |         this.recordDiscoveryFailure("gemini");
+  436 |         console.warn(`[ModelVersionManager] Gemini model listing failed: ${response.status}`);
+  437 |         return;
+  438 |       }
+  439 |       const json = await response.json();
+  440 |       const models = (json.models || []).map(
+  441 |         (m) => (m.name || "").replace(/^models\//, "")
+  442 |       );
+  443 |       this.findLatestInFamily(models, "gemini_flash" /* GEMINI_FLASH */, discovered);
+  444 |       this.findLatestInFamily(models, "gemini_pro" /* GEMINI_PRO */, discovered);
+  445 |       this.findLatestInTextFamily(models, "text_gemini_flash" /* GEMINI_FLASH */, textDiscovered);
+  446 |       this.findLatestInTextFamily(models, "text_gemini_pro" /* GEMINI_PRO */, textDiscovered);
+  447 |       this.recordDiscoverySuccess("gemini");
+  448 |     } catch (err) {
+  449 |       this.recordDiscoveryFailure("gemini");
+  450 |       console.warn(`[ModelVersionManager] Gemini discovery error: ${err.message}`);
+  451 |     }
+  452 |   }
+  453 |   /**
+  454 |    * Anthropic model discovery using their official /v1/models endpoint.
+  455 |    * Handles pagination and sorts by newest first (Anthropic default).
+  456 |    */
+  457 |   async discoverClaudeModels(discovered, textDiscovered) {
+  458 |     try {
+  459 |       const allModels = [];
+  460 |       let hasMore = true;
+  461 |       let afterId = null;
+  462 |       while (hasMore) {
+  463 |         const url = afterId ? `https://api.anthropic.com/v1/models?limit=100&after_id=${encodeURIComponent(afterId)}` : "https://api.anthropic.com/v1/models?limit=100";
+  464 |         const response = await fetch(url, {
+  465 |           headers: {
+  466 |             "x-api-key": this.claudeApiKey,
+  467 |             "anthropic-version": "2023-06-01"
+  468 |           },
+  469 |           signal: AbortSignal.timeout(15e3)
+  470 |         });
+  471 |         if (!response.ok) {
+  472 |           this.recordDiscoveryFailure("anthropic");
+  473 |           console.warn(`[ModelVersionManager] Anthropic model listing failed: ${response.status}`);
+  474 |           return;
+  475 |         }
+  476 |         const json = await response.json();
+  477 |         const pageModels = (json.data || []).map((m) => m.id);
+  478 |         allModels.push(...pageModels);
+  479 |         hasMore = json.has_more === true;
+  480 |         afterId = json.last_id || null;
+  481 |         if (allModels.length > 500) {
+  482 |           console.warn("[ModelVersionManager] Anthropic discovery capped at 500 models");
+  483 |           break;
+  484 |         }
+  485 |       }
+  486 |       this.findLatestInFamily(allModels, "claude" /* CLAUDE */, discovered);
+  487 |       this.findLatestInTextFamily(allModels, "text_claude" /* CLAUDE */, textDiscovered);
+  488 |       this.recordDiscoverySuccess("anthropic");
+  489 |     } catch (err) {
+  490 |       this.recordDiscoveryFailure("anthropic");
+  491 |       console.warn(`[ModelVersionManager] Anthropic discovery error: ${err.message}`);
+  492 |     }
+  493 |   }
+  494 |   async discoverGroqModels(discovered, textDiscovered) {
+  495 |     try {
+  496 |       const response = await fetch("https://api.groq.com/openai/v1/models", {
+  497 |         headers: { Authorization: `Bearer ${this.groqApiKey}` },
+  498 |         signal: AbortSignal.timeout(15e3)
+  499 |       });
+  500 |       if (!response.ok) {
+  501 |         this.recordDiscoveryFailure("groq");
+  502 |         console.warn(`[ModelVersionManager] Groq model listing failed: ${response.status}`);
+  503 |         return;
+  504 |       }
+  505 |       const json = await response.json();
+  506 |       const models = (json.data || []).map((m) => m.id);
+  507 |       this.findLatestInFamily(models, "groq_llama" /* GROQ_LLAMA */, discovered);
+  508 |       this.findLatestInTextFamily(models, "text_groq" /* GROQ */, textDiscovered);
+  509 |       this.recordDiscoverySuccess("groq");
+  510 |     } catch (err) {
+  511 |       this.recordDiscoveryFailure("groq");
+  512 |       console.warn(`[ModelVersionManager] Groq discovery error: ${err.message}`);
+  513 |     }
+  514 |   }
+  515 |   /**
+  516 |    * From a list of model IDs, find the highest-versioned one in `family`.
+  517 |    */
+  518 |   findLatestInFamily(modelIds, family, discovered) {
+  519 |     let best = discovered.get(family) || null;
+  520 |     for (const modelId of modelIds) {
+  521 |       const classified = classifyModel(modelId);
+  522 |       if (classified !== family) continue;
+  523 |       const version = parseModelVersion(modelId);
+  524 |       if (!version) continue;
+  525 |       if (!best || compareVersions(version, best.version) > 0) {
+  526 |         best = { modelId, version };
+  527 |       }
+  528 |     }
+  529 |     if (best) {
+  530 |       discovered.set(family, best);
+  531 |     }
+  532 |   }
+  533 |   /**
+  534 |    * From a list of model IDs, find the highest-versioned one in a text `family`.
+  535 |    */
+  536 |   findLatestInTextFamily(modelIds, family, discovered) {
+  537 |     let best = discovered.get(family) || null;
+  538 |     for (const modelId of modelIds) {
+  539 |       const classified = classifyTextModel(modelId);
+  540 |       if (classified !== family) continue;
+  541 |       const version = parseModelVersion(modelId);
+  542 |       if (!version) continue;
+  543 |       if (!best || compareVersions(version, best.version) > 0) {
+  544 |         best = { modelId, version };
+  545 |       }
+  546 |     }
+  547 |     if (best) {
+  548 |       discovered.set(family, best);
+  549 |     }
+  550 |   }
+  551 |   // ─── Upgrade Rules ─────────────────────────────────────────────────
+  552 |   /**
+  553 |    * Apply the tiered upgrade logic for a single model family.
+  554 |    *
+  555 |    * Rules:
+  556 |    *   1. Latest discovered model ALWAYS becomes Tier 2/3 (retry passes).
+  557 |    *   2. Tier 1 is upgraded only when:
+  558 |    *      a. Major version jump (5.x → 6.x):
+  559 |    *         - Tier 1 becomes the PREVIOUS stable latest (last 5.x model)
+  560 |    *         - Tier 2/3 becomes the new major (6.x)
+  561 |    *         - This avoids all tiers having the same untested model.
+  562 |    *      b. 2+ minor versions ahead within same major:
+  563 |    *         - Tier 1 promoted to the previous latest (proven stepping stone)
+  564 |    *
+  565 |    * Previous state is preserved for rollback.
+  566 |    *
+  567 |    * Returns true if any tier was changed.
+  568 |    */
+  569 |   applyUpgradeRules(family, discoveredModelId, discoveredVersion) {
+  570 |     const familyState = this.ensureFamilyState(family);
+  571 |     const prevLatest = familyState.latest;
+  572 |     const prevTier1 = familyState.tier1;
+  573 |     familyState.previousTier1 = familyState.tier1;
+  574 |     familyState.previousLatest = familyState.latest;
+  575 |     familyState.latest = discoveredModelId;
+  576 |     familyState.latestVersion = discoveredVersion;
+  577 |     const tier1Version = familyState.tier1Version;
+  578 |     if (tier1Version) {
+  579 |       const distance = versionDistance(tier1Version, discoveredVersion);
+  580 |       if (discoveredVersion.major > tier1Version.major) {
+  581 |         if (prevLatest && prevLatest !== prevTier1) {
+  582 |           const prevLatestVersion = parseModelVersion(prevLatest);
+  583 |           if (prevLatestVersion && compareVersions(prevLatestVersion, tier1Version) > 0) {
+  584 |             console.log(
+  585 |               `[ModelVersionManager] \u{1F680} MAJOR upgrade for ${family}: Tier1 \u2192 ${prevLatest} (last stable), Tier2/3 \u2192 ${discoveredModelId} (new major)`
+  586 |             );
+  587 |             familyState.tier1 = prevLatest;
+  588 |             familyState.tier1Version = prevLatestVersion;
+  589 |           }
+  590 |         }
+  591 |       } else if (distance >= 2) {
+  592 |         if (prevLatest && prevLatest !== prevTier1) {
+  593 |           const prevLatestVersion = parseModelVersion(prevLatest);
+  594 |           if (prevLatestVersion && compareVersions(prevLatestVersion, tier1Version) > 0) {
+  595 |             console.log(
+  596 |               `[ModelVersionManager] \u2B06\uFE0F Tier 1 promotion for ${family}: ${tier1Version.raw} \u2192 ${prevLatest} (${distance.toFixed(1)} minor versions behind)`
+  597 |             );
+  598 |             familyState.tier1 = prevLatest;
+  599 |             familyState.tier1Version = prevLatestVersion;
+  600 |           }
+  601 |         }
+  602 |       }
+  603 |     }
+  604 |     const changed = familyState.latest !== prevLatest || familyState.tier1 !== prevTier1;
+  605 |     if (!changed) {
+  606 |       familyState.previousTier1 = null;
+  607 |       familyState.previousLatest = null;
+  608 |     } else {
+  609 |       console.log(
+  610 |         `[ModelVersionManager] ${family} tiers: Tier1=${familyState.tier1}, Tier2/3=${familyState.latest}`
+  611 |       );
+  612 |     }
+  613 |     return changed;
+  614 |   }
+  615 |   /**
+  616 |    * Apply the same tiered upgrade logic for text model families.
+  617 |    * Identical rules to vision but uses TextModelFamily and TEXT_BASELINE_MODELS.
+  618 |    */
+  619 |   applyUpgradeRulesForTextFamily(family, discoveredModelId, discoveredVersion) {
+  620 |     const familyState = this.ensureTextFamilyState(family);
+  621 |     const prevLatest = familyState.latest;
+  622 |     const prevTier1 = familyState.tier1;
+  623 |     familyState.previousTier1 = familyState.tier1;
+  624 |     familyState.previousLatest = familyState.latest;
+  625 |     familyState.latest = discoveredModelId;
+  626 |     familyState.latestVersion = discoveredVersion;
+  627 |     const tier1Version = familyState.tier1Version;
+  628 |     if (tier1Version) {
+  629 |       const distance = versionDistance(tier1Version, discoveredVersion);
+  630 |       if (discoveredVersion.major > tier1Version.major) {
+  631 |         if (prevLatest && prevLatest !== prevTier1) {
+  632 |           const prevLatestVersion = parseModelVersion(prevLatest);
+  633 |           if (prevLatestVersion && compareVersions(prevLatestVersion, tier1Version) > 0) {
+  634 |             console.log(
+  635 |               `[ModelVersionManager] \u{1F680} MAJOR text upgrade for ${family}: Tier1 \u2192 ${prevLatest}, Tier2/3 \u2192 ${discoveredModelId}`
+  636 |             );
+  637 |             familyState.tier1 = prevLatest;
+  638 |             familyState.tier1Version = prevLatestVersion;
+  639 |           }
+  640 |         }
+  641 |       } else if (distance >= 2) {
+  642 |         if (prevLatest && prevLatest !== prevTier1) {
+  643 |           const prevLatestVersion = parseModelVersion(prevLatest);
+  644 |           if (prevLatestVersion && compareVersions(prevLatestVersion, tier1Version) > 0) {
+  645 |             console.log(
+  646 |               `[ModelVersionManager] \u2B06\uFE0F Text Tier 1 promotion for ${family}: ${tier1Version.raw} \u2192 ${prevLatest}`
+  647 |             );
+  648 |             familyState.tier1 = prevLatest;
+  649 |             familyState.tier1Version = prevLatestVersion;
+  650 |           }
+  651 |         }
+  652 |       }
+  653 |     }
+  654 |     const changed = familyState.latest !== prevLatest || familyState.tier1 !== prevTier1;
+  655 |     if (!changed) {
+  656 |       familyState.previousTier1 = null;
+  657 |       familyState.previousLatest = null;
+  658 |     } else {
+  659 |       console.log(
+  660 |         `[ModelVersionManager] ${family} text tiers: Tier1=${familyState.tier1}, Tier2/3=${familyState.latest}`
+  661 |       );
+  662 |     }
+  663 |     return changed;
+  664 |   }
+  665 |   // ─── Background Scheduler ──────────────────────────────────────────
+  666 |   startBackgroundScheduler() {
+  667 |     if (this.discoveryTimer) return;
+  668 |     this.discoveryTimer = setInterval(async () => {
+  669 |       console.log("[ModelVersionManager] \u23F0 Scheduled model discovery triggered");
+  670 |       try {
+  671 |         await this.runDiscoveryAndUpgrade();
+  672 |       } catch (err) {
+  673 |         console.error("[ModelVersionManager] Scheduled discovery failed:", err.message);
+  674 |       }
+  675 |     }, DISCOVERY_INTERVAL_MS);
+  676 |     if (this.discoveryTimer && typeof this.discoveryTimer === "object" && "unref" in this.discoveryTimer) {
+  677 |       this.discoveryTimer.unref();
+  678 |     }
+  679 |     console.log("[ModelVersionManager] \u{1F4C5} Background scheduler started (every ~14 days)");
+  680 |   }
+  681 |   stopScheduler() {
+  682 |     if (this.discoveryTimer) {
+  683 |       clearInterval(this.discoveryTimer);
+  684 |       this.discoveryTimer = null;
+  685 |       console.log("[ModelVersionManager] Background scheduler stopped");
+  686 |     }
+  687 |   }
+  688 |   // ─── State Persistence ─────────────────────────────────────────────
+  689 |   loadState() {
+  690 |     try {
+  691 |       if (import_fs.default.existsSync(this.persistPath)) {
+  692 |         const raw = import_fs.default.readFileSync(this.persistPath, "utf-8");
+  693 |         const parsed = JSON.parse(raw);
+  694 |         if (parsed.schemaVersion === SCHEMA_VERSION) {
+  695 |           console.log("[ModelVersionManager] Loaded persisted state from disk");
+  696 |           this.reconcileBaselines(parsed);
+  697 |           return parsed;
+  698 |         }
+  699 |         if (parsed.schemaVersion === 3) {
+  700 |           console.log("[ModelVersionManager] Migrating v3 \u2192 v4 state (reconciling stale baselines)");
+  701 |           this.reconcileBaselines(parsed);
+  702 |           parsed.schemaVersion = SCHEMA_VERSION;
+  703 |           return parsed;
+  704 |         }
+  705 |         if (parsed.schemaVersion === 1) {
+  706 |           console.log("[ModelVersionManager] Migrating v1 \u2192 v3 state");
+  707 |           const migrated = this.createDefaultState();
+  708 |           for (const [family, state] of Object.entries(parsed.families || {})) {
+  709 |             if (migrated.families[family]) {
+  710 |               migrated.families[family].tier1 = state.tier1 || migrated.families[family].tier1;
+  711 |               migrated.families[family].latest = state.latest || migrated.families[family].latest;
+  712 |               migrated.families[family].tier1Version = parseModelVersion(migrated.families[family].tier1);
+  713 |               migrated.families[family].latestVersion = parseModelVersion(migrated.families[family].latest);
+  714 |             }
+  715 |           }
+  716 |           migrated.lastDiscoveryTimestamp = parsed.lastDiscoveryTimestamp || 0;
+  717 |           return migrated;
+  718 |         }
+  719 |         if (parsed.schemaVersion === 2) {
+  720 |           console.log("[ModelVersionManager] Migrating v2 \u2192 v3 state (adding text families)");
+  721 |           for (const txtFamily of Object.values(TextModelFamily)) {
+  722 |             if (!parsed.families[txtFamily]) {
+  723 |               const baseline = TEXT_BASELINE_MODELS[txtFamily];
+  724 |               const version = parseModelVersion(baseline);
+  725 |               parsed.families[txtFamily] = {
+  726 |                 baseline,
+  727 |                 tier1: baseline,
+  728 |                 latest: baseline,
+  729 |                 latestVersion: version,
+  730 |                 tier1Version: version,
+  731 |                 previousTier1: null,
+  732 |                 previousLatest: null
+  733 |               };
+  734 |             }
+  735 |           }
+  736 |           parsed.schemaVersion = SCHEMA_VERSION;
+  737 |           return parsed;
+  738 |         }
+  739 |         console.warn("[ModelVersionManager] Unrecognized schema version, reinitializing");
+  740 |       }
+  741 |     } catch (err) {
+  742 |       console.warn(`[ModelVersionManager] Failed to load state: ${err.message}`);
+  743 |     }
+  744 |     return this.createDefaultState();
+  745 |   }
+  746 |   /**
+  747 |    * Reset any family whose persisted baseline diverges from the current
+  748 |    * hardcoded baseline. This handles the case where a dev bumps a baseline
+  749 |    * in code (e.g. retired Gemini 1.5 → Gemini 3.1) — without this, loaders
+  750 |    * would keep promoting the stale baseline as Tier 1 indefinitely.
+  751 |    *
+  752 |    * Also resets families whose tier1 is older than the current baseline
+  753 |    * (defensive — catches any other source of drift).
+  754 |    */
+  755 |   reconcileBaselines(state) {
+  756 |     const expected = {
+  757 |       ...BASELINE_MODELS,
+  758 |       ...TEXT_BASELINE_MODELS
+  759 |     };
+  760 |     for (const [family, currentBaseline] of Object.entries(expected)) {
+  761 |       const entry = state.families[family];
+  762 |       if (!entry) continue;
+  763 |       const baselineVersion = parseModelVersion(currentBaseline);
+  764 |       const baselineMismatch = entry.baseline !== currentBaseline;
+  765 |       const tier1OlderThanBaseline = baselineVersion && entry.tier1Version && compareVersions(entry.tier1Version, baselineVersion) < 0;
+  766 |       if (baselineMismatch || tier1OlderThanBaseline) {
+  767 |         console.log(
+  768 |           `[ModelVersionManager] \u{1F504} Reconciling stale family "${family}": baseline ${entry.baseline} \u2192 ${currentBaseline}, tier1 ${entry.tier1} \u2192 ${currentBaseline}`
+  769 |         );
+  770 |         entry.baseline = currentBaseline;
+  771 |         entry.tier1 = currentBaseline;
+  772 |         entry.tier1Version = baselineVersion;
+  773 |         entry.previousTier1 = null;
+  774 |         const latestStillValid = baselineVersion && entry.latestVersion && compareVersions(entry.latestVersion, baselineVersion) >= 0;
+  775 |         if (!latestStillValid) {
+  776 |           entry.latest = currentBaseline;
+  777 |           entry.latestVersion = baselineVersion;
+  778 |         }
+  779 |         entry.previousLatest = null;
+  780 |       }
+  781 |     }
+  782 |   }
+  783 |   persistState() {
+  784 |     if (!this.persistPath) return;
+  785 |     try {
+  786 |       const dir = import_path.default.dirname(this.persistPath);
+  787 |       if (!import_fs.default.existsSync(dir)) {
+  788 |         import_fs.default.mkdirSync(dir, { recursive: true });
+  789 |       }
+  790 |       const tmpPath = this.persistPath + ".tmp";
+  791 |       import_fs.default.writeFileSync(tmpPath, JSON.stringify(this.state, null, 2), "utf-8");
+  792 |       import_fs.default.renameSync(tmpPath, this.persistPath);
+  793 |     } catch (e) {
+  794 |       console.error("[ModelVersionManager] Failed to save state to disk", e);
+  795 |     }
+  796 |   }
+  797 |   createDefaultState() {
+  798 |     const families = {};
+  799 |     for (const family of Object.values(ModelFamily)) {
+  800 |       const baseline = BASELINE_MODELS[family];
+  801 |       const version = parseModelVersion(baseline);
+  802 |       families[family] = {
+  803 |         baseline,
+  804 |         tier1: baseline,
+  805 |         latest: baseline,
+  806 |         latestVersion: version,
+  807 |         tier1Version: version,
+  808 |         previousTier1: null,
+  809 |         previousLatest: null
+  810 |       };
+  811 |     }
+  812 |     for (const family of Object.values(TextModelFamily)) {
+  813 |       const baseline = TEXT_BASELINE_MODELS[family];
+  814 |       const version = parseModelVersion(baseline);
+  815 |       families[family] = {
+  816 |         baseline,
+  817 |         tier1: baseline,
+  818 |         latest: baseline,
+  819 |         latestVersion: version,
+  820 |         tier1Version: version,
+  821 |         previousTier1: null,
+  822 |         previousLatest: null
+  823 |       };
+  824 |     }
+  825 |     return {
+  826 |       families,
+  827 |       lastDiscoveryTimestamp: 0,
+  828 |       discoveryFailureCounts: {},
+  829 |       schemaVersion: SCHEMA_VERSION
+  830 |     };
+  831 |   }
+  832 |   ensureFamilyState(family) {
+  833 |     if (!this.state.families[family]) {
+  834 |       const baseline = BASELINE_MODELS[family];
+  835 |       const version = parseModelVersion(baseline);
+  836 |       this.state.families[family] = {
+  837 |         baseline,
+  838 |         tier1: baseline,
+  839 |         latest: baseline,
+  840 |         latestVersion: version,
+  841 |         tier1Version: version,
+  842 |         previousTier1: null,
+  843 |         previousLatest: null
+  844 |       };
+  845 |     }
+  846 |     return this.state.families[family];
+  847 |   }
+  848 |   ensureTextFamilyState(family) {
+  849 |     if (!this.state.families[family]) {
+  850 |       const baseline = TEXT_BASELINE_MODELS[family];
+  851 |       const version = parseModelVersion(baseline);
+  852 |       this.state.families[family] = {
+  853 |         baseline,
+  854 |         tier1: baseline,
+  855 |         latest: baseline,
+  856 |         latestVersion: version,
+  857 |         tier1Version: version,
+  858 |         previousTier1: null,
+  859 |         previousLatest: null
+  860 |       };
+  861 |     }
+  862 |     return this.state.families[family];
+  863 |   }
+  864 |   // ─── Debug / Diagnostics ───────────────────────────────────────────
+  865 |   /**
+  866 |    * Return a human-readable summary of current model tiers.
+  867 |    */
+  868 |   getSummary() {
+  869 |     const lines = ["[ModelVersionManager] Current Model Tiers:"];
+  870 |     lines.push("  --- Vision ---");
+  871 |     for (const family of VISION_PROVIDER_ORDER) {
+  872 |       const tiers = this.getTieredModels(family);
+  873 |       lines.push(`  ${family}: T1=${tiers.tier1} | T2/T3=${tiers.tier2}`);
+  874 |     }
+  875 |     lines.push("  --- Text ---");
+  876 |     for (const family of TEXT_PROVIDER_ORDER) {
+  877 |       const tiers = this.getTextTieredModels(family);
+  878 |       lines.push(`  ${family}: T1=${tiers.tier1} | T2/T3=${tiers.tier2}`);
+  879 |     }
+  880 |     const allFamilyKeys = [
+  881 |       ...VISION_PROVIDER_ORDER.map((f) => f),
+  882 |       ...TEXT_PROVIDER_ORDER.map((f) => f)
+  883 |     ];
+  884 |     const rollbackAvailable = allFamilyKeys.filter((f) => {
+  885 |       const s = this.state.families[f];
+  886 |       return s && (s.previousTier1 || s.previousLatest);
+  887 |     });
+  888 |     if (rollbackAvailable.length > 0) {
+  889 |       lines.push(`  Rollback available for: ${rollbackAvailable.join(", ")}`);
+  890 |     }
+  891 |     lines.push(`  Last discovery: ${this.state.lastDiscoveryTimestamp ? new Date(this.state.lastDiscoveryTimestamp).toISOString() : "never"}`);
+  892 |     lines.push(`  Discovery interval: 14 days`);
+  893 |     return lines.join("\n");
+  894 |   }
+  895 | };
+  896 | // Annotate the CommonJS export names for ESM import in node:
+  897 | 0 && (module.exports = {
+  898 |   ModelFamily,
+  899 |   ModelVersionManager,
+  900 |   TEXT_PROVIDER_ORDER,
+  901 |   TextModelFamily,
+  902 |   VISION_PROVIDER_ORDER,
+  903 |   classifyModel,
+  904 |   classifyTextModel,
+  905 |   compareVersions,
+  906 |   parseModelVersion,
+  907 |   versionDistance
+  908 | });
+  909 | //# sourceMappingURL=ModelVersionManager.js.map
+

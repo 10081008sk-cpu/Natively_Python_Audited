@@ -1,0 +1,1730 @@
+===== FILE: electron/audio/LocalWhisperSTT.ts | total lines: 707 =====
+    1 | /**
+    2 |  * LocalWhisperSTT — local Whisper / Distil-Whisper / Moonshine STT provider.
+    3 |  *
+    4 |  * Dual-channel architecture: Natively captures Mic and System Audio as two
+    5 |  * completely separate native streams. createSTTProvider() instantiates this
+    6 |  * class TWICE — once per channel. No diarization model is needed; speaker
+    7 |  * attribution is free from the hardware.
+    8 |  *
+    9 |  * STREAMING DESIGN (closes the latency gap with cloud STT):
+   10 |  *
+   11 |  *   Cloud STT providers (Deepgram/Soniox/ElevenLabs) emit *interim*
+   12 |  *   transcripts every 100–300ms while the user is still speaking. Whisper
+   13 |  *   wasn't designed for streaming — we approximate it with a per-model
+   14 |  *   profile (see resolveStreamingProfile):
+   15 |  *
+   16 |  *   Whisper / Distil-Whisper path (slow, batch-architected models):
+   17 |  *     - Tick every 1500ms while a segment is open (after 800ms of audio)
+   18 |  *     - Apply LocalAgreement-2: only commit text where two overlapping
+   19 |  *       inferences agree (longest common prefix). Stabilizes flicker.
+   20 |  *     - First interim emit ~1.5–2.5s after speech starts.
+   21 |  *
+   22 |  *   Moonshine path (streaming-native, deterministic, ~100ms inference):
+   23 |  *     - Tick every 750ms after just 400ms of audio
+   24 |  *     - Skip LA-2 — the model's output is already stable; emit each
+   25 |  *       cleaned partial directly.
+   26 |  *     - First interim emit ~400–600ms after speech starts.
+   27 |  *
+   28 |  *   When VAD closes the segment (or hits MAX_SEGMENT_MS for a soft commit):
+   29 |  *     - Run a final pass on the full segment
+   30 |  *     - Emit { isFinal: true, confidence: 0.9 }
+   31 |  *     - Reset session state for the next segment
+   32 |  */
+   33 | 
+   34 | import { EventEmitter } from 'events';
+   35 | import { Worker } from 'worker_threads';
+   36 | import path from 'path';
+   37 | import { resampleToF32 } from './whisper/audioResampler';
+   38 | import { VadProcessor } from './whisper/vadProcessor';
+   39 | import { filterHallucination } from './whisper/hallucinationFilter';
+   40 | import { configureTransformersCache } from './whisper/modelManager';
+   41 | import { modelPreloader } from './whisper/modelPreloader';
+   42 | import { buildWorkerInitMessage } from './whisper/inferenceConfig';
+   43 | import type { WorkerOutMessage } from './whisper/types';
+   44 | 
+   45 | export class LocalWhisperSTT extends EventEmitter {
+   46 |     private readonly modelId: string;
+   47 |     private inputSampleRate = 48000;
+   48 |     private language = 'auto';
+   49 |     // Optional context-biasing prompt sent out-of-band to the worker via
+   50 |     // `setPrompt` messages. The worker tokenizes once and reuses the IDs
+   51 |     // for every transcribe (see whisperWorker.ts updatePromptCache). 224
+   52 |     // Whisper-decoder tokens cap is enforced worker-side. No-op for Moonshine.
+   53 |     private contextPrompt = '';
+   54 |     private contextPromptSentToWorker = '';
+   55 |     // Char-length cap to prevent enormous strings from being copied through
+   56 |     // worker IPC. ~8KB is well above 224 Whisper tokens (~3-4 chars/token).
+   57 |     private static readonly PROMPT_MAX_CHARS = 8000;
+   58 | 
+   59 |     // ── Latency telemetry ──────────────────────────────────────────────
+   60 |     // Perceived latency tracking. Two metrics:
+   61 |     //   firstPartial = ms from VAD opening a segment → first agreed/committed
+   62 |     //                  prefix emit (LocalAgreement-2 needs two streaming ticks
+   63 |     //                  to converge, so this is NOT "first inference time").
+   64 |     //   final        = ms from VAD opening a segment → final transcript emit.
+   65 |     // Boundary detection uses VadProcessor.currentSegmentId() (monotonic
+   66 |     // counter) instead of boolean edges on isInSpeech() — boolean edges miss
+   67 |     // open+close-in-one-push and close+open-in-one-push patterns.
+   68 |     private trackedSegmentId = 0;
+   69 |     private segmentOpenedAt = 0;
+   70 |     private firstPartialEmittedForSegment = 0;
+   71 |     private firstPartialLatencies: number[] = [];
+   72 |     private finalLatencies: number[] = [];
+   73 |     private static readonly LATENCY_WINDOW = 100;
+   74 |     private static readonly LATENCY_LOG_EVERY = 20;
+   75 |     // Sanity clamp: any latency outside this range is treated as a tracking
+   76 |     // bug (e.g. clock issue, missed segment id) and discarded so it can't
+   77 |     // pollute p95/p99.
+   78 |     private static readonly LATENCY_MAX_MS = 60_000;
+   79 |     private latencyLogCounter = 0;
+   80 |     // Optional channel label ('mic' / 'system') — disambiguates log lines
+   81 |     // when both LocalWhisperSTT instances run the same model.
+   82 |     private channelLabel = '';
+   83 |     private worker: Worker | null = null;
+   84 |     private vad: VadProcessor | null = null;
+   85 |     private isActive = false;
+   86 |     private taskCounter = 0;
+   87 |     private workerReady = false;
+   88 |     private isDrainingFinals = false;
+   89 |     private drainingFinalsInFlight = 0;
+   90 |     // Pending audio waiting for the worker to become ready. Always finals —
+   91 |     // streaming partials are never queued (they're best-effort and only fire
+   92 |     // while a segment is open AND the worker is ready).
+   93 |     private pendingAudio: Float32Array[] = [];
+   94 | 
+   95 |     // Gap-flush: ensures a segment closes even if Rust SilenceSuppressor
+   96 |     // stops sending audio before VAD's hangover completes.
+   97 |     private gapFlushTimer: ReturnType<typeof setTimeout> | null = null;
+   98 |     private static readonly GAP_FLUSH_MS = 400;
+   99 |     // 5s grace timer for the previous worker to finish in-flight transcribes
+  100 |     // before we terminate it. Tracked so rapid stop/start cycles or app quit
+  101 |     // don't pin the event loop with stale termination timers.
+  102 |     private workerTerminateTimer: ReturnType<typeof setTimeout> | null = null;
+  103 | 
+  104 |     // Streaming inference loop state.
+  105 |     // Self-chaining setTimeout (not setInterval) so the delay can adapt at
+  106 |     // each tick — the worker can be slower than STREAMING_INTERVAL_MS for
+  107 |     // larger models (whisper-medium ~3-5s, whisper-large ~5-10s); piling up
+  108 |     // ticks against an in-flight inference just churns the JS event loop.
+  109 |     private streamingTimer: ReturnType<typeof setTimeout> | null = null;
+  110 |     // Tuned per model family at construction time (see resolveStreamingProfile).
+  111 |     private readonly streamingIntervalBaseMs: number;
+  112 |     private readonly streamingMinAudioMs: number;
+  113 |     private readonly skipAgreement: boolean;
+  114 |     private static readonly STREAMING_INTERVAL_MAX_MS = 12000;
+  115 |     private static readonly MAX_SEGMENT_MS = 14000;       // soft-commit before VAD's 15s hard-flush
+  116 |     // Backoff: count consecutive ticks where we couldn't dispatch (worker
+  117 |     // busy or no open segment with enough audio). After 3 in a row, double
+  118 |     // the next delay; reset to base on a successful dispatch.
+  119 |     private streamingStallCount = 0;
+  120 |     private streamingNextDelayMs = 0; // set in constructor from streamingIntervalBaseMs
+  121 | 
+  122 |     // LocalAgreement-2 state. We hold the last partial transcript, and when
+  123 |     // the next partial arrives we emit the longest common prefix as the
+  124 |     // "stable" interim. The lastEmittedText is what we've already shown.
+  125 |     private lastPartialText = '';
+  126 |     private lastEmittedText = '';
+  127 |     private streamingTaskInFlight = false;
+  128 |     private streamingTaskId: string | null = null;
+  129 | 
+  130 |     constructor(modelId: string) {
+  131 |         super();
+  132 |         this.modelId = modelId;
+  133 |         configureTransformersCache();
+  134 |         // Set custom environment for local Whisper models supporting both Dev and Packaged modes
+  135 |         (new Function('return import("@huggingface/transformers")')() as Promise<any>).then(({ env }) => {
+  136 |           const { app } = require('electron');
+  137 |           const path = require('path');
+  138 |           
+  139 |           env.allowRemoteModels = false; // Block internet downloads completely
+  140 |           env.allowLocalModels = true;   // Force local file reading
+  141 |           
+  142 |           // 🌟 PERFECT SYNC PATH TRACKER
+  143 |           env.localModelPath = app.isPackaged
+  144 |             ? path.join(process.resourcesPath, 'assets', 'models')
+  145 |             : path.join(__dirname, '..', '..', 'resources', 'models');
+  146 |           
+  147 |           console.log(`[Whisper Environment] Offline Model Directory mapped to: ${env.localModelPath}`);
+  148 |         }).catch(() => {});
+  149 |         const settings = require('../services/SettingsManager').SettingsManager.getInstance();
+  150 |         const sttLanguage = settings.get('sttLanguage') || settings.get('audio.sttLanguage') || 'auto';
+  151 |         this.language = sttLanguage;
+  152 |         console.log(`[LocalWhisperSTT] Language set to: ${this.language}`);
+  153 |         
+  154 |         // Tune the streaming loop for this specific model's characteristics.
+  155 |         // Moonshine: ~100ms inference, deterministic single-pass output, no
+  156 |         // 30s padding. We can poll faster, dispatch on shorter audio, and
+  157 |         // skip LocalAgreement-2's two-pass stability check (which adds an
+  158 |         // entire tick of latency).
+  159 |         // Whisper / Distil-Whisper: ~500ms-5s inference, conservative
+  160 |         // params, LA-2 needed for stability.
+  161 |         const profile = LocalWhisperSTT.resolveStreamingProfile(modelId);
+  162 |         this.streamingIntervalBaseMs = profile.intervalMs;
+  163 |         this.streamingMinAudioMs = profile.minAudioMs;
+  164 |         this.skipAgreement = profile.skipAgreement;
+  165 |         this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  166 |         console.log(`[LocalWhisperSTT] streaming profile for ${modelId}: interval=${profile.intervalMs}ms minAudio=${profile.minAudioMs}ms skipAgreement=${profile.skipAgreement}`);
+  167 |     }
+  168 | 
+  169 |     /**
+  170 |      * Per-model streaming-loop profile. Faster, more aggressive parameters
+  171 |      * for streaming-class models (Moonshine) — they finish each pass in
+  172 |      * <200ms and produce stable output, so we can poll often and emit
+  173 |      * partials directly without LocalAgreement-2's two-pass confirmation.
+  174 |      */
+  175 |     private static resolveStreamingProfile(modelId: string): { intervalMs: number; minAudioMs: number; skipAgreement: boolean } {
+  176 |         // Loose match — covers `onnx-community/moonshine-*`, `usefulsensors/
+  177 |         // moonshine-*`, and any future fork that keeps "moonshine" in the
+  178 |         // path. Falls back to Whisper-safe defaults on no match.
+  179 |         // TODO: validate the 750/400 numbers against measured first-partial
+  180 |         // p50 once a Moonshine model is downloaded; expect <600ms.
+  181 |         if (modelId.toLowerCase().includes('moonshine')) {
+  182 |             return { intervalMs: 750, minAudioMs: 400, skipAgreement: true };
+  183 |         }
+  184 |         return { intervalMs: 1500, minAudioMs: 800, skipAgreement: false };
+  185 |     }
+  186 | 
+  187 |     setSampleRate(rate: number): void { this.inputSampleRate = rate; }
+  188 |     setAudioChannelCount(_count: number): void {}
+  189 |     setRecognitionLanguage(key: string): void { this.language = key || 'auto'; }
+  190 |     setCredentials(_credPath: string): void {}
+  191 | 
+  192 |     /**
+  193 |      * Optional human-readable channel label (e.g. 'mic', 'system') for log
+  194 |      * disambiguation when both LocalWhisperSTT instances use the same model.
+  195 |      */
+  196 |     setChannel(label: string): void { this.channelLabel = (label ?? '').trim(); }
+  197 | 
+  198 |     /**
+  199 |      * Set a context-biasing prompt (proper nouns, jargon, attendee names).
+  200 |      * Pushed to the worker out-of-band only when the value actually changes.
+  201 |      * Empty string disables biasing. Worker truncates to 224 Whisper tokens
+  202 |      * (front of string preserved) and skips entirely for Moonshine. Safe to
+  203 |      * call mid-stream — the worker applies the new prompt to subsequent
+  204 |      * transcribes only; the in-flight one continues with the previous cache.
+  205 |      */
+  206 |     setContext(prompt: string): void {
+  207 |         let trimmed = (prompt ?? '').trim();
+  208 |         if (trimmed.length > LocalWhisperSTT.PROMPT_MAX_CHARS) {
+  209 |             trimmed = trimmed.slice(0, LocalWhisperSTT.PROMPT_MAX_CHARS);
+  210 |         }
+  211 |         this.contextPrompt = trimmed;
+  212 |         this.maybePushPromptToWorker();
+  213 |     }
+  214 | 
+  215 |     private maybePushPromptToWorker(): void {
+  216 |         if (!this.worker || !this.workerReady) return; // pushed in flushPending after ready
+  217 |         if (this.contextPrompt === this.contextPromptSentToWorker) return;
+  218 |         this.worker.postMessage({ type: 'setPrompt', prompt: this.contextPrompt });
+  219 |         this.contextPromptSentToWorker = this.contextPrompt;
+  220 |     }
+  221 | 
+  222 |     start(): void {
+  223 |         if (this.isActive) return;
+  224 |         this.isDrainingFinals = false;
+  225 |         this.drainingFinalsInFlight = 0;
+  226 |         this.isActive = true;
+  227 |         this.vad = new VadProcessor();
+  228 |         this.spawnWorker();
+  229 |         this.startStreamingLoop();
+  230 |     }
+  231 | 
+  232 |     stop(): void {
+  233 |         if (!this.isActive) return;
+  234 |         this.isActive = false;
+  235 | 
+  236 |         this.stopStreamingLoop();
+  237 |         if (this.gapFlushTimer) {
+  238 |             clearTimeout(this.gapFlushTimer);
+  239 |             this.gapFlushTimer = null;
+  240 |         }
+  241 | 
+  242 |         if (this.vad) {
+  243 |             const segs = this.vad.flush();
+  244 |             this.vad = null;
+  245 |             this.isDrainingFinals = true;
+  246 |             segs.forEach(s => this.dispatchFinal(s.samples));
+  247 |         }
+  248 | 
+  249 |         this.resetAgreementState();
+  250 | 
+  251 |         // Print one final latency summary for the just-ended session, then
+  252 |         // reset windows so the next start() starts with a clean slate.
+  253 |         if (this.firstPartialLatencies.length > 0 || this.finalLatencies.length > 0) {
+  254 |             this.logLatencySummary();
+  255 |         }
+  256 |         this.firstPartialLatencies = [];
+  257 |         this.finalLatencies = [];
+  258 |         this.segmentOpenedAt = 0;
+  259 |         this.firstPartialEmittedForSegment = 0;
+  260 |         this.trackedSegmentId = 0;
+  261 |         this.latencyLogCounter = 0;
+  262 | 
+  263 |         const w = this.worker;
+  264 |         if (w) {
+  265 |             const shouldKeepWorkerForFinals = this.isDrainingFinals && (this.pendingAudio.length > 0 || this.drainingFinalsInFlight > 0);
+  266 |             if (shouldKeepWorkerForFinals) return;
+  267 |             this.beginWorkerTermination(w);
+  268 |         }
+  269 |     }
+  270 | 
+  271 |     write(chunk: Buffer): void {
+  272 |         if (!this.isActive || !this.vad) return;
+  273 |         const f32 = resampleToF32(chunk, this.inputSampleRate);
+  274 |         const segs = this.vad.push(f32);
+  275 |         segs.forEach(s => this.dispatchFinal(s.samples));
+  276 | 
+  277 |         // Soft-commit: if a segment has grown past MAX_SEGMENT_MS, force a
+  278 |         // final pass and start a new (tail-keep) segment. The softCommit
+  279 |         // bumps the segment id, so the boundary check below picks it up.
+  280 |         const open = this.vad.peekOpenSegment();
+  281 |         if (open && open.durationMs >= LocalWhisperSTT.MAX_SEGMENT_MS) {
+  282 |             const committed = this.vad.softCommit();
+  283 |             if (committed) this.dispatchFinal(committed.samples);
+  284 |         }
+  285 | 
+  286 |         // Telemetry: re-stamp segmentOpenedAt whenever the open VAD segment
+  287 |         // is a different one than we last tracked. ID-based detection
+  288 |         // correctly handles open+close-in-one-push (two new segments seen
+  289 |         // within a single write) and close+open-in-one-push (id rises but
+  290 |         // isInSpeech stays true).
+  291 |         if (this.vad.isInSpeech()) {
+  292 |             const id = this.vad.currentSegmentId();
+  293 |             if (id !== this.trackedSegmentId) {
+  294 |                 this.trackedSegmentId = id;
+  295 |                 this.segmentOpenedAt = performance.now();
+  296 |                 this.firstPartialEmittedForSegment = 0;
+  297 |             }
+  298 |         }
+  299 | 
+  300 |         // Reset gap-flush timer.
+  301 |         if (this.gapFlushTimer) clearTimeout(this.gapFlushTimer);
+  302 |         this.gapFlushTimer = setTimeout(() => {
+  303 |             this.gapFlushTimer = null;
+  304 |             if (this.isActive && this.vad) {
+  305 |                 const pending = this.vad.flush();
+  306 |                 pending.forEach(s => this.dispatchFinal(s.samples));
+  307 |             }
+  308 |         }, LocalWhisperSTT.GAP_FLUSH_MS);
+  309 |     }
+  310 | 
+  311 |     finalize(): void {
+  312 |         if (!this.isActive || !this.vad) return;
+  313 |         const segs = this.vad.flush();
+  314 |         segs.forEach(s => this.dispatchFinal(s.samples));
+  315 |     }
+  316 | 
+  317 |     /* ──────────────── Streaming inference loop ──────────────── */
+  318 | 
+  319 |     private startStreamingLoop(): void {
+  320 |         if (this.streamingTimer) return;
+  321 |         this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  322 |         this.streamingStallCount = 0;
+  323 |         this.scheduleNextStreamingTick();
+  324 |     }
+  325 | 
+  326 |     private scheduleNextStreamingTick(): void {
+  327 |         if (!this.isActive) return;
+  328 |         this.streamingTimer = setTimeout(() => {
+  329 |             this.streamingTimer = null;
+  330 |             // Wrap tick in try/catch — a throw here (worker disposed mid-post,
+  331 |             // VAD nulled, etc.) would otherwise leave the chain unscheduled
+  332 |             // and silently kill all partials for the rest of the session.
+  333 |             try {
+  334 |                 this.streamingTick();
+  335 |             } catch (e) {
+  336 |                 console.warn('[LocalWhisperSTT] streamingTick threw, continuing loop:', e);
+  337 |                 // Treat as a stall so the backoff timer kicks in if the
+  338 |                 // throw is persistent (e.g. recurring postMessage error).
+  339 |                 this.recordStreamingStall();
+  340 |             }
+  341 |             this.scheduleNextStreamingTick();
+  342 |         }, this.streamingNextDelayMs);
+  343 |     }
+  344 | 
+  345 |     private stopStreamingLoop(): void {
+  346 |         if (this.streamingTimer) {
+  347 |             clearTimeout(this.streamingTimer);
+  348 |             this.streamingTimer = null;
+  349 |         }
+  350 |         this.streamingTaskInFlight = false;
+  351 |         this.streamingTaskId = null;
+  352 |         this.streamingStallCount = 0;
+  353 |         this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  354 |     }
+  355 | 
+  356 |     private streamingTick(): void {
+  357 |         if (!this.isActive || !this.vad || !this.workerReady || !this.worker) {
+  358 |             this.recordStreamingStall();
+  359 |             return;
+  360 |         }
+  361 |         // Cheap early-return: skip the peekOpenSegment allocation when the
+  362 |         // VAD isn't currently in a speech segment.
+  363 |         if (!this.vad.isInSpeech()) { this.recordStreamingStall(); return; }
+  364 |         // Don't stack streaming requests — wait for the previous one to finish.
+  365 |         if (this.streamingTaskInFlight) { this.recordStreamingStall(); return; }
+  366 | 
+  367 |         const open = this.vad.peekOpenSegment();
+  368 |         if (!open || open.durationMs < this.streamingMinAudioMs) {
+  369 |             this.recordStreamingStall();
+  370 |             return;
+  371 |         }
+  372 | 
+  373 |         // Successful dispatch — reset backoff to base interval.
+  374 |         this.streamingStallCount = 0;
+  375 |         this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  376 | 
+  377 |         this.streamingTaskInFlight = true;
+  378 |         const taskId = `s${++this.taskCounter}`;
+  379 |         this.streamingTaskId = taskId;
+  380 |         const copy = open.samples.slice();
+  381 |         this.worker.postMessage(
+  382 |             { type: 'transcribe', taskId, audio: copy, language: this.language === 'auto' ? null : this.language, streaming: true },
+  383 |             [copy.buffer]
+  384 |         );
+  385 |     }
+  386 | 
+  387 |     private recordStreamingStall(): void {
+  388 |         this.streamingStallCount++;
+  389 |         // After 3 consecutive stalls, exponentially back off so we stop
+  390 |         // spinning while the worker is processing a slow model. Reset only
+  391 |         // happens on a real dispatch.
+  392 |         if (this.streamingStallCount >= 3) {
+  393 |             this.streamingNextDelayMs = Math.min(
+  394 |                 LocalWhisperSTT.STREAMING_INTERVAL_MAX_MS,
+  395 |                 this.streamingNextDelayMs * 2
+  396 |             );
+  397 |         }
+  398 |     }
+  399 | 
+  400 |     /**
+  401 |      * LocalAgreement-2: commit the longest common prefix between the previous
+  402 |      * partial and this one. The first partial of a segment seeds the
+  403 |      * baseline (no emit — agreement requires two passes). Subsequent passes
+  404 |      * emit only the *new* committed text as an interim transcript.
+  405 |      */
+  406 |     private handleStreamingPartial(text: string): void {
+  407 |         this.streamingTaskInFlight = false;
+  408 |         // Worker just became free → recover from any backoff state so the
+  409 |         // next dispatch fires at the base interval instead of waiting out
+  410 |         // the doubled delay scheduled while the worker was busy.
+  411 |         this.streamingStallCount = 0;
+  412 |         this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  413 | 
+  414 |         const cleaned = filterHallucination(text);
+  415 |         if (!cleaned) return;
+  416 | 
+  417 |         // Streaming-class models (Moonshine) produce stable, deterministic
+  418 |         // output — emit each partial directly. Skipping LA-2's two-pass
+  419 |         // confirmation cuts an entire tick of latency (~750ms) off the
+  420 |         // first-text time. The trade-off is occasional flicker on the last
+  421 |         // word as the model refines, but partial transcripts already carry
+  422 |         // confidence=0.7 to signal "may change" to consumers.
+  423 |         if (this.skipAgreement) {
+  424 |             // Skip duplicate emits when the model produces identical text
+  425 |             // for consecutive ticks (stable utterance, no new audio).
+  426 |             if (cleaned !== this.lastEmittedText) {
+  427 |                 this.lastEmittedText = cleaned;
+  428 |                 this.recordFirstPartialLatencyOnce();
+  429 |                 this.emit('transcript', {
+  430 |                         text: cleaned.trim(),
+  431 |                         speaker: this.channelLabel === 'mic' ? 'user' : 'interviewer',
+  432 |                         isFinal: false,
+  433 |                         final: false,
+  434 |                         confidence: 0.7,
+  435 |                     });
+  436 |             }
+  437 |             return;
+  438 |         }
+  439 | 
+  440 |         // LocalAgreement-2 path (Whisper / Distil-Whisper): need two
+  441 |         // overlapping passes to converge on a stable committed prefix.
+  442 |         if (this.lastPartialText === '') {
+  443 |             this.lastPartialText = cleaned;
+  444 |             return;
+  445 |         }
+  446 | 
+  447 |         const agreed = this.longestCommonPrefix(this.lastPartialText, cleaned);
+  448 |         this.lastPartialText = cleaned;
+  449 | 
+  450 |         if (agreed.length > this.lastEmittedText.length) {
+  451 |             this.lastEmittedText = agreed;
+  452 |             this.recordFirstPartialLatencyOnce();
+  453 |             this.emit('transcript', {
+  454 |                 text: this.lastEmittedText.trim(),
+  455 |                 speaker: this.channelLabel === 'mic' ? 'user' : 'interviewer',
+  456 |                 isFinal: false,
+  457 |                 confidence: 0.7,
+  458 |             });
+  459 |         }
+  460 |     }
+  461 | 
+  462 |     private recordFirstPartialLatencyOnce(): void {
+  463 |         if (this.segmentOpenedAt > 0 && this.firstPartialEmittedForSegment !== this.trackedSegmentId) {
+  464 |             const dt = performance.now() - this.segmentOpenedAt;
+  465 |             if (dt > 0 && dt < LocalWhisperSTT.LATENCY_MAX_MS) {
+  466 |                 this.recordLatency(this.firstPartialLatencies, dt);
+  467 |             }
+  468 |             this.firstPartialEmittedForSegment = this.trackedSegmentId;
+  469 |         }
+  470 |     }
+  471 | 
+  472 |     /* ──────────────── Latency telemetry helpers ──────────────── */
+  473 | 
+  474 |     private recordLatency(arr: number[], ms: number): void {
+  475 |         arr.push(ms);
+  476 |         if (arr.length > LocalWhisperSTT.LATENCY_WINDOW) arr.shift();
+  477 |         this.latencyLogCounter++;
+  478 |         if (this.latencyLogCounter >= LocalWhisperSTT.LATENCY_LOG_EVERY) {
+  479 |             this.latencyLogCounter = 0;
+  480 |             this.logLatencySummary();
+  481 |         }
+  482 |     }
+  483 | 
+  484 |     private percentile(sorted: number[], p: number): number {
+  485 |         if (sorted.length === 0) return 0;
+  486 |         const idx = Math.min(sorted.length - 1, Math.floor((p / 100) * sorted.length));
+  487 |         return Math.round(sorted[idx]);
+  488 |     }
+  489 | 
+  490 |     private logLatencySummary(): void {
+  491 |         const fp = [...this.firstPartialLatencies].sort((a, b) => a - b);
+  492 |         const fn = [...this.finalLatencies].sort((a, b) => a - b);
+  493 |         const fmt = (s: number[]) => s.length === 0
+  494 |             ? 'n=0'
+  495 |             : `n=${s.length} p50=${this.percentile(s, 50)}ms p95=${this.percentile(s, 95)}ms p99=${this.percentile(s, 99)}ms`;
+  496 |         const channelTag = this.channelLabel ? `:${this.channelLabel}` : '';
+  497 |         console.log(`[LocalWhisperSTT/${this.modelId.split('/').pop()}${channelTag}] latency · first-partial: ${fmt(fp)} · final: ${fmt(fn)}`);
+  498 |     }
+  499 | 
+  500 |     /** Snapshot for UI / IPC. */
+  501 |     public getLatencyStats(): { firstPartial: { count: number; p50: number; p95: number; p99: number }; final: { count: number; p50: number; p95: number; p99: number } } {
+  502 |         const fp = [...this.firstPartialLatencies].sort((a, b) => a - b);
+  503 |         const fn = [...this.finalLatencies].sort((a, b) => a - b);
+  504 |         return {
+  505 |             firstPartial: { count: fp.length, p50: this.percentile(fp, 50), p95: this.percentile(fp, 95), p99: this.percentile(fp, 99) },
+  506 |             final:        { count: fn.length, p50: this.percentile(fn, 50), p95: this.percentile(fn, 95), p99: this.percentile(fn, 99) },
+  507 |         };
+  508 |     }
+  509 | 
+  510 |     private longestCommonPrefix(a: string, b: string): string {
+  511 |         if (!a || !b) return '';
+  512 |         const len = Math.min(a.length, b.length);
+  513 |         let i = 0;
+  514 |         while (i < len && a[i] === b[i]) i++;
+  515 |         // Snap back to a word boundary ONLY when we've split mid-word — i.e.
+  516 |         // both sides of position i are non-whitespace. Without this guard the
+  517 |         // snap-back walked through the entire prefix and produced ''.
+  518 |         if (i < a.length && /\S/.test(a[i]) && i > 0 && /\S/.test(a[i - 1])) {
+  519 |             while (i > 0 && /\S/.test(a[i - 1])) i--;
+  520 |         }
+  521 |         return a.slice(0, i);
+  522 |     }
+  523 | 
+  524 |     private resetAgreementState(): void {
+  525 |         this.lastPartialText = '';
+  526 |         this.lastEmittedText = '';
+  527 |         // Invalidate any in-flight streaming task so its late `partial`
+  528 |         // response is dropped by the taskId guard below instead of mutating
+  529 |         // the next segment's agreement baseline.
+  530 |         this.streamingTaskId = null;
+  531 |     }
+  532 | 
+  533 |     /* ──────────────── Final segment dispatch ──────────────── */
+  534 | 
+  535 |     private dispatchFinal(audio: Float32Array): void {
+  536 |         if (!this.worker) return;
+  537 | 
+  538 |         // A final pass closes the streaming window — clear agreement state so
+  539 |         // the next segment starts clean.
+  540 |         this.resetAgreementState();
+  541 |         this.streamingTaskInFlight = false;
+  542 | 
+  543 |         if (!this.workerReady) {
+  544 |             const MAX_PENDING = 500;
+  545 |             if (this.pendingAudio.length < MAX_PENDING) {
+  546 |                 this.pendingAudio.push(audio.slice());
+  547 |             } else {
+  548 |                 console.warn('[LocalWhisperSTT] Pending queue full — dropping oldest segment');
+  549 |                 this.pendingAudio.shift();
+  550 |                 this.pendingAudio.push(audio.slice());
+  551 |             }
+  552 |             return;
+  553 |         }
+  554 | 
+  555 |         if (this.isDrainingFinals) {
+  556 |             this.drainingFinalsInFlight++;
+  557 |         }
+  558 |         this.sendTranscribe(audio, false);
+  559 |     }
+  560 | 
+  561 |     private sendTranscribe(audio: Float32Array, streaming: boolean): void {
+  562 |         if (!this.worker) return;
+  563 |         const taskId = `${streaming ? 's' : 't'}${++this.taskCounter}`;
+  564 |         const copy = audio.slice();
+  565 |         // Enforce explicit language setting to avoid defaulting to English
+  566 |         const settings = require('../services/SettingsManager').SettingsManager.getInstance();
+  567 |         const sttLanguage = settings.get('sttLanguage') || settings.get('audio.sttLanguage') || 'auto';
+  568 |         this.language = sttLanguage;
+  569 |         console.log(`[LocalWhisperSTT] Language set to: ${this.language}`);
+  570 |         const language = this.language === 'auto' ? null : this.language;
+  571 |         this.worker.postMessage(
+  572 |             { type: 'transcribe', taskId, audio: copy, language, streaming },
+  573 |             [copy.buffer]
+  574 |         );
+  575 |     }
+  576 | 
+  577 |     /* ──────────────── Worker lifecycle ──────────────── */
+  578 | 
+  579 |     private spawnWorker(): void {
+  580 |         const warm = modelPreloader.takeWarmWorker(this.modelId);
+  581 |         if (warm) {
+  582 |             console.log(`[LocalWhisperSTT] Using preloaded warm worker for ${this.modelId}`);
+  583 |             this.worker = warm;
+  584 |             this.workerReady = true;
+  585 |             this.attachWorkerListeners();
+  586 |             this.flushPending();
+  587 |         } else {
+  588 |             console.log(`[LocalWhisperSTT] Cold-starting worker for ${this.modelId}`);
+  589 |             const workerPath = path.join(__dirname, 'whisper', 'whisperWorker.js');
+  590 |             this.worker = new Worker(workerPath);
+  591 |             this.attachWorkerListeners();
+  592 |             this.worker.postMessage(buildWorkerInitMessage(this.modelId));
+  593 |         }
+  594 |     }
+  595 | 
+  596 |     private attachWorkerListeners(): void {
+  597 |         if (!this.worker) return;
+  598 | 
+  599 |         this.worker.on('message', (msg: WorkerOutMessage) => {
+  600 |             if (msg.type === 'ready') {
+  601 |                 this.workerReady = true;
+  602 |                 this.flushPending();
+  603 |                 return;
+  604 |             }
+  605 | 
+  606 |             // After stop(), allow only the explicitly flushed final segments to
+  607 |             // return during the 5s drain window; partials and unrelated worker
+  608 |             // messages remain ignored on a torn-down instance.
+  609 |             if (!this.isActive && !(this.isDrainingFinals && msg.type === 'result')) return;
+  610 | 
+  611 |             if (msg.type === 'partial') {
+  612 |                 // Drop partials whose segment has already been finalized — the
+  613 |                 // agreement baseline is reset on every final dispatch and the
+  614 |                 // taskId is invalidated, so a late partial would otherwise
+  615 |                 // corrupt the next segment.
+  616 |                 if (msg.taskId !== this.streamingTaskId) {
+  617 |                     this.streamingTaskInFlight = false;
+  618 |                     return;
+  619 |                 }
+  620 |                 this.handleStreamingPartial(msg.text);
+  621 |             } else if (msg.type === 'result') {
+  622 |                 const text = filterHallucination(msg.text);
+  623 |                 if (text) {
+  624 |                     if (this.segmentOpenedAt > 0) {
+  625 |                         const dt = performance.now() - this.segmentOpenedAt;
+  626 |                         if (dt > 0 && dt < LocalWhisperSTT.LATENCY_MAX_MS) {
+  627 |                             this.recordLatency(this.finalLatencies, dt);
+  628 |                         }
+  629 |                     }
+  630 |                     this.emit('transcript', {
+  631 |   text,
+  632 |   isFinal: true,
+  633 |   final: true,
+  634 |   confidence: 0.9,
+  635 |   speaker: this.channelLabel === 'mic' ? 'user' : 'interviewer',
+  636 | });
+  637 |                 }
+  638 |                 // Reset segment timer regardless of emit (silent finals also close
+  639 |                 // the segment). Next write() that opens a fresh VAD segment will
+  640 |                 // re-stamp via the segment-id check.
+  641 |                 this.segmentOpenedAt = 0;
+  642 |                 if (this.isDrainingFinals) {
+  643 |                     this.drainingFinalsInFlight = Math.max(0, this.drainingFinalsInFlight - 1);
+  644 |                     if (this.drainingFinalsInFlight === 0 && this.worker) {
+  645 |                         this.beginWorkerTermination(this.worker);
+  646 |                     }
+  647 |                 }
+  648 |             } else if (msg.type === 'error') {
+  649 |                 console.error('[LocalWhisperSTT] Worker error:', msg.message);
+  650 |                 if (this.isDrainingFinals && msg.taskId?.startsWith('t')) {
+  651 |                     this.drainingFinalsInFlight = Math.max(0, this.drainingFinalsInFlight - 1);
+  652 |                     if (this.drainingFinalsInFlight === 0 && this.worker) {
+  653 |                         this.beginWorkerTermination(this.worker);
+  654 |                     }
+  655 |                 }
+  656 |                 // If the failed task was the in-flight streaming one, unblock
+  657 |                 // the loop so the next tick can fire.
+  658 |                 if (msg.taskId && msg.taskId === this.streamingTaskId) {
+  659 |                     this.streamingTaskInFlight = false;
+  660 |                     this.streamingTaskId = null;
+  661 |                     // Worker is free again; reset backoff so next tick is prompt.
+  662 |                     this.streamingStallCount = 0;
+  663 |                     this.streamingNextDelayMs = this.streamingIntervalBaseMs;
+  664 |                 }
+  665 |                 if (msg.message.includes('Failed to load model')) {
+  666 |                     this.emit('error', new Error(
+  667 |                         'Local Whisper model not found. Please download a model in Settings → Audio.'
+  668 |                     ));
+  669 |                 }
+  670 |             }
+  671 |         });
+  672 | 
+  673 |         this.worker.on('error', (err) => this.emit('error', err));
+  674 |     }
+  675 | 
+  676 |     private flushPending(): void {
+  677 |         // Push the cached prompt to the worker FIRST so the queued transcribes
+  678 |         // see the bias on their initial run (worker honors the latest cached
+  679 |         // prompt for whichever transcribe arrives next).
+  680 |         this.maybePushPromptToWorker();
+  681 |         const queued = this.pendingAudio.splice(0);
+  682 |         queued.forEach(audio => this.sendTranscribe(audio, false));
+  683 |         if (this.isDrainingFinals && queued.length === 0 && this.drainingFinalsInFlight === 0 && this.worker) {
+  684 |             this.beginWorkerTermination(this.worker);
+  685 |         }
+  686 |     }
+  687 | 
+  688 |     private beginWorkerTermination(w: Worker): void {
+  689 |         this.worker = null;
+  690 |         this.workerReady = false;
+  691 |         this.isDrainingFinals = false;
+  692 |         this.drainingFinalsInFlight = 0;
+  693 |         // Reset the sent-prompt tracker: a future spawnWorker call will get a
+  694 |         // fresh worker with empty cache, so we must re-push on next ready.
+  695 |         this.contextPromptSentToWorker = '';
+  696 |         w.removeAllListeners('message');
+  697 |         w.removeAllListeners('error');
+  698 |         if (this.workerTerminateTimer) clearTimeout(this.workerTerminateTimer);
+  699 |         const t = setTimeout(() => {
+  700 |             this.workerTerminateTimer = null;
+  701 |             w.terminate();
+  702 |         }, 5000);
+  703 |         // unref so the timer doesn't pin the Node event loop on app quit.
+  704 |         (t as any).unref?.();
+  705 |         this.workerTerminateTimer = t;
+  706 |     }
+  707 | }
+
+===== FILE: electron/audio/MicrophoneCapture -Backup.ts | total lines: 204 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import { loadNativeModule } from './nativeModuleLoader';
+    3 | 
+    4 | // RustMicCapture is the native Rust class (napi-rs) that captures microphone input.
+    5 | // Uses eager init — the monitor is created in the constructor and kept alive across
+    6 | // stop/restart cycles to avoid re-initialization latency.
+    7 | const NativeModule: any = loadNativeModule();
+    8 | const { MicrophoneCapture: RustMicCapture } = NativeModule || {};
+    9 | 
+   10 | export class MicrophoneCapture extends EventEmitter {
+   11 |     private monitor: any = null;
+   12 |     private isRecording: boolean = false;
+   13 |     private deviceId: string | null = null;
+   14 | 
+   15 |     // Audio chunk buffering: accumulate small native chunks and emit at a lower
+   16 |     // cadence (~100ms) to reduce IPC/event-loop pressure on the CPU.
+   17 |     private _chunkBuffer: Buffer[] = [];
+   18 |     // Target emit interval in ms. 100ms keeps latency acceptable while reducing
+   19 |     // high-frequency event loop flooding by ~10× vs raw native chunks (~10ms).
+   20 |     private static readonly BUFFER_INTERVAL_MS = 100;
+   21 |     // Optional size-based flush: if accumulated bytes exceed this, emit early.
+   22 |     private static readonly BUFFER_MAX_BYTES = 48000 * 2 * 2; // ~100ms at 48kHz 16-bit mono
+   23 |     private _flushTimer: ReturnType<typeof setInterval> | null = null;
+   24 | 
+   25 |     constructor(deviceId?: string | null) {
+   26 |         super();
+   27 |         this.deviceId = deviceId || null;
+   28 |         if (!RustMicCapture) {
+   29 |             console.error('[MicrophoneCapture] Rust class implementation not found.');
+   30 |         } else {
+   31 |             console.log(`[MicrophoneCapture] Initialized wrapper. Device ID: ${this.deviceId || 'default'}`);
+   32 |             try {
+   33 |                 console.log('[MicrophoneCapture] Creating native monitor (Eager Init)...');
+   34 |                 this.monitor = new RustMicCapture(this.deviceId);
+   35 |             } catch (e) {
+   36 |                 console.error('[MicrophoneCapture] Failed to create native monitor:', e);
+   37 |                 // Re-throw so callers (e.g. reconfigureAudio) can catch and fall back to
+   38 |                 // the default device. Without this, the constructor returns a broken
+   39 |                 // instance (monitor=null) and the fallback try/catch in main.ts is
+   40 |                 // never reached, leaving the user with zero microphone capture.
+   41 |                 throw e;
+   42 |             }
+   43 |         }
+   44 |     }
+   45 | 
+   46 |     public getSampleRate(): number {
+   47 |         if (this.monitor) {
+   48 |             // NAPI-RS V3 auto-converts Rust snake_case to camelCase
+   49 |             if (typeof this.monitor.getSampleRate === 'function') {
+   50 |                 return this.monitor.getSampleRate();
+   51 |             } else if (typeof this.monitor.get_sample_rate === 'function') {
+   52 |                 // Fallback for V2 or explicit js_name
+   53 |                 return this.monitor.get_sample_rate();
+   54 |             }
+   55 |         }
+   56 |         return 48000; // Safe default for most modern mics before native initialization
+   57 |     }
+   58 | 
+   59 |     // Flush the accumulated buffer and emit a single aggregated chunk.
+   60 |     private _flushBuffer(): void {
+   61 |         if (this._chunkBuffer.length === 0) return;
+   62 |         const aggregated = Buffer.concat(this._chunkBuffer);
+   63 |         this._chunkBuffer = [];
+   64 |         // PERF: napi-rs Buffer is already owned. Removed redundant Buffer.from copy
+   65 |         // (matches SystemAudioCapture). Saves ~95KB/sec of allocation churn.
+   66 |         this.emit('data', aggregated);
+   67 |     }
+   68 | 
+   69 |     /**
+   70 |      * Start capturing microphone audio
+   71 |      */
+   72 |     public start(): void {
+   73 |         if (this.isRecording) return;
+   74 | 
+   75 |         if (!RustMicCapture) {
+   76 |             console.error('[MicrophoneCapture] Cannot start: Rust module missing');
+   77 |             return;
+   78 |         }
+   79 | 
+   80 |         // Defensive fallback: under normal flow the constructor always
+   81 |         // creates this.monitor (and throws on failure). This branch only
+   82 |         // fires if someone constructs the class with RustMicCapture present,
+   83 |         // then the native object is externally freed (edge case).
+   84 |         if (!this.monitor) {
+   85 |             console.log('[MicrophoneCapture] Monitor not initialized. Re-initializing...');
+   86 |             try {
+   87 |                 this.monitor = new RustMicCapture(this.deviceId);
+   88 |             } catch (e) {
+   89 |                 this.emit('error', e);
+   90 |                 return;
+   91 |             }
+   92 |         }
+   93 | 
+   94 |         try {
+   95 |             console.log('[MicrophoneCapture] Starting native capture...');
+   96 | 
+   97 |             this.isRecording = true; // Set BEFORE start() to prevent re-entrant calls
+   98 | 
+   99 |             // Start periodic flush timer for audio chunk aggregation.
+  100 |             this._chunkBuffer = [];
+  101 |             this._flushTimer = setInterval(() => {
+  102 |                 this._flushBuffer();
+  103 |             }, MicrophoneCapture.BUFFER_INTERVAL_MS);
+  104 | 
+  105 |             this.monitor.start((err: Error | null, chunk: Buffer) => {
+  106 |                 // napi v3 ThreadsafeFunction passes (err, arg) format
+  107 |                 if (err) {
+  108 |                     console.error('[MicrophoneCapture] Callback error:', err);
+  109 |                     this.isRecording = false; // Allow recovery via restart
+  110 |                     this.emit('error', err);
+  111 |                     return;
+  112 |                 }
+  113 |                 if (chunk && chunk.length > 0) {
+  114 |                     // POST-STOP GUARD: see SystemAudioCapture for rationale. The
+  115 |                     // deferred native stop() means late chunks may arrive on the JS
+  116 |                     // side; drop them so STT.finalize() sees a clean audio-end.
+  117 |                     if (!this.isRecording) return;
+  118 | 
+  119 |                     // Buffer the chunk for aggregated emission.
+  120 |                     this._chunkBuffer.push(chunk);
+  121 | 
+  122 |                     // Size-based early flush: if buffer exceeds threshold, emit
+  123 |                     // immediately instead of waiting for the next timer tick.
+  124 |                     if (this._chunkBuffer.length > 1) {
+  125 |                         const totalBytes = this._chunkBuffer.reduce((acc, b) => acc + b.length, 0);
+  126 |                         if (totalBytes >= MicrophoneCapture.BUFFER_MAX_BYTES) {
+  127 |                             this._flushBuffer();
+  128 |                         }
+  129 |                     }
+  130 |                 }
+  131 |             }, (err: Error | null, _ended: boolean) => {
+  132 |                 // Speech-ended callback from Rust SilenceSuppressor.
+  133 |                 // _ended is always `true` when fired (Rust only invokes on speech→silence transition).
+  134 |                 if (err) {
+  135 |                     console.error('[MicrophoneCapture] Speech ended callback error:', err);
+  136 |                     return;
+  137 |                 }
+  138 |                 this.emit('speech_ended');
+  139 |             });
+  140 | 
+  141 |             this.emit('start');
+  142 |         } catch (error) {
+  143 |             console.error('[MicrophoneCapture] Failed to start:', error);
+  144 |             this.isRecording = false;
+  145 |             if (this._flushTimer) {
+  146 |                 clearInterval(this._flushTimer);
+  147 |                 this._flushTimer = null;
+  148 |             }
+  149 |             this._chunkBuffer = [];
+  150 |             this.emit('error', error);
+  151 |         }
+  152 |     }
+  153 | 
+  154 |     /**
+  155 |      * Stop capturing.
+  156 |      *
+  157 |      * PERF: The native `monitor.stop()` blocks waiting for the DSP thread join
+  158 |      * AND CPAL stream drop (which itself waits for the platform audio thread —
+  159 |      * CoreAudio / WASAPI / ALSA — to release the device). On macOS that's
+  160 |      * 30–80ms; on Windows 100–300ms; on flaky USB devices, longer. We flip
+  161 |      * `isRecording = false` synchronously so external observers (and our own
+  162 |      * data-callback guard) see the stopped state immediately, then defer the
+  163 |      * native teardown so the Electron IPC handler returns without waiting.
+  164 |      */
+  165 |     public stop(): void {
+  166 |         if (!this.isRecording) return;
+  167 | 
+  168 |         console.log('[MicrophoneCapture] Stopping capture (deferred native teardown)...');
+  169 | 
+  170 |         // Flush any remaining buffered audio before stopping.
+  171 |         if (this._flushTimer) {
+  172 |             clearInterval(this._flushTimer);
+  173 |             this._flushTimer = null;
+  174 |         }
+  175 |         this._flushBuffer();
+  176 |         this._chunkBuffer = [];
+  177 | 
+  178 |         this.isRecording = false;
+  179 |         const monitor = this.monitor;
+  180 |         setImmediate(() => {
+  181 |             try {
+  182 |                 monitor?.stop();
+  183 |             } catch (e) {
+  184 |                 console.error('[MicrophoneCapture] Error stopping (deferred):', e);
+  185 |             }
+  186 |         });
+  187 |         this.emit('stop');
+  188 |     }
+  189 | 
+  190 |     public destroy(): void {
+  191 |         this.stop();
+  192 |         if (this._flushTimer) {
+  193 |             clearInterval(this._flushTimer);
+  194 |             this._flushTimer = null;
+  195 |         }
+  196 |         this._chunkBuffer = [];
+  197 |         // Remove all listeners BEFORE nulling monitor.
+  198 |         // In-flight Rust callbacks may still arrive (via napi's scheduler)
+  199 |         // after stop() returns. Clearing listeners prevents them from emitting
+  200 |         // events on an object the caller considers dead.
+  201 |         this.removeAllListeners();
+  202 |         this.monitor = null;
+  203 |     }
+  204 | }
+
+===== FILE: electron/audio/MicrophoneCapture.ts | total lines: 154 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import { loadNativeModule } from './nativeModuleLoader';
+    3 | 
+    4 | // RustMicCapture is the native Rust class (napi-rs) that captures microphone input.
+    5 | // Uses eager init — the monitor is created in the constructor and kept alive across
+    6 | // stop/restart cycles to avoid re-initialization latency.
+    7 | const NativeModule: any = loadNativeModule();
+    8 | const { MicrophoneCapture: RustMicCapture } = NativeModule || {};
+    9 | 
+   10 | export class MicrophoneCapture extends EventEmitter {
+   11 |     private monitor: any = null;
+   12 |     private isRecording: boolean = false;
+   13 |     private deviceId: string | null = null;
+   14 | 
+   15 |     constructor(deviceId?: string | null) {
+   16 |         super();
+   17 |         this.deviceId = deviceId || null;
+   18 |         if (!RustMicCapture) {
+   19 |             console.error('[MicrophoneCapture] Rust class implementation not found.');
+   20 |         } else {
+   21 |             console.log(`[MicrophoneCapture] Initialized wrapper. Device ID: ${this.deviceId || 'default'}`);
+   22 |             try {
+   23 |                 console.log('[MicrophoneCapture] Creating native monitor (Eager Init)...');
+   24 |                 this.monitor = new RustMicCapture(this.deviceId);
+   25 |             } catch (e) {
+   26 |                 console.error('[MicrophoneCapture] Failed to create native monitor:', e);
+   27 |                 // Re-throw so callers (e.g. reconfigureAudio) can catch and fall back to
+   28 |                 // the default device. Without this, the constructor returns a broken
+   29 |                 // instance (monitor=null) and the fallback try/catch in main.ts is
+   30 |                 // never reached, leaving the user with zero microphone capture.
+   31 |                 throw e;
+   32 |             }
+   33 |         }
+   34 |     }
+   35 | 
+   36 |     public getSampleRate(): number {
+   37 |         if (this.monitor) {
+   38 |             // NAPI-RS V3 auto-converts Rust snake_case to camelCase
+   39 |             if (typeof this.monitor.getSampleRate === 'function') {
+   40 |                 return this.monitor.getSampleRate();
+   41 |             } else if (typeof this.monitor.get_sample_rate === 'function') {
+   42 |                 // Fallback for V2 or explicit js_name
+   43 |                 return this.monitor.get_sample_rate();
+   44 |             }
+   45 |         }
+   46 |         return 48000; // Safe default for most modern mics before native initialization
+   47 |     }
+   48 | 
+   49 |     /**
+   50 |      * Start capturing microphone audio
+   51 |      */
+   52 |     public start(): void {
+   53 |         if (this.isRecording) return;
+   54 | 
+   55 |         if (!RustMicCapture) {
+   56 |             console.error('[MicrophoneCapture] Cannot start: Rust module missing');
+   57 |             return;
+   58 |         }
+   59 | 
+   60 |         // Defensive fallback: under normal flow the constructor always
+   61 |         // creates this.monitor (and throws on failure). This branch only
+   62 |         // fires if someone constructs the class with RustMicCapture present,
+   63 |         // then the native object is externally freed (edge case).
+   64 |         if (!this.monitor) {
+   65 |             console.log('[MicrophoneCapture] Monitor not initialized. Re-initializing...');
+   66 |             try {
+   67 |                 this.monitor = new RustMicCapture(this.deviceId);
+   68 |             } catch (e) {
+   69 |                 this.emit('error', e);
+   70 |                 return;
+   71 |             }
+   72 |         }
+   73 | 
+   74 |         try {
+   75 |             console.log('[MicrophoneCapture] Starting native capture...');
+   76 | 
+   77 |             this.isRecording = true; // Set BEFORE start() to prevent re-entrant calls
+   78 | 
+   79 |             this.monitor.start((err: Error | null, chunk: Buffer) => {
+   80 |                 // napi v3 ThreadsafeFunction passes (err, arg) format
+   81 |                 if (err) {
+   82 |                     console.error('[MicrophoneCapture] Callback error:', err);
+   83 |                     this.isRecording = false; // Allow recovery via restart
+   84 |                     this.emit('error', err);
+   85 |                     return;
+   86 |                 }
+   87 |                 if (chunk && chunk.length > 0) {
+   88 |                     // POST-STOP GUARD: see SystemAudioCapture for rationale. The
+   89 |                     // deferred native stop() means late chunks may arrive on the JS
+   90 |                     // side; drop them so STT.finalize() sees a clean audio-end.
+   91 |                     if (!this.isRecording) return;
+   92 |                     // Debug: log occasionally
+   93 |                     if (Math.random() < 0.05) {
+   94 |                         console.log(`[MicrophoneCapture] Emitting chunk: ${chunk.length} bytes to JS`);
+   95 |                     }
+   96 |                     // PERF: napi-rs Buffer is already owned. Removed redundant Buffer.from copy
+   97 |                     // (matches SystemAudioCapture). Saves ~95KB/sec of allocation churn.
+   98 |                     this.emit('data', chunk);
+   99 |                 }
+  100 |             }, (err: Error | null, _ended: boolean) => {
+  101 |                 // Speech-ended callback from Rust SilenceSuppressor.
+  102 |                 // _ended is always `true` when fired (Rust only invokes on speech→silence transition).
+  103 |                 if (err) {
+  104 |                     console.error('[MicrophoneCapture] Speech ended callback error:', err);
+  105 |                     return;
+  106 |                 }
+  107 |                 this.emit('speech_ended');
+  108 |             });
+  109 | 
+  110 |             this.emit('start');
+  111 |         } catch (error) {
+  112 |             console.error('[MicrophoneCapture] Failed to start:', error);
+  113 |             this.isRecording = false;
+  114 |             this.emit('error', error);
+  115 |         }
+  116 |     }
+  117 | 
+  118 |     /**
+  119 |      * Stop capturing.
+  120 |      *
+  121 |      * PERF: The native `monitor.stop()` blocks waiting for the DSP thread join
+  122 |      * AND CPAL stream drop (which itself waits for the platform audio thread —
+  123 |      * CoreAudio / WASAPI / ALSA — to release the device). On macOS that's
+  124 |      * 30–80ms; on Windows 100–300ms; on flaky USB devices, longer. We flip
+  125 |      * `isRecording = false` synchronously so external observers (and our own
+  126 |      * data-callback guard) see the stopped state immediately, then defer the
+  127 |      * native teardown so the Electron IPC handler returns without waiting.
+  128 |      */
+  129 |     public stop(): void {
+  130 |         if (!this.isRecording) return;
+  131 | 
+  132 |         console.log('[MicrophoneCapture] Stopping capture (deferred native teardown)...');
+  133 |         this.isRecording = false;
+  134 |         const monitor = this.monitor;
+  135 |         setImmediate(() => {
+  136 |             try {
+  137 |                 monitor?.stop();
+  138 |             } catch (e) {
+  139 |                 console.error('[MicrophoneCapture] Error stopping (deferred):', e);
+  140 |             }
+  141 |         });
+  142 |         this.emit('stop');
+  143 |     }
+  144 | 
+  145 |     public destroy(): void {
+  146 |         this.stop();
+  147 |         // Remove all listeners BEFORE nulling monitor.
+  148 |         // In-flight Rust callbacks may still arrive (via napi's scheduler)
+  149 |         // after stop() returns. Clearing listeners prevents them from emitting
+  150 |         // events on an object the caller considers dead.
+  151 |         this.removeAllListeners();
+  152 |         this.monitor = null;
+  153 |     }
+  154 | }
+
+===== FILE: electron/audio/NativelyProSTT.ts | total lines: 519 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import WebSocket from 'ws';
+    3 | import { RECOGNITION_LANGUAGES, EnglishVariant } from '../config/languages';
+    4 | import { TRIAL_SENTINEL_KEY } from '../config/constants';
+    5 | import { streamingStttWsOptions } from './dnsHelpers';
+    6 | 
+    7 | /**
+    8 |  * NativelyProSTT
+    9 |  *
+   10 |  * Connects to the Natively API WebSocket transcription endpoint.
+   11 |  * Forwards the user's selected accent/language to the server so
+   12 |  * Deepgram / Google STT use the correct language model.
+   13 |  *
+   14 |  * Auth frame (first message after open):
+   15 |  *   { key, sample_rate, language, language_alternates, audio_channels }
+   16 |  *
+   17 |  * All subsequent messages are binary LINEAR16 PCM audio.
+   18 |  */
+   19 | export class NativelyProSTT extends EventEmitter {
+   20 |     private apiKey: string;
+   21 |     private channel: string;  // 'system' | 'mic' — disambiguates concurrent streams per key
+   22 |     private ws: WebSocket | null = null;
+   23 |     private isActive           = false;
+   24 |     private isConnected        = false;
+   25 |     private isConnecting       = false;
+   26 |     private intentionalClose   = false;  // set true before deliberate closeUpstream() to suppress auto-reconnect
+   27 |     private sampleRate    = 16000;
+   28 |     private audioChannels = 1;
+   29 |     private buffer: Buffer[] = [];
+   30 |     // Soft cap: at 48 kHz stereo / 20 ms frames a chunk is ~3.8 KB, so 500 chunks
+   31 |     // ≈ 10 s of audio. Above this, the disconnect window has clearly exceeded
+   32 |     // what live transcription can usefully recover, and continuing to grow risks
+   33 |     // unbounded memory under a long network outage. We emit an event so the UI
+   34 |     // can surface the loss; we log a single rate-limited warning per session so
+   35 |     // operators can correlate with reconnect storms.
+   36 |     private readonly BUFFER_MAX_CHUNKS = 500;
+   37 |     private bufferOverflowReported = false;
+   38 |     private bufferDroppedChunks = 0;
+   39 | 
+   40 |     // Language state — updated via setRecognitionLanguage()
+   41 |     private languageBcp47          = 'en-US';
+   42 |     private languageAlternates: string[] = [];
+   43 |     // The key the caller last configured (e.g. 'auto', 'english-us').
+   44 |     // Preserved so stop() can reset languageBcp47 back to the configured value,
+   45 |     // ensuring the next start() sends 'auto' again rather than a stale detected language.
+   46 |     private configuredLanguageKey  = 'en-US';
+   47 | 
+   48 |     private reconnectAttempts = 0;
+   49 |     private readonly RECONNECT_BASE_MS = 1500;
+   50 |     // Cap exponential backoff so a long disconnect doesn't push the delay into
+   51 |     // multi-minute territory. Without this, attempt #10 would sleep
+   52 |     // 1500 × 2^9 ≈ 13 minutes before the next try — by which time the user has
+   53 |     // long since given up. 30s is the standard ceiling for streaming services.
+   54 |     private readonly MAX_BACKOFF_MS    = 30_000;
+   55 |     // Soft warning threshold — when reconnect attempts cross this, surface a
+   56 |     // "still trying to reconnect" UI signal so the user knows the issue is
+   57 |     // network/server side, not their app.
+   58 |     private readonly RECONNECT_WARN_AFTER = 5;
+   59 |     private readonly DNS_RETRY_MS     = 10_000;  // fixed delay for ENOTFOUND — don't burn backoff on DNS blips
+   60 |     private isDnsFailure = false;  // true when last error was a DNS resolution failure
+   61 |     private reconnectTimer: NodeJS.Timeout | null = null;
+   62 |     // Cleared only after 5 s of stable connection so backoff actually increases on rapid 1006 loops
+   63 |     private stabilityTimer: NodeJS.Timeout | null = null;
+   64 | 
+   65 |     private readonly BACKEND_URL = 'wss://api.natively.software/v1/transcribe';
+   66 | 
+   67 |     // Static: stagger concurrent connections with the same key so both instances
+   68 |     // don't hit the server (and its upstream Deepgram key rotation) simultaneously.
+   69 |     private static readonly nextSlotByKey = new Map<string, number>();
+   70 |     private static readonly SLOT_INTERVAL_MS = 3000;
+   71 | 
+   72 |     constructor(apiKey: string, channel: 'system' | 'mic' = 'system') {
+   73 |         super();
+   74 |         this.apiKey  = apiKey;
+   75 |         this.channel = channel;
+   76 |     }
+   77 | 
+   78 |     // ── Configuration setters ─────────────────────────────────
+   79 | 
+   80 |     public setSampleRate(rate: number): void {
+   81 |         if (rate === this.sampleRate) return;
+   82 |         const previousRate = this.sampleRate;
+   83 |         this.sampleRate = rate;
+   84 |         console.log(`[NativelyProSTT:${this.channel}] Sample rate ${previousRate}Hz → ${rate}Hz`);
+   85 | 
+   86 |         // Mid-stream rate change requires reconnection — but ONLY if the
+   87 |         // server has already confirmed the handshake (`isConnected === true`).
+   88 |         // Once the auth frame is committed at the old rate, the server feeds
+   89 |         // its upstream STT bytes-as-old-rate; switching the actual rate of the
+   90 |         // bytes without reconnecting produces sped-up/slowed-down garbage
+   91 |         // transcripts.
+   92 |         //
+   93 |         // The pre-handshake states do NOT need a reconnect:
+   94 |         //   - this.ws === null:           still in stagger or never started.
+   95 |         //                                 connect()'s open handler will read
+   96 |         //                                 the (now-updated) this.sampleRate.
+   97 |         //   - ws.readyState === CONNECTING: WS open, but auth frame not sent
+   98 |         //                                   yet (we send it in 'open'). Same
+   99 |         //                                   thing — the open handler reads the
+  100 |         //                                   updated rate.
+  101 |         // Reconnecting in either of these states tears down a connection that
+  102 |         // was about to use the right value anyway, costs us a 3s stagger
+  103 |         // round-trip (concurrent-key collision prevention), and surfaces an
+  104 |         // unsightly "WebSocket was closed before the connection was
+  105 |         // established" error in the logs. The system-channel STT was hitting
+  106 |         // this on every meeting start because Rust publishes its real device
+  107 |         // rate (48kHz on macOS CoreAudio Tap) ~5-7s after start(), which is
+  108 |         // exactly when the first chunk arrives — long before the server has
+  109 |         // confirmed the handshake.
+  110 |         if (this.isActive && this.isConnected) {
+  111 |             console.log(`[NativelyProSTT:${this.channel}] Rate changed mid-stream — reconnecting WS so server uses the new declared rate.`);
+  112 |             this.reconnectAttempts = 0;     // fresh session — reset backoff
+  113 |             this.intentionalClose  = true;  // don't re-trigger via close handler
+  114 |             this.closeUpstream();
+  115 |             // Same 250ms gap pattern as setRecognitionLanguage to avoid the
+  116 |             // server's concurrent_session_blocked race.
+  117 |             setTimeout(() => { if (this.isActive) this.connect(); }, 250);
+  118 |         }
+  119 |     }
+  120 | 
+  121 |     public setAudioChannelCount(count: number): void {
+  122 |         this.audioChannels = count;
+  123 |     }
+  124 | 
+  125 |     /**
+  126 |      * Converts the internal language key (e.g. "english-us", "russian")
+  127 |      * into BCP-47 codes and stores them for the next handshake.
+  128 |      * If the stream is already active, reconnect so the new language takes effect.
+  129 |      */
+  130 |     public setRecognitionLanguage(key: string): void {
+  131 |         this.configuredLanguageKey = key;  // remember for stop() reset
+  132 | 
+  133 |         // 'auto' is a sentinel — send it as-is so the backend does parallel batch detection.
+  134 |         if (key === 'auto') {
+  135 |             this.languageBcp47      = 'auto';
+  136 |             this.languageAlternates = [];
+  137 |             console.log('[NativelyProSTT] Language set to auto-detect mode');
+  138 |         } else {
+  139 |             const config = RECOGNITION_LANGUAGES[key];
+  140 |             if (!config) {
+  141 |                 console.warn(`[NativelyProSTT] Unknown language key: ${key}`);
+  142 |                 return;
+  143 |             }
+  144 |             this.languageBcp47      = config.bcp47;
+  145 |             this.languageAlternates = 'alternates' in config
+  146 |                 ? (config as EnglishVariant).alternates
+  147 |                 : [];
+  148 |             console.log(`[NativelyProSTT] Language set: ${key} → ${this.languageBcp47}`,
+  149 |                 this.languageAlternates.length ? `(alts: ${this.languageAlternates.join(', ')})` : '');
+  150 |         }
+  151 | 
+  152 |         // Reconnect with new language if already running.
+  153 |         // Set intentionalClose=true so the ws.on('close') handler does NOT
+  154 |         // also schedule a reconnect — we call connect() ourselves below.
+  155 |         // Same gating as setSampleRate: only reconnect when the handshake has
+  156 |         // committed (isConnected). If we're still mid-connect, the upcoming
+  157 |         // 'open' handler will use the just-updated language fields.
+  158 |         if (this.isActive && this.isConnected) {
+  159 |             console.log('[NativelyProSTT] Language changed while active — reconnecting');
+  160 |             this.reconnectAttempts = 0;  // reset counter so the new session starts fresh
+  161 |             this.intentionalClose  = true;
+  162 |             this.closeUpstream();
+  163 |             // Small delay so the server processes the old socket's close event before
+  164 |             // the new connection arrives — prevents concurrent_session_blocked race.
+  165 |             setTimeout(() => { if (this.isActive) this.connect(); }, 250);
+  166 |         }
+  167 |     }
+  168 | 
+  169 |     /** No-op — Natively API server handles VAD internally */
+  170 |     public notifySpeechEnded(): void {}
+  171 | 
+  172 |     /** No-op — Natively API server finalizes via VAD; no client-side flush available */
+  173 |     public finalize(): void {}
+  174 | 
+  175 |     public setCredentials(_path: string): void {}
+  176 | 
+  177 |     // ── Lifecycle ─────────────────────────────────────────────
+  178 | 
+  179 |     public start(): void {
+  180 |         if (this.isActive) return;
+  181 |         this.isActive         = true;
+  182 |         this.reconnectAttempts = 0;
+  183 |         this.connect();
+  184 |     }
+  185 | 
+  186 |     public stop(): void {
+  187 |         this.isActive         = false;
+  188 |         this._chunksSent      = 0;
+  189 |         this.intentionalClose = false;  // Reset so a subsequent start() can reconnect normally
+  190 | 
+  191 |         // Restore the configured language so the next start() uses the right handshake value.
+  192 |         // Without this, a language_detected reconnect would leave languageBcp47 = 'fr-FR'
+  193 |         // and the next meeting would start with French pinned instead of 'auto'.
+  194 |         if (this.configuredLanguageKey === 'auto') {
+  195 |             this.languageBcp47     = 'auto';
+  196 |             this.languageAlternates = [];
+  197 |         }
+  198 | 
+  199 |         if (this.reconnectTimer) {
+  200 |             clearTimeout(this.reconnectTimer);
+  201 |             this.reconnectTimer = null;
+  202 |         }
+  203 |         if (this.stabilityTimer) {
+  204 |             clearTimeout(this.stabilityTimer);
+  205 |             this.stabilityTimer = null;
+  206 |         }
+  207 |         this.closeUpstream();
+  208 |         this.buffer = [];
+  209 |     }
+  210 | 
+  211 |     private _chunksSent = 0;
+  212 | 
+  213 |     public write(chunk: Buffer): void {
+  214 |         if (!this.isActive) return;
+  215 | 
+  216 |         if (!this.isConnected || !this.ws || this.ws.readyState !== WebSocket.OPEN) {
+  217 |             this.buffer.push(chunk);
+  218 |             // Cap buffer to prevent unbounded memory growth. Beyond BUFFER_MAX_CHUNKS
+  219 |             // we drop the oldest chunk — speech earlier than ~10 s back is not useful
+  220 |             // for live transcription anyway, but the loss must NOT be silent.
+  221 |             if (this.buffer.length > this.BUFFER_MAX_CHUNKS) {
+  222 |                 this.buffer.shift();
+  223 |                 this.bufferDroppedChunks++;
+  224 |                 if (!this.bufferOverflowReported) {
+  225 |                     this.bufferOverflowReported = true;
+  226 |                     console.warn(`[NativelyProSTT:${this.channel}] Buffer overflow — dropping oldest chunks. Reconnect taking too long; transcript will have a gap.`);
+  227 |                     this.emit('buffer-overflow', { channel: this.channel });
+  228 |                 }
+  229 |             }
+  230 |             // Log first few buffered chunks so we can tell if audio is arriving before connect
+  231 |             if (this.buffer.length <= 3 || this.buffer.length % 100 === 0) {
+  232 |                 const wsState = this.ws ? ['CONNECTING','OPEN','CLOSING','CLOSED'][this.ws.readyState] || this.ws.readyState : 'null';
+  233 |                 console.log(`[NativelyProSTT:${this.channel}] Buffering chunk (buffer=${this.buffer.length}, isConnected=${this.isConnected}, ws=${wsState})`);
+  234 |             }
+  235 |             return;
+  236 |         }
+  237 | 
+  238 |         this._chunksSent++;
+  239 |         if (this._chunksSent <= 5 || this._chunksSent % 200 === 0) {
+  240 |             console.log(`[NativelyProSTT:${this.channel}] Sent chunk #${this._chunksSent} (${chunk.length}B) to server`);
+  241 |         }
+  242 |         this.ws.send(chunk);
+  243 |     }
+  244 | 
+  245 |     // ── Internal ──────────────────────────────────────────────
+  246 | 
+  247 |     private connect(skipStagger = false): void {
+  248 |         if (this.isConnecting || !this.isActive) return;
+  249 | 
+  250 |         if (!skipStagger) {
+  251 |             // Stagger connections for the same key to avoid concurrent server collisions.
+  252 |             // If the server received two connections within SLOT_INTERVAL_MS, it (or its
+  253 |             // upstream Deepgram key pool) can fail both with 1006.
+  254 |             const now = Date.now();
+  255 |             const reserved = NativelyProSTT.nextSlotByKey.get(this.apiKey) ?? 0;
+  256 |             const staggerMs = Math.max(0, reserved - now);
+  257 |             NativelyProSTT.nextSlotByKey.set(this.apiKey, Math.max(now, reserved) + NativelyProSTT.SLOT_INTERVAL_MS);
+  258 | 
+  259 |             if (staggerMs > 0) {
+  260 |                 this.isConnecting = true; // Hold the slot while waiting
+  261 |                 console.log(`[NativelyProSTT:${this.channel}] Staggering connection ${staggerMs}ms (concurrent key collision prevention)`);
+  262 |                 setTimeout(() => {
+  263 |                     this.isConnecting = false;
+  264 |                     if (this.isActive) this.connect(true);
+  265 |                 }, staggerMs);
+  266 |                 return;
+  267 |             }
+  268 |         }
+  269 | 
+  270 |         this.isConnecting = true;
+  271 |         this.isConnected  = false;
+  272 | 
+  273 |         console.log(`[NativelyProSTT] Connecting (attempt ${this.reconnectAttempts + 1})...`);
+  274 | 
+  275 |         // streamingStttWsOptions sidesteps Node's macOS dual-stack DNS bug for
+  276 |         // IPv4-only CNAME chains and caps the TLS+upgrade handshake at 15s.
+  277 |         // See dnsHelpers.ts for the full why.
+  278 |         const ws = new WebSocket(this.BACKEND_URL, streamingStttWsOptions() as any);
+  279 |         this.ws = ws;
+  280 | 
+  281 |         // CRITICAL: every handler below captures `ws` locally and gates on
+  282 |         // `ws === this.ws`. Without this, a delayed event from a previously-
+  283 |         // closed WebSocket (e.g. the 'connected' status frame that's already
+  284 |         // in libuv's queue when we call closeUpstream() during a
+  285 |         // language_detected reconnect) can mutate `this.isConnected` /
+  286 |         // `this.isConnecting` / fire scheduleReconnect against the new ws's
+  287 |         // state, leaving us in the impossible "isConnected=true, ws=null"
+  288 |         // shape that breaks the auth handshake on the new connection. Manifest
+  289 |         // symptom: ja-JP auto-detect produces ONE final transcript and then
+  290 |         // silence — server-side state thinks our second auth was a duplicate
+  291 |         // session because our first ws never sent its real close.
+  292 |         const guard = (handler: () => void) => {
+  293 |             if (ws !== this.ws) return;
+  294 |             handler();
+  295 |         };
+  296 | 
+  297 |         ws.on('open', () => guard(() => {
+  298 |             if (!this.isActive) { ws.close(); return; }
+  299 | 
+  300 |             // Build auth + config handshake.
+  301 |             // When the key is the trial sentinel, swap it for the real trial token
+  302 |             // in the trial_token field — the server validates that separately.
+  303 |             const baseFrame: Record<string, unknown> = {
+  304 |                 sample_rate:         this.sampleRate,
+  305 |                 language:            this.languageBcp47,
+  306 |                 language_alternates: this.languageAlternates,
+  307 |                 audio_channels:      this.audioChannels,
+  308 |                 channel:             this.channel,
+  309 |             };
+  310 |             if (this.apiKey === TRIAL_SENTINEL_KEY) {
+  311 |                 try {
+  312 |                     const { CredentialsManager } = require('../services/CredentialsManager');
+  313 |                     const trialToken = CredentialsManager.getInstance().getTrialToken();
+  314 |                     if (trialToken) baseFrame.trial_token = trialToken;
+  315 |                 } catch { /* CredentialsManager unavailable — connection will be rejected by server */ }
+  316 |             } else {
+  317 |                 baseFrame.key = this.apiKey;
+  318 |             }
+  319 | 
+  320 |             ws.send(JSON.stringify(baseFrame));
+  321 |         }));
+  322 | 
+  323 |         ws.on('message', (data: WebSocket.Data) => guard(() => {
+  324 |             try {
+  325 |                 const msg = JSON.parse(data.toString());
+  326 |                 if (!msg.text || msg.is_final) {
+  327 |                     console.log(`[NativelyProSTT:${this.channel}] Server msg`, {
+  328 |                         type: msg.type,
+  329 |                         final: Boolean(msg.is_final),
+  330 |                         hasText: Boolean(msg.text),
+  331 |                         textLength: typeof msg.text === 'string' ? msg.text.length : 0,
+  332 |                     });
+  333 |                 }
+  334 | 
+  335 |                 if (msg.error) {
+  336 |                     console.error('[NativelyProSTT] Server error:', msg.error, msg.message || '');
+  337 |                     this.emit('error', new Error(msg.error));
+  338 |                     // Fatal errors — stop reconnecting entirely.
+  339 |                     // trial_expired must be here: without it the client retries every 1.5-30s
+  340 |                     // forever, hammering auth DB calls while the server rejects every attempt.
+  341 |                 if (msg.error === 'auth_timeout' ||
+  342 |                         msg.error === 'invalid_key_format' ||
+  343 |                         msg.error === 'trial_expired' ||
+  344 |                         msg.error === 'transcription_quota_exceeded') {
+  345 |                     this.isActive = false;
+  346 |                 }
+  347 |                 // concurrent_session_blocked is NOT fatal — it means the intentional
+  348 |                 // reconnect (language/sample-rate change) arrived at the server before
+  349 |                 // the old socket's close event was processed. The server closes the WS
+  350 |                 // after sending this error, so ws.on('close') will fire and
+  351 |                 // scheduleReconnect() will retry after 1.5s by which time the old
+  352 |                 // session is guaranteed to be cleaned up.
+  353 |                 //
+  354 |                 // upstream_closed / upstream_error: server has already closed the WS,
+  355 |                 // the ws.on('close') handler will schedule a reconnect automatically.
+  356 |                 // Nothing to do here beyond the emit above.
+  357 |                 return;
+  358 |                 }
+  359 | 
+  360 |                 if (msg.status === 'connected') {
+  361 |                     this.isConnecting = false;
+  362 |                     this.isConnected  = true;
+  363 |                     console.log(`[NativelyProSTT] Connected via ${msg.provider}`);
+  364 |                     // Delay resetting reconnectAttempts: only reset after 5 s of stability.
+  365 |                     // An immediate reset means every rapid 1006 loop re-uses the minimum
+  366 |                     // 1500 ms delay, causing an infinite tight reconnect storm.
+  367 |                     if (this.stabilityTimer) clearTimeout(this.stabilityTimer);
+  368 |                     this.stabilityTimer = setTimeout(() => {
+  369 |                         this.stabilityTimer = null;
+  370 |                         this.reconnectAttempts = 0;
+  371 |                     }, 5000);
+  372 |                     this.flushBuffer();
+  373 |                     return;
+  374 |                 }
+  375 | 
+  376 |                 // Server detected language from the first audio batch (auto mode).
+  377 |                 // Reconnect the stream with the detected BCP-47 code so transcripts
+  378 |                 // are routed through the correct language model from here on.
+  379 |                 if (msg.language_detected) {
+  380 |                     const detected: string = msg.language_detected;
+  381 |                     console.log(`[NativelyProSTT] Auto-detected language: ${detected}`);
+  382 |                     this.languageBcp47      = detected;
+  383 |                     this.languageAlternates = [];
+  384 |                     this.reconnectAttempts  = 0;  // fresh session — reset backoff counter
+  385 |                     this.emit('languageDetected', detected);
+  386 |                     if (this.isActive && this.ws) {
+  387 |                         this.intentionalClose = true;
+  388 |                         this.closeUpstream();
+  389 |                         setTimeout(() => { if (this.isActive) this.connect(); }, 250);
+  390 |                     }
+  391 |                     return;
+  392 |                 }
+  393 | 
+  394 |                 if (msg.text) {
+  395 |                     this.emit('transcript', {
+  396 |                         text:       msg.text,
+  397 |                         isFinal:    msg.is_final    ?? false,
+  398 |                         confidence: msg.confidence  ?? 1.0,
+  399 |                     });
+  400 |                 }
+  401 |             } catch (err) {
+  402 |                 console.error('[NativelyProSTT] Parse error:', err);
+  403 |             }
+  404 |         }));
+  405 | 
+  406 |         ws.on('error', (err: Error & { code?: string }) => guard(() => {
+  407 |             // ENOTFOUND = DNS resolution failure (transient — router hiccup, network change,
+  408 |             // negative DNS cache). Do NOT burn the exponential backoff counter on these;
+  409 |             // instead use a fixed DNS_RETRY_MS delay and keep retrying indefinitely while active.
+  410 |             this.isDnsFailure = err.code === 'ENOTFOUND' || err.code === 'EAI_AGAIN';
+  411 |             if (this.isDnsFailure) {
+  412 |                 console.warn(`[NativelyProSTT:${this.channel}] DNS failure (${err.code}) — will retry in ${this.DNS_RETRY_MS / 1000}s without burning backoff`);
+  413 |             } else {
+  414 |                 console.error('[NativelyProSTT] WebSocket error:', err.message);
+  415 |             }
+  416 |             this.isConnecting = false;
+  417 |             this.isConnected  = false;
+  418 |             this.emit('error', err);
+  419 |         }));
+  420 | 
+  421 |         ws.on('close', (code: number) => guard(() => {
+  422 |             this.isConnecting = false;
+  423 |             this.isConnected  = false;
+  424 |             console.log(`[NativelyProSTT] Connection closed (code ${code})`);
+  425 | 
+  426 |             // Skip auto-reconnect if this close was intentional (e.g. language change)
+  427 |             if (this.intentionalClose) {
+  428 |                 this.intentionalClose = false;
+  429 |                 return;
+  430 |             }
+  431 | 
+  432 |             if (this.isActive) {
+  433 |                 this.scheduleReconnect();
+  434 |             }
+  435 |         }));
+  436 |     }
+  437 | 
+  438 |     private scheduleReconnect(): void {
+  439 |         if (!this.isActive) return;
+  440 |         this._chunksSent = 0;  // Reset per-session counter so chunk #N logs reflect the new session
+  441 |         // Connection dropped before stability window — cancel the backoff reset
+  442 |         if (this.stabilityTimer) { clearTimeout(this.stabilityTimer); this.stabilityTimer = null; }
+  443 | 
+  444 |         // DNS failures (ENOTFOUND / EAI_AGAIN) are transient network blips — the hostname
+  445 |         // is valid and the server is healthy. Don't consume the exponential backoff counter;
+  446 |         // just wait a fixed DNS_RETRY_MS and retry. This keeps retrying indefinitely while
+  447 |         // isActive is true, which is safe since the user explicitly started the session.
+  448 |         if (this.isDnsFailure) {
+  449 |             this.isDnsFailure = false;  // clear so the next non-DNS error uses normal backoff
+  450 |             console.warn(`[NativelyProSTT] DNS retry in ${this.DNS_RETRY_MS / 1000}s...`);
+  451 |             this.reconnectTimer = setTimeout(() => {
+  452 |                 this.reconnectTimer = null;
+  453 |                 if (this.isActive) this.connect();
+  454 |             }, this.DNS_RETRY_MS);
+  455 |             return;
+  456 |         }
+  457 | 
+  458 |         // Capped exponential backoff with jitter. Streaming STT is meeting-critical;
+  459 |         // giving up after N attempts strands the user with no transcript. Better to
+  460 |         // keep retrying indefinitely at MAX_BACKOFF_MS — by then the cause is
+  461 |         // network or server, both of which heal eventually, and the user can read
+  462 |         // the "reconnecting" banner if the wait is unacceptable.
+  463 |         const exp = this.RECONNECT_BASE_MS * Math.pow(2, Math.min(this.reconnectAttempts, 6));
+  464 |         const capped = Math.min(this.MAX_BACKOFF_MS, exp);
+  465 |         // ±20% jitter so concurrent reconnects don't thunder-herd the server.
+  466 |         const jitter = Math.floor((Math.random() - 0.5) * capped * 0.4);
+  467 |         const delay = Math.max(this.RECONNECT_BASE_MS, capped + jitter);
+  468 |         this.reconnectAttempts++;
+  469 |         console.log(`[NativelyProSTT:${this.channel}] Reconnecting in ${delay}ms (attempt ${this.reconnectAttempts})...`);
+  470 | 
+  471 |         // Surface a soft UI signal once we cross the warning threshold so the
+  472 |         // user knows the connection problem is sustained, not a momentary blip.
+  473 |         // Don't repeat — the renderer keeps the banner up until next 'connected'.
+  474 |         if (this.reconnectAttempts === this.RECONNECT_WARN_AFTER) {
+  475 |             this.emit('persistent-reconnect', { attempts: this.reconnectAttempts });
+  476 |         }
+  477 | 
+  478 |         this.reconnectTimer = setTimeout(() => {
+  479 |             this.reconnectTimer = null;
+  480 |             if (this.isActive) this.connect();
+  481 |         }, delay);
+  482 |     }
+  483 | 
+  484 |     private flushBuffer(): void {
+  485 |         if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+  486 |         // Snapshot + clear, then iterate. Previous version called shift() in a loop
+  487 |         // which is O(n²) — every shift on a large buffer re-indexes every remaining
+  488 |         // element. With 500 chunks the snapshot+iterate version is O(n) and runs in
+  489 |         // a single tight loop instead of 500 array reallocations.
+  490 |         const pending = this.buffer;
+  491 |         this.buffer = [];
+  492 |         if (this.bufferDroppedChunks > 0) {
+  493 |             console.warn(`[NativelyProSTT:${this.channel}] Reconnected — flushing ${pending.length} buffered chunks; ${this.bufferDroppedChunks} were dropped during outage`);
+  494 |         }
+  495 |         this.bufferDroppedChunks = 0;
+  496 |         this.bufferOverflowReported = false;
+  497 |         for (const chunk of pending) {
+  498 |             this.ws.send(chunk);
+  499 |         }
+  500 |     }
+  501 | 
+  502 |     private closeUpstream(): void {
+  503 |         this.isConnected  = false;
+  504 |         this.isConnecting = false;
+  505 |         if (this.ws) {
+  506 |             const dying = this.ws;
+  507 |             this.ws = null;
+  508 |             // Strip every JS-side listener BEFORE close(). The libuv socket can
+  509 |             // still deliver 'message'/'close' events that were already in
+  510 |             // flight from the kernel — without removeAllListeners() they would
+  511 |             // bubble up to handlers that mutate state on `this` and corrupt
+  512 |             // the new connection. The handler-side `guard(ws === this.ws)`
+  513 |             // makes this safe even if removeAllListeners() somehow misses
+  514 |             // anything, but doing both is the production-grade pattern.
+  515 |             try { dying.removeAllListeners(); } catch {}
+  516 |             try { dying.close(); } catch {}
+  517 |         }
+  518 |     }
+  519 | }
+
+===== FILE: electron/audio/NodeWhisperSTT.ts | total lines: 136 =====
+    1 | import { EventEmitter } from 'events';
+    2 | import * as fs from 'fs';
+    3 | import * as path from 'path';
+    4 | import { app } from 'electron';
+    5 | 
+    6 | export interface NodeWhisperSTTConfig {
+    7 |   engineType: 'package' | 'manual';
+    8 |   selectedModel: string;
+    9 |   customModelPath: string;
+   10 |   endpointUrl: string;
+   11 | }
+   12 | 
+   13 | function float32ToWav(audio: Float32Array, sampleRate: number): Buffer {
+   14 |   const numChannels = 1;
+   15 |   const bitsPerSample = 16;
+   16 |   const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+   17 |   const blockAlign = numChannels * (bitsPerSample / 8);
+   18 |   const dataSize = audio.length * (bitsPerSample / 8);
+   19 |   const buffer = Buffer.alloc(44 + dataSize);
+   20 | 
+   21 |   buffer.write('RIFF', 0);
+   22 |   buffer.writeUInt32LE(36 + dataSize, 4);
+   23 |   buffer.write('WAVE', 8);
+   24 |   buffer.write('fmt ', 12);
+   25 |   buffer.writeUInt32LE(16, 16);
+   26 |   buffer.writeUInt16LE(1, 20);
+   27 |   buffer.writeUInt16LE(numChannels, 22);
+   28 |   buffer.writeUInt32LE(sampleRate, 24);
+   29 |   buffer.writeUInt32LE(byteRate, 28);
+   30 |   buffer.writeUInt16LE(blockAlign, 32);
+   31 |   buffer.writeUInt16LE(bitsPerSample, 34);
+   32 |   buffer.write('data', 36);
+   33 |   buffer.writeUInt32LE(dataSize, 40);
+   34 | 
+   35 |   for (let i = 0; i < audio.length; i++) {
+   36 |     const sample = Math.max(-1, Math.min(1, audio[i]));
+   37 |     const int16 = sample < 0 ? sample * 0x8000 : sample * 0x7FFF;
+   38 |     buffer.writeInt16LE(Math.round(int16), 44 + i * 2);
+   39 |   }
+   40 | 
+   41 |   return buffer;
+   42 | }
+   43 | 
+   44 | export class NodeWhisperSTT extends EventEmitter {
+   45 |   private _config: NodeWhisperSTTConfig | null = null;
+   46 |   private _tmpDir: string;
+   47 |   private _counter = 0;
+   48 | 
+   49 |   constructor(config?: NodeWhisperSTTConfig) {
+   50 |     super();
+   51 |     if (config) this._config = config;
+   52 |     this._tmpDir = path.join(app.getPath('userData'), 'whisper-tmp');
+   53 |     if (!fs.existsSync(this._tmpDir)) {
+   54 |       fs.mkdirSync(this._tmpDir, { recursive: true });
+   55 |     }
+   56 |   }
+   57 | 
+   58 |   updateConfig(config: NodeWhisperSTTConfig): void {
+   59 |     this._config = config;
+   60 |   }
+   61 | 
+   62 |   getConfig(): NodeWhisperSTTConfig | null {
+   63 |     return this._config;
+   64 |   }
+   65 | 
+   66 |   async transcribe(audio: Float32Array, sampleRate: number): Promise<{ text: string; segments: { start: number; end: number; speech: string }[] }> {
+   67 |     if (!this._config) {
+   68 |       this.emit('error', new Error('NodeWhisperSTT not configured'));
+   69 |       return { text: '', segments: [] };
+   70 |     }
+   71 | 
+   72 |     const wavPath = path.join(this._tmpDir, `chunk_${this._counter++}_${Date.now()}.wav`);
+   73 | 
+   74 |     try {
+   75 |       const wavBuffer = float32ToWav(audio, sampleRate);
+   76 |       fs.writeFileSync(wavPath, wavBuffer);
+   77 | 
+   78 |       let result: { text: string; segments: { start: number; end: number; speech: string }[] } = { text: '', segments: [] };
+   79 | 
+   80 |       if (this._config.engineType === 'manual' && this._config.endpointUrl) {
+   81 |         result = await this._transcribeViaEndpoint(wavPath);
+   82 |       } else {
+   83 |         result = await this._transcribeViaPackage(wavPath);
+   84 |       }
+   85 | 
+   86 |       return result;
+   87 |     } catch (err: any) {
+   88 |       this.emit('error', err);
+   89 |       return { text: '', segments: [] };
+   90 |     } finally {
+   91 |       try { fs.unlinkSync(wavPath); } catch {}
+   92 |     }
+   93 |   }
+   94 | 
+   95 |   private async _transcribeViaPackage(wavPath: string): Promise<{ text: string; segments: { start: number; end: number; speech: string }[] }> {
+   96 |     const { whisper } = require('whisper-node');
+   97 | 
+   98 |     const options: any = {};
+   99 |     if (this._config!.customModelPath) {
+  100 |       options.modelPath = this._config!.customModelPath;
+  101 |     } else if (this._config!.selectedModel) {
+  102 |       options.modelName = this._config!.selectedModel;
+  103 |     }
+  104 |     options.whisperOptions = { word_timestamps: false };
+  105 | 
+  106 |     const transcript = await whisper(wavPath, options);
+  107 |     const text = transcript.map((t: any) => t.speech).join(' ').trim();
+  108 |     return { text, segments: transcript || [] };
+  109 |   }
+  110 | 
+  111 |   private async _transcribeViaEndpoint(wavPath: string): Promise<{ text: string; segments: { start: number; end: number; speech: string }[] }> {
+  112 |     const audioBuffer = fs.readFileSync(wavPath);
+  113 |     const formData = new FormData();
+  114 |     const blob = new Blob([audioBuffer], { type: 'audio/wav' });
+  115 |     formData.append('file', blob, 'audio.wav');
+  116 | 
+  117 |     const res = await fetch(this._config!.endpointUrl, {
+  118 |       method: 'POST',
+  119 |       body: formData,
+  120 |       signal: AbortSignal.timeout(30000),
+  121 |     });
+  122 | 
+  123 |     if (!res.ok) {
+  124 |       throw new Error(`Whisper endpoint returned ${res.status}: ${res.statusText}`);
+  125 |     }
+  126 | 
+  127 |     const data = await res.json();
+  128 |     const text = (data.text || data.transcript || '').trim();
+  129 |     return { text, segments: data.segments || [] };
+  130 |   }
+  131 | 
+  132 |   destroy(): void {
+  133 |     this.removeAllListeners();
+  134 |     try { fs.rmSync(this._tmpDir, { recursive: true, force: true }); } catch {}
+  135 |   }
+  136 | }
+

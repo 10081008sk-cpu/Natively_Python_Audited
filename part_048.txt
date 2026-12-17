@@ -1,0 +1,2106 @@
+===== FILE: dist-electron/electron/main/SidecarManager.js | total lines: 385 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/main/SidecarManager.ts
+   20 | var SidecarManager_exports = {};
+   21 | __export(SidecarManager_exports, {
+   22 |   SidecarManager: () => SidecarManager,
+   23 |   getSidecarManager: () => getSidecarManager,
+   24 |   initializeSidecarManager: () => initializeSidecarManager,
+   25 |   shutdownSidecarManager: () => shutdownSidecarManager
+   26 | });
+   27 | module.exports = __toCommonJS(SidecarManager_exports);
+   28 | var import_events = require("events");
+   29 | var import_electron = require("electron");
+   30 | var SidecarManager = class extends import_events.EventEmitter {
+   31 |   sidecars = /* @__PURE__ */ new Map();
+   32 |   defaultConfig = {
+   33 |     maxRestarts: 3,
+   34 |     restartDelay: 1e3,
+   35 |     healthCheckInterval: 5e3,
+   36 |     healthCheckTimeout: 15e3
+   37 |   };
+   38 |   constructor() {
+   39 |     super();
+   40 |   }
+   41 |   registerSidecar(config) {
+   42 |     const mergedConfig = { ...this.defaultConfig, ...config };
+   43 |     this.sidecars.set(config.id, {
+   44 |       config: mergedConfig,
+   45 |       process: null,
+   46 |       state: {
+   47 |         id: config.id,
+   48 |         status: "stopped",
+   49 |         restartCount: 0,
+   50 |         lastHeartbeat: 0,
+   51 |         uptime: 0
+   52 |       },
+   53 |       messagePort: null,
+   54 |       heartbeatTimer: null,
+   55 |       restartTimer: null,
+   56 |       pendingRequests: /* @__PURE__ */ new Map()
+   57 |     });
+   58 |     console.log(`[SidecarManager] Registered sidecar: ${config.id}`);
+   59 |   }
+   60 |   async startSidecar(id) {
+   61 |     const sidecar = this.sidecars.get(id);
+   62 |     if (!sidecar) {
+   63 |       throw new Error(`Sidecar not registered: ${id}`);
+   64 |     }
+   65 |     if (sidecar.state.status === "running" || sidecar.state.status === "starting") {
+   66 |       console.log(`[SidecarManager] ${id} already running`);
+   67 |       return;
+   68 |     }
+   69 |     sidecar.state.status = "starting";
+   70 |     sidecar.state.startTime = Date.now();
+   71 |     sidecar.state.restartCount = 0;
+   72 |     this.emitStateChange(id);
+   73 |     try {
+   74 |       await this.forkProcess(id);
+   75 |     } catch (error) {
+   76 |       sidecar.state.status = "failed";
+   77 |       sidecar.state.lastError = error instanceof Error ? error.message : String(error);
+   78 |       this.emitStateChange(id);
+   79 |       throw error;
+   80 |     }
+   81 |   }
+   82 |   async forkProcess(id) {
+   83 |     const sidecar = this.sidecars.get(id);
+   84 |     const { config } = sidecar;
+   85 |     return new Promise((resolve, reject) => {
+   86 |       try {
+   87 |         const childProcess = import_electron.utilityProcess.fork(config.entryPoint, config.args || [], {
+   88 |           env: {
+   89 |             ...process.env,
+   90 |             NODE_ENV: process.env.NODE_ENV || "production",
+   91 |             ...config.env
+   92 |           },
+   93 |           stdio: ["pipe", "pipe", "pipe", "ipc"]
+   94 |         });
+   95 |         sidecar.process = childProcess;
+   96 |         sidecar.state.pid = childProcess.pid;
+   97 |         const { port1, port2 } = new import_electron.MessageChannelMain();
+   98 |         sidecar.messagePort = port1;
+   99 |         childProcess.postMessage({ type: "port", port: port2 }, [port2]);
+  100 |         port1.on("message", (message) => {
+  101 |           this.handleSidecarMessage(id, message);
+  102 |         });
+  103 |         port1.on("close", () => {
+  104 |           console.log(`[SidecarManager] MessagePort closed for ${id}`);
+  105 |         });
+  106 |         port1.on("error", (error) => {
+  107 |           console.error(`[SidecarManager] MessagePort error for ${id}:`, error);
+  108 |         });
+  109 |         childProcess.on("spawn", () => {
+  110 |           console.log(`[SidecarManager] ${id} spawned (PID: ${childProcess.pid})`);
+  111 |         });
+  112 |         childProcess.on("exit", (code, signal) => {
+  113 |           console.log(`[SidecarManager] ${id} exited: code=${code}, signal=${signal}`);
+  114 |           this.handleProcessExit(id, code, signal);
+  115 |         });
+  116 |         childProcess.on("error", (error) => {
+  117 |           console.error(`[SidecarManager] ${id} process error:`, error);
+  118 |         });
+  119 |         childProcess.postMessage({
+  120 |           type: "config",
+  121 |           config: config.args ? { args: config.args } : {}
+  122 |         });
+  123 |         const readyTimeout = setTimeout(() => {
+  124 |           reject(new Error(`${id} failed to initialize within 30s`));
+  125 |         }, 3e4);
+  126 |         const readyHandler = (message) => {
+  127 |           if (message.type === "ready") {
+  128 |             clearTimeout(readyTimeout);
+  129 |             port1.off("message", readyHandler);
+  130 |             sidecar.state.status = "running";
+  131 |             sidecar.state.lastHeartbeat = Date.now();
+  132 |             this.startHealthCheck(id);
+  133 |             this.emitStateChange(id);
+  134 |             resolve();
+  135 |           }
+  136 |         };
+  137 |         port1.on("message", readyHandler);
+  138 |       } catch (error) {
+  139 |         reject(error);
+  140 |       }
+  141 |     });
+  142 |   }
+  143 |   handleSidecarMessage(id, message) {
+  144 |     const sidecar = this.sidecars.get(id);
+  145 |     sidecar.state.lastHeartbeat = Date.now();
+  146 |     if (message.requestId && sidecar.pendingRequests.has(message.requestId)) {
+  147 |       const pending = sidecar.pendingRequests.get(message.requestId);
+  148 |       clearTimeout(pending.timeout);
+  149 |       sidecar.pendingRequests.delete(message.requestId);
+  150 |       if (message.success) {
+  151 |         pending.resolve(message.data);
+  152 |       } else {
+  153 |         const error = new Error(message.error?.message || "Unknown error");
+  154 |         error.code = message.error?.code;
+  155 |         pending.reject(error);
+  156 |       }
+  157 |       return;
+  158 |     }
+  159 |     switch (message.type) {
+  160 |       case "stt:token":
+  161 |       case "vad:speech_start":
+  162 |       case "vad:speech_end":
+  163 |       case "stt:status":
+  164 |         this.emit(message.type, { ...message, sidecarId: id });
+  165 |         break;
+  166 |       case "ready":
+  167 |         console.log(`[SidecarManager] ${id} ready`);
+  168 |         break;
+  169 |       case "error":
+  170 |         this.handleSidecarError(id, message.error);
+  171 |         break;
+  172 |       case "stats":
+  173 |         this.emit("stats", { ...message.data, sidecarId: id });
+  174 |         break;
+  175 |       case "pong":
+  176 |         break;
+  177 |     }
+  178 |   }
+  179 |   handleSidecarError(id, error) {
+  180 |     const sidecar = this.sidecars.get(id);
+  181 |     sidecar.state.lastError = error?.message || String(error);
+  182 |     console.error(`[SidecarManager] ${id} error:`, error);
+  183 |     this.emit("error", { sidecarId: id, error });
+  184 |   }
+  185 |   handleProcessExit(id, code, signal) {
+  186 |     const sidecar = this.sidecars.get(id);
+  187 |     sidecar.process = null;
+  188 |     sidecar.state.pid = void 0;
+  189 |     if (sidecar.state.status === "stopping" || sidecar.state.status === "stopped") {
+  190 |       sidecar.state.status = "stopped";
+  191 |       this.emitStateChange(id);
+  192 |       return;
+  193 |     }
+  194 |     const errorMsg = `Process exited: code=${code}, signal=${signal}`;
+  195 |     sidecar.state.lastError = errorMsg;
+  196 |     sidecar.state.status = "failed";
+  197 |     console.error(`[SidecarManager] ${id} crashed:`, errorMsg);
+  198 |     this.emitStateChange(id);
+  199 |     if (signal === "SIGSEGV" || code === 139 || code === -11) {
+  200 |       console.error(`[SidecarManager] ${id} SEGFAULT detected!`);
+  201 |       this.emit("segfault", { sidecarId: id, code, signal });
+  202 |     }
+  203 |     this.scheduleRestart(id);
+  204 |   }
+  205 |   scheduleRestart(id) {
+  206 |     const sidecar = this.sidecars.get(id);
+  207 |     const config = sidecar.config;
+  208 |     if (sidecar.state.restartCount >= config.maxRestarts) {
+  209 |       console.error(`[SidecarManager] ${id} max restarts exceeded`);
+  210 |       sidecar.state.status = "failed";
+  211 |       sidecar.state.lastError = `Max restarts (${config.maxRestarts}) exceeded`;
+  212 |       this.emitStateChange(id);
+  213 |       this.emit("maxRestartsExceeded", { sidecarId: id });
+  214 |       return;
+  215 |     }
+  216 |     if (sidecar.restartTimer) {
+  217 |       clearTimeout(sidecar.restartTimer);
+  218 |     }
+  219 |     const delay = Math.min(
+  220 |       config.restartDelay * Math.pow(2, sidecar.state.restartCount),
+  221 |       3e4
+  222 |     );
+  223 |     console.log(`[SidecarManager] Scheduling ${id} restart in ${delay}ms (attempt ${sidecar.state.restartCount + 1}/${config.maxRestarts})`);
+  224 |     sidecar.state.status = "restarting";
+  225 |     this.emitStateChange(id);
+  226 |     this.emit("restarting", { sidecarId: id, attempt: sidecar.state.restartCount + 1 });
+  227 |     sidecar.restartTimer = setTimeout(async () => {
+  228 |       sidecar.state.restartCount++;
+  229 |       try {
+  230 |         await this.startSidecar(id);
+  231 |       } catch (error) {
+  232 |         console.error(`[SidecarManager] ${id} restart failed:`, error);
+  233 |         this.scheduleRestart(id);
+  234 |       }
+  235 |     }, config.restartDelay);
+  236 |   }
+  237 |   startHealthCheck(id) {
+  238 |     const sidecar = this.sidecars.get(id);
+  239 |     const config = sidecar.config;
+  240 |     if (sidecar.heartbeatTimer) {
+  241 |       clearInterval(sidecar.heartbeatTimer);
+  242 |     }
+  243 |     sidecar.heartbeatTimer = setInterval(() => {
+  244 |       const now = Date.now();
+  245 |       const timeSinceHeartbeat = now - sidecar.state.lastHeartbeat;
+  246 |       if (timeSinceHeartbeat > config.healthCheckTimeout) {
+  247 |         console.warn(`[SidecarManager] ${id} heartbeat timeout (${timeSinceHeartbeat}ms)`);
+  248 |         this.handleHealthCheckTimeout(id);
+  249 |       } else if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  250 |         sidecar.messagePort.postMessage({ type: "ping", timestamp: Date.now() });
+  251 |       }
+  252 |     }, config.healthCheckInterval);
+  253 |   }
+  254 |   handleHealthCheckTimeout(id) {
+  255 |     console.error(`[SidecarManager] ${id} health check timeout - forcing restart`);
+  256 |     this.forceRestart(id);
+  257 |   }
+  258 |   forceRestart(id) {
+  259 |     const sidecar = this.sidecars.get(id);
+  260 |     if (sidecar.heartbeatTimer) {
+  261 |       clearInterval(sidecar.heartbeatTimer);
+  262 |       sidecar.heartbeatTimer = null;
+  263 |     }
+  264 |     if (sidecar.process) {
+  265 |       sidecar.process.kill("SIGKILL");
+  266 |       sidecar.process = null;
+  267 |     }
+  268 |     if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  269 |       sidecar.messagePort.close();
+  270 |       sidecar.messagePort = null;
+  271 |     }
+  272 |     sidecar.state.status = "restarting";
+  273 |     this.emitStateChange(id);
+  274 |     this.scheduleRestart(id);
+  275 |   }
+  276 |   async stopSidecar(id) {
+  277 |     const sidecar = this.sidecars.get(id);
+  278 |     if (sidecar.heartbeatTimer) {
+  279 |       clearInterval(sidecar.heartbeatTimer);
+  280 |       sidecar.heartbeatTimer = null;
+  281 |     }
+  282 |     if (sidecar.restartTimer) {
+  283 |       clearTimeout(sidecar.restartTimer);
+  284 |       sidecar.restartTimer = null;
+  285 |     }
+  286 |     sidecar.state.status = "stopping";
+  287 |     this.emitStateChange(id);
+  288 |     if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  289 |       sidecar.messagePort.close();
+  290 |       sidecar.messagePort = null;
+  291 |     }
+  292 |     if (sidecar.process) {
+  293 |       sidecar.process.kill("SIGTERM");
+  294 |       sidecar.process = null;
+  295 |     }
+  296 |     for (const [, pending] of sidecar.pendingRequests) {
+  297 |       clearTimeout(pending.timeout);
+  298 |       pending.reject(new Error("Sidecar stopped"));
+  299 |     }
+  300 |     sidecar.pendingRequests.clear();
+  301 |     sidecar.state.status = "stopped";
+  302 |     sidecar.state.pid = void 0;
+  303 |     this.emitStateChange(id);
+  304 |   }
+  305 |   async stopAll() {
+  306 |     await Promise.all(
+  307 |       Array.from(this.sidecars.keys()).map((id) => this.stopSidecar(id))
+  308 |     );
+  309 |   }
+  310 |   async sendMessage(id, message, timeout = 3e4) {
+  311 |     const sidecar = this.sidecars.get(id);
+  312 |     if (!sidecar.messagePort || sidecar.messagePort.destroyed || sidecar.state.status !== "running") {
+  313 |       throw new Error(`Sidecar ${id} not available`);
+  314 |     }
+  315 |     const requestId = `req-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  316 |     return new Promise((resolve, reject) => {
+  317 |       const timeoutHandle = setTimeout(() => {
+  318 |         sidecar.pendingRequests.delete(requestId);
+  319 |         reject(new Error(`Request timeout after ${timeout}ms`));
+  320 |       }, timeout);
+  321 |       sidecar.pendingRequests.set(requestId, { resolve, reject, timeout: timeoutHandle });
+  322 |       sidecar.messagePort.postMessage({
+  323 |         ...message,
+  324 |         requestId,
+  325 |         timestamp: Date.now()
+  326 |       });
+  327 |     });
+  328 |   }
+  329 |   broadcast(message) {
+  330 |     for (const [id, sidecar] of this.sidecars) {
+  331 |       if (sidecar.messagePort && !sidecar.messagePort.destroyed) {
+  332 |         sidecar.messagePort.postMessage(message);
+  333 |       }
+  334 |     }
+  335 |   }
+  336 |   getState(id) {
+  337 |     return { ...this.sidecars.get(id).state };
+  338 |   }
+  339 |   getAllStates() {
+  340 |     const states = /* @__PURE__ */ new Map();
+  341 |     for (const [id, sidecar] of this.sidecars) {
+  342 |       states.set(id, { ...sidecar.state });
+  343 |     }
+  344 |     return states;
+  345 |   }
+  346 |   isHealthy(id) {
+  347 |     const sidecar = this.sidecars.get(id);
+  348 |     return sidecar.state.status === "running" && Date.now() - sidecar.state.lastHeartbeat < sidecar.config.healthCheckTimeout;
+  349 |   }
+  350 |   emitStateChange(id) {
+  351 |     this.emit("stateChange", this.getState(id));
+  352 |   }
+  353 |   getSidecarIds() {
+  354 |     return Array.from(this.sidecars.keys());
+  355 |   }
+  356 |   async shutdown() {
+  357 |     await this.stopAll();
+  358 |     this.removeAllListeners();
+  359 |   }
+  360 | };
+  361 | var sidecarManagerInstance = null;
+  362 | function getSidecarManager() {
+  363 |   if (!sidecarManagerInstance) {
+  364 |     sidecarManagerInstance = new SidecarManager();
+  365 |   }
+  366 |   return sidecarManagerInstance;
+  367 | }
+  368 | function initializeSidecarManager() {
+  369 |   sidecarManagerInstance = new SidecarManager();
+  370 |   return sidecarManagerInstance;
+  371 | }
+  372 | function shutdownSidecarManager() {
+  373 |   if (sidecarManagerInstance) {
+  374 |     sidecarManagerInstance.shutdown().catch(console.error);
+  375 |     sidecarManagerInstance = null;
+  376 |   }
+  377 | }
+  378 | // Annotate the CommonJS export names for ESM import in node:
+  379 | 0 && (module.exports = {
+  380 |   SidecarManager,
+  381 |   getSidecarManager,
+  382 |   initializeSidecarManager,
+  383 |   shutdownSidecarManager
+  384 | });
+  385 | //# sourceMappingURL=SidecarManager.js.map
+
+===== FILE: dist-electron/electron/onnx/EmbeddingEngine.js | total lines: 420 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/onnx/EmbeddingEngine.ts
+   30 | var EmbeddingEngine_exports = {};
+   31 | __export(EmbeddingEngine_exports, {
+   32 |   EmbeddingEngine: () => EmbeddingEngine,
+   33 |   default: () => EmbeddingEngine_default,
+   34 |   embeddingEngine: () => embeddingEngine
+   35 | });
+   36 | module.exports = __toCommonJS(EmbeddingEngine_exports);
+   37 | var ort = __toESM(require("onnxruntime-node"));
+   38 | var import_path = __toESM(require("path"));
+   39 | var import_fs = __toESM(require("fs"));
+   40 | var SPECIAL_TOKENS = {
+   41 |   "[PAD]": 0,
+   42 |   "[UNK]": 1,
+   43 |   "[CLS]": 101,
+   44 |   "[SEP]": 102
+   45 | };
+   46 | var VOCAB = {
+   47 |   ...SPECIAL_TOKENS,
+   48 |   "the": 2,
+   49 |   "a": 3,
+   50 |   "an": 4,
+   51 |   "is": 5,
+   52 |   "are": 6,
+   53 |   "was": 7,
+   54 |   "were": 8,
+   55 |   "be": 9,
+   56 |   "been": 10,
+   57 |   "being": 11,
+   58 |   "have": 12,
+   59 |   "has": 13,
+   60 |   "had": 14,
+   61 |   "do": 15,
+   62 |   "does": 16,
+   63 |   "did": 17,
+   64 |   "will": 18,
+   65 |   "would": 19,
+   66 |   "could": 20,
+   67 |   "should": 21,
+   68 |   "may": 22,
+   69 |   "might": 23,
+   70 |   "can": 24,
+   71 |   "shall": 25,
+   72 |   "to": 26,
+   73 |   "of": 27,
+   74 |   "in": 28,
+   75 |   "for": 29,
+   76 |   "on": 30,
+   77 |   "with": 31,
+   78 |   "at": 32,
+   79 |   "by": 33,
+   80 |   "from": 34,
+   81 |   "as": 35,
+   82 |   "into": 36,
+   83 |   "through": 37,
+   84 |   "during": 38,
+   85 |   "before": 39,
+   86 |   "after": 40,
+   87 |   "above": 41,
+   88 |   "below": 42,
+   89 |   "between": 43,
+   90 |   "under": 44,
+   91 |   "again": 45,
+   92 |   "further": 46,
+   93 |   "then": 47,
+   94 |   "once": 48,
+   95 |   "here": 49,
+   96 |   "there": 50,
+   97 |   "when": 51,
+   98 |   "where": 52,
+   99 |   "why": 53,
+  100 |   "how": 54,
+  101 |   "all": 55,
+  102 |   "each": 56,
+  103 |   "every": 57,
+  104 |   "both": 58,
+  105 |   "few": 59,
+  106 |   "more": 60,
+  107 |   "most": 61,
+  108 |   "other": 62,
+  109 |   "some": 63,
+  110 |   "such": 64,
+  111 |   "no": 65,
+  112 |   "nor": 66,
+  113 |   "not": 67,
+  114 |   "only": 68,
+  115 |   "own": 69,
+  116 |   "same": 70,
+  117 |   "so": 71,
+  118 |   "than": 72,
+  119 |   "too": 73,
+  120 |   "very": 74,
+  121 |   "just": 75,
+  122 |   "because": 76,
+  123 |   "about": 77,
+  124 |   "if": 78,
+  125 |   "or": 79,
+  126 |   "but": 80,
+  127 |   "and": 81,
+  128 |   "up": 82,
+  129 |   "down": 83,
+  130 |   "out": 84,
+  131 |   "off": 85,
+  132 |   "over": 86,
+  133 |   "what": 94,
+  134 |   "which": 95,
+  135 |   "who": 96,
+  136 |   "whom": 97,
+  137 |   "this": 98,
+  138 |   "that": 99,
+  139 |   "these": 100,
+  140 |   "those": 103,
+  141 |   "i": 104,
+  142 |   "me": 105,
+  143 |   "my": 106,
+  144 |   "myself": 107,
+  145 |   "we": 108,
+  146 |   "our": 109,
+  147 |   "ours": 110,
+  148 |   "ourselves": 111,
+  149 |   "you": 112,
+  150 |   "your": 113,
+  151 |   "yours": 114,
+  152 |   "yourself": 115,
+  153 |   "yourselves": 116,
+  154 |   "he": 117,
+  155 |   "him": 118,
+  156 |   "his": 119,
+  157 |   "himself": 120,
+  158 |   "she": 121,
+  159 |   "her": 122,
+  160 |   "hers": 123,
+  161 |   "herself": 124,
+  162 |   "it": 125,
+  163 |   "its": 126,
+  164 |   "itself": 127,
+  165 |   "they": 128,
+  166 |   "them": 129,
+  167 |   "their": 130,
+  168 |   "theirs": 131,
+  169 |   "themselves": 132,
+  170 |   "please": 137,
+  171 |   "thank": 138,
+  172 |   "yes": 139,
+  173 |   "hello": 141,
+  174 |   "hi": 142,
+  175 |   "goodbye": 143,
+  176 |   "meeting": 144,
+  177 |   "team": 145,
+  178 |   "project": 146,
+  179 |   "status": 148,
+  180 |   "done": 149,
+  181 |   "todo": 150,
+  182 |   "blocker": 151,
+  183 |   "issue": 152,
+  184 |   "bug": 153,
+  185 |   "fix": 154,
+  186 |   "feature": 155,
+  187 |   "release": 156,
+  188 |   "deploy": 157,
+  189 |   "build": 158,
+  190 |   "test": 159,
+  191 |   "code": 160,
+  192 |   "review": 161,
+  193 |   "merge": 162,
+  194 |   "push": 163,
+  195 |   "pull": 164,
+  196 |   "commit": 165,
+  197 |   "branch": 166,
+  198 |   "main": 167,
+  199 |   "dev": 168,
+  200 |   "staging": 169,
+  201 |   "production": 170,
+  202 |   "api": 171,
+  203 |   "endpoint": 172,
+  204 |   "route": 173,
+  205 |   "database": 174,
+  206 |   "schema": 175,
+  207 |   "query": 176,
+  208 |   "server": 177,
+  209 |   "client": 178,
+  210 |   "frontend": 179,
+  211 |   "backend": 180,
+  212 |   "ui": 181,
+  213 |   "ux": 182,
+  214 |   "design": 183,
+  215 |   "spec": 184,
+  216 |   "requirement": 185,
+  217 |   "deadline": 186,
+  218 |   "sprint": 187,
+  219 |   "backlog": 188,
+  220 |   "standup": 189,
+  221 |   "retro": 190,
+  222 |   "demo": 191,
+  223 |   "stakeholder": 192,
+  224 |   "customer": 193,
+  225 |   "user": 194,
+  226 |   "feedback": 195,
+  227 |   "priority": 196,
+  228 |   "critical": 197,
+  229 |   "high": 198,
+  230 |   "medium": 199,
+  231 |   "low": 200,
+  232 |   "time": 201,
+  233 |   "date": 202,
+  234 |   "week": 203,
+  235 |   "month": 204,
+  236 |   "quarter": 205,
+  237 |   "year": 206,
+  238 |   "today": 207,
+  239 |   "tomorrow": 208,
+  240 |   "yesterday": 209,
+  241 |   "next": 210,
+  242 |   "last": 211,
+  243 |   "current": 212,
+  244 |   "previous": 213,
+  245 |   "new": 214,
+  246 |   "old": 215,
+  247 |   "start": 216,
+  248 |   "end": 217,
+  249 |   "begin": 218,
+  250 |   "finish": 219,
+  251 |   "continue": 220,
+  252 |   "stop": 221,
+  253 |   "pause": 222,
+  254 |   "resume": 223,
+  255 |   "plan": 224,
+  256 |   "discuss": 225,
+  257 |   "decide": 226,
+  258 |   "confirm": 227,
+  259 |   "approve": 228,
+  260 |   "reject": 229,
+  261 |   "agree": 230,
+  262 |   "disagree": 231,
+  263 |   "suggest": 232,
+  264 |   "propose": 233,
+  265 |   "recommend": 234,
+  266 |   "question": 235,
+  267 |   "answer": 236,
+  268 |   "explain": 237,
+  269 |   "clarify": 238,
+  270 |   "summarize": 239,
+  271 |   "report": 240,
+  272 |   "document": 241,
+  273 |   "share": 242,
+  274 |   "send": 243,
+  275 |   "receive": 244,
+  276 |   "create": 245,
+  277 |   "delete": 246,
+  278 |   "update": 247,
+  279 |   "read": 248,
+  280 |   "write": 249,
+  281 |   "run": 250,
+  282 |   "configure": 251,
+  283 |   "setup": 252,
+  284 |   "install": 253,
+  285 |   "upgrade": 254,
+  286 |   "migrate": 255
+  287 | };
+  288 | var HASH_BASE = 1e4;
+  289 | var MAX_SEQ_LEN = 256;
+  290 | var PUNCTUATION_REGEX = /[^\w\s<>[\]/]/g;
+  291 | function hashToken(token) {
+  292 |   let hash = 0;
+  293 |   for (let i = 0; i < token.length; i++) {
+  294 |     hash = (hash << 5) - hash + token.charCodeAt(i);
+  295 |     hash |= 0;
+  296 |   }
+  297 |   return HASH_BASE + Math.abs(hash) % 2e4;
+  298 | }
+  299 | function tokenize(text) {
+  300 |   const cleaned = text.toLowerCase().replace(PUNCTUATION_REGEX, " ");
+  301 |   return cleaned.split(/\s+/).filter((t) => t.length > 0);
+  302 | }
+  303 | function tokensToIds(tokens) {
+  304 |   const ids = [SPECIAL_TOKENS["[CLS]"]];
+  305 |   for (const token of tokens) {
+  306 |     const id = VOCAB[token];
+  307 |     ids.push(id !== void 0 ? id : hashToken(token));
+  308 |     if (ids.length >= MAX_SEQ_LEN - 1) break;
+  309 |   }
+  310 |   ids.push(SPECIAL_TOKENS["[SEP]"]);
+  311 |   return ids;
+  312 | }
+  313 | function resolveModelPath() {
+  314 |   const envVar = process.env["NATIVELY_MODEL_PATH"];
+  315 |   if (envVar && import_fs.default.existsSync(envVar)) return envVar;
+  316 |   const candidates = [
+  317 |     import_path.default.join(__dirname, "../assets/model.onnx"),
+  318 |     import_path.default.join(__dirname, "../../assets/model.onnx"),
+  319 |     import_path.default.join(__dirname, "../../../assets/model.onnx"),
+  320 |     import_path.default.join(process.cwd(), "assets/model.onnx")
+  321 |   ];
+  322 |   const localAsset = import_path.default.resolve(process.cwd(), "assets/model.onnx");
+  323 |   if (import_fs.default.existsSync(localAsset)) return localAsset;
+  324 |   for (const c of candidates) {
+  325 |     if (import_fs.default.existsSync(c)) return c;
+  326 |   }
+  327 |   return candidates[0];
+  328 | }
+  329 | var EmbeddingEngine = class {
+  330 |   session = null;
+  331 |   _ready = false;
+  332 |   loadingPromise = null;
+  333 |   modelPath;
+  334 |   constructor() {
+  335 |     this.modelPath = resolveModelPath();
+  336 |   }
+  337 |   isReady() {
+  338 |     return this._ready && this.session !== null;
+  339 |   }
+  340 |   async ensureLoaded() {
+  341 |     return this._ensureLoaded();
+  342 |   }
+  343 |   async _ensureLoaded() {
+  344 |     if (this.session) return;
+  345 |     if (this.loadingPromise) {
+  346 |       await this.loadingPromise;
+  347 |       return;
+  348 |     }
+  349 |     this.loadingPromise = (async () => {
+  350 |       if (!import_fs.default.existsSync(this.modelPath)) {
+  351 |         console.warn(`[EmbeddingEngine] Model file not found at ${this.modelPath}. Embedding will be unavailable.`);
+  352 |         return;
+  353 |       }
+  354 |       try {
+  355 |         this.session = await ort.InferenceSession.create(this.modelPath);
+  356 |         this._ready = true;
+  357 |         console.log("[EmbeddingEngine] ONNX model loaded successfully");
+  358 |       } catch (err) {
+  359 |         console.error("[EmbeddingEngine] Failed to load ONNX model:", err);
+  360 |         this._ready = false;
+  361 |       }
+  362 |     })();
+  363 |     try {
+  364 |       await this.loadingPromise;
+  365 |     } catch {
+  366 |       this.loadingPromise = null;
+  367 |     }
+  368 |   }
+  369 |   async getEmbedding(text) {
+  370 |     await this._ensureLoaded();
+  371 |     if (!this.session) {
+  372 |       throw new Error("[EmbeddingEngine] Model is not loaded. Cannot generate embedding.");
+  373 |     }
+  374 |     const tokens = tokenize(text);
+  375 |     const inputIds = tokensToIds(tokens);
+  376 |     const seqLen = inputIds.length;
+  377 |     const attentionMask = new Array(seqLen).fill(1);
+  378 |     const tokenTypeIds = new Array(seqLen).fill(0);
+  379 |     const inputIdsTensor = new ort.Tensor("int64", BigInt64Array.from(inputIds.map(BigInt)), [1, seqLen]);
+  380 |     const attentionMaskTensor = new ort.Tensor("int64", BigInt64Array.from(attentionMask.map(BigInt)), [1, seqLen]);
+  381 |     const tokenTypeIdsTensor = new ort.Tensor("int64", BigInt64Array.from(tokenTypeIds.map(BigInt)), [1, seqLen]);
+  382 |     const feeds = {
+  383 |       input_ids: inputIdsTensor,
+  384 |       attention_mask: attentionMaskTensor,
+  385 |       token_type_ids: tokenTypeIdsTensor
+  386 |     };
+  387 |     try {
+  388 |       const results = await this.session.run(feeds);
+  389 |       const output = results[this.session.outputNames[0]];
+  390 |       return new Float32Array(output.data);
+  391 |     } catch (err) {
+  392 |       console.error("[EmbeddingEngine] Inference failed:", err);
+  393 |       throw err;
+  394 |     }
+  395 |   }
+  396 |   cosineSimilarity(a, b) {
+  397 |     if (a.length !== b.length) {
+  398 |       throw new Error(`Dimension mismatch: ${a.length} vs ${b.length}`);
+  399 |     }
+  400 |     let dotProduct = 0;
+  401 |     let normA = 0;
+  402 |     let normB = 0;
+  403 |     for (let i = 0; i < a.length; i++) {
+  404 |       dotProduct += a[i] * b[i];
+  405 |       normA += a[i] * a[i];
+  406 |       normB += b[i] * b[i];
+  407 |     }
+  408 |     const magnitude = Math.sqrt(normA) * Math.sqrt(normB);
+  409 |     if (magnitude === 0) return 0;
+  410 |     return dotProduct / magnitude;
+  411 |   }
+  412 | };
+  413 | var embeddingEngine = new EmbeddingEngine();
+  414 | var EmbeddingEngine_default = EmbeddingEngine;
+  415 | // Annotate the CommonJS export names for ESM import in node:
+  416 | 0 && (module.exports = {
+  417 |   EmbeddingEngine,
+  418 |   embeddingEngine
+  419 | });
+  420 | //# sourceMappingURL=EmbeddingEngine.js.map
+
+===== FILE: dist-electron/electron/preload/index.js | total lines: 193 =====
+    1 | // electron/preload/index.ts
+    2 | var import_electron = require("electron");
+    3 | var transcriptPort = null;
+    4 | var transcriptListeners = /* @__PURE__ */ new Map();
+    5 | import_electron.ipcRenderer.on("transcript:port", (event, port) => {
+    6 |   transcriptPort = port;
+    7 |   port.onmessage = (event2) => {
+    8 |     const message = event2.data;
+    9 |     const listeners = transcriptListeners.get(message.type) || /* @__PURE__ */ new Set();
+   10 |     for (const listener of listeners) {
+   11 |       try {
+   12 |         listener(message);
+   13 |       } catch (error) {
+   14 |         console.error("[Preload] Transcript listener error:", error);
+   15 |       }
+   16 |     }
+   17 |   };
+   18 |   transcriptPort.start();
+   19 | });
+   20 | function createIPCWrapper() {
+   21 |   const pendingRequests = /* @__PURE__ */ new Map();
+   22 |   let requestCounter = 0;
+   23 |   function invoke(channel, ...args) {
+   24 |     return new Promise((resolve, reject) => {
+   25 |       const requestId = `req-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+   26 |       const timeout = setTimeout(() => {
+   27 |         pendingRequests.delete(requestId);
+   28 |         reject(new Error(`IPC timeout on channel ${channel}`));
+   29 |       }, 3e4);
+   30 |       const pending = { resolve, reject, timeout };
+   31 |       const requestIdStr = `req-${++requestCounter}`;
+   32 |       const pendingRequestsMap = window.__ipcPendingRequests || /* @__PURE__ */ new Map();
+   33 |       pendingRequestsMap.set(requestIdStr, { resolve, reject, timeout });
+   34 |       window.__ipcPendingRequests = pendingRequestsMap;
+   35 |       import_electron.ipcRenderer.send("ipc:invoke", { channel, args, requestId: requestIdStr });
+   36 |     });
+   37 |   }
+   38 |   import_electron.ipcRenderer.on("ipc:response", (event, response) => {
+   39 |     if (response.requestId) {
+   40 |       const pendingRequestsMap = window.__ipcPendingRequests;
+   41 |       if (pendingRequestsMap && pendingRequestsMap.has(response.requestId)) {
+   42 |         const pending = pendingRequestsMap.get(response.requestId);
+   43 |         clearTimeout(pending.timeout);
+   44 |         pendingRequestsMap.delete(response.requestId);
+   45 |         if (response.success) {
+   46 |           pending.resolve(response.data);
+   47 |         } else {
+   48 |           const error = new Error(response.error?.message || "IPC error");
+   49 |           error.code = response.error?.code;
+   50 |           pending.reject(error);
+   51 |         }
+   52 |       }
+   53 |     }
+   54 |   });
+   55 |   import_electron.ipcRenderer.on("ipc:event", (event, message) => {
+   56 |     window.dispatchEvent(new CustomEvent(`ipc:${message.channel}`, { detail: message.data }));
+   57 |   });
+   58 |   return {
+   59 |     invoke,
+   60 |     on: (channel, listener) => {
+   61 |       window.addEventListener(`ipc:${channel}`, (event) => listener(event.detail));
+   62 |       return () => window.removeEventListener(`ipc:${channel}`, listener);
+   63 |     },
+   64 |     send: (channel, ...args) => {
+   65 |       import_electron.ipcRenderer.send("ipc:send", { channel, args });
+   66 |     }
+   67 |   };
+   68 | }
+   69 | var ipc = createIPCWrapper();
+   70 | var electronAPI = {
+   71 |   // Knowledge Base
+   72 |   knowledgeBase: {
+   73 |     search: (query, context, threshold) => ipc.invoke("knowledge-base:search", query, context, threshold),
+   74 |     add: (entry) => ipc.invoke("knowledge-base:add", entry),
+   75 |     import: (filePath) => ipc.invoke("knowledge-base:import", filePath),
+   76 |     getFiles: () => ipc.invoke("knowledge-base:files"),
+   77 |     clear: () => ipc.invoke("knowledge-base:clear")
+   78 |   },
+   79 |   // Intelligent Router
+   80 |   router: {
+   81 |     route: (request) => ipc.invoke("router:route", request),
+   82 |     getStatus: () => ipc.invoke("router:status"),
+   83 |     resetCircuits: () => ipc.invoke("circuit-breaker:reset"),
+   84 |     enableProvider: (id) => ipc.invoke("router:enable", id),
+   85 |     disableProvider: (id) => ipc.invoke("router:disable", id),
+   86 |     getProviders: () => ipc.invoke("router:providers")
+   87 |   },
+   88 |   // Speech Provider
+   89 |   speech: {
+   90 |     validate: (providerId) => ipc.invoke("speech:validate", providerId),
+   91 |     health: (providerId) => ipc.invoke("speech:health", providerId),
+   92 |     validateAll: () => ipc.invoke("speech:validate-all")
+   93 |   },
+   94 |   // Circuit Breaker
+   95 |   circuitBreaker: {
+   96 |     getStatus: () => ipc.invoke("circuit-breaker:status"),
+   97 |     reset: (providerId) => ipc.invoke("circuit-breaker:reset", providerId)
+   98 |   },
+   99 |   // Error Handling
+  100 |   error: {
+  101 |     report: (error, context) => ipc.invoke("error:report", error, context)
+  102 |   },
+  103 |   // Window Management
+  104 |   window: {
+  105 |     create: (id, url, options) => ipc.invoke("window:create", id, url, options),
+  106 |     show: (id) => ipc.invoke("window:show", id),
+  107 |     hide: (id) => ipc.invoke("window:hide", id),
+  108 |     close: (id) => ipc.invoke("window:close", id),
+  109 |     getMetrics: (id) => ipc.invoke("window:metrics", id)
+  110 |   },
+  111 |   // Settings
+  112 |   settings: {
+  113 |     getKnowledgeBase: () => ipc.invoke("settings:knowledge-base")
+  114 |   },
+  115 |   // Notifications
+  116 |   notification: {
+  117 |     action: (notificationId, action) => ipc.invoke("notification:action", notificationId, action)
+  118 |   },
+  119 |   // Transcript Streaming
+  120 |   transcript: {
+  121 |     onToken: (callback) => {
+  122 |       const listeners = transcriptListeners.get("stt:token") || /* @__PURE__ */ new Set();
+  123 |       listeners.add(callback);
+  124 |       transcriptListeners.set("stt:token", listeners);
+  125 |       return () => {
+  126 |         const ls = transcriptListeners.get("stt:token");
+  127 |         if (ls) ls.delete(callback);
+  128 |       };
+  129 |     },
+  130 |     onVAD: (callback) => {
+  131 |       const listeners = transcriptListeners.get("vad") || /* @__PURE__ */ new Set();
+  132 |       listeners.add(callback);
+  133 |       transcriptListeners.set("vad", listeners);
+  134 |       return () => {
+  135 |         const ls = transcriptListeners.get("vad");
+  136 |         if (ls) ls.delete(callback);
+  137 |       };
+  138 |     },
+  139 |     onStatus: (callback) => {
+  140 |       const listeners = transcriptListeners.get("stt:status") || /* @__PURE__ */ new Set();
+  141 |       listeners.add(callback);
+  142 |       transcriptListeners.set("stt:status", listeners);
+  143 |       return () => {
+  144 |         const ls = transcriptListeners.get("stt:status");
+  145 |         if (ls) ls.delete(callback);
+  146 |       };
+  147 |     }
+  148 |   },
+  149 |   // Analytics
+  150 |   analytics: {
+  151 |     trackEvent: (type, category, data) => {
+  152 |       ipc.send("analytics:track", { type, category, data });
+  153 |     },
+  154 |     getEvents: (startTime, endTime, types, limit) => ipc.invoke("analytics:events", startTime, endTime, types, limit),
+  155 |     getStats: (startTime, endTime) => ipc.invoke("analytics:stats", startTime, endTime)
+  156 |   },
+  157 |   // Utility
+  158 |   platform: process.platform,
+  159 |   versions: process.versions,
+  160 |   getPath: (name) => ipc.invoke("app:getPath", name)
+  161 | };
+  162 | import_electron.contextBridge.exposeInMainWorld("electronAPI", electronAPI);
+  163 | import_electron.contextBridge.exposeInMainWorld("process", {
+  164 |   platform: process.platform,
+  165 |   versions: process.versions,
+  166 |   env: { NODE_ENV: process.env.NODE_ENV }
+  167 | });
+  168 | window.addEventListener("error", (event) => {
+  169 |   console.error("[Renderer] Uncaught error:", event.error);
+  170 |   import_electron.ipcRenderer.send("error:report", {
+  171 |     message: event.error?.message || event.message,
+  172 |     stack: event.error?.stack,
+  173 |     filename: event.filename,
+  174 |     lineno: event.lineno,
+  175 |     colno: event.colno
+  176 |   });
+  177 | });
+  178 | window.addEventListener("unhandledrejection", (event) => {
+  179 |   console.error("[Renderer] Unhandled rejection:", event.reason);
+  180 |   import_electron.ipcRenderer.send("error:report", {
+  181 |     message: event.reason?.message || String(event.reason),
+  182 |     stack: event.reason?.stack,
+  183 |     type: "unhandled_rejection"
+  184 |   });
+  185 | });
+  186 | document.addEventListener("DOMContentLoaded", () => {
+  187 |   import_electron.ipcRenderer.send("renderer:ready");
+  188 | });
+  189 | window.addEventListener("beforeunload", () => {
+  190 |   import_electron.ipcRenderer.send("renderer:unload");
+  191 | });
+  192 | console.log("[Preload] Electron API exposed");
+  193 | //# sourceMappingURL=index.js.map
+
+===== FILE: dist-electron/electron/premium/featureGate.js | total lines: 47 =====
+    1 | var __defProp = Object.defineProperty;
+    2 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    3 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    4 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    5 | var __export = (target, all) => {
+    6 |   for (var name in all)
+    7 |     __defProp(target, name, { get: all[name], enumerable: true });
+    8 | };
+    9 | var __copyProps = (to, from, except, desc) => {
+   10 |   if (from && typeof from === "object" || typeof from === "function") {
+   11 |     for (let key of __getOwnPropNames(from))
+   12 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   13 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   14 |   }
+   15 |   return to;
+   16 | };
+   17 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   18 | 
+   19 | // electron/premium/featureGate.ts
+   20 | var featureGate_exports = {};
+   21 | __export(featureGate_exports, {
+   22 |   isPremiumAvailable: () => isPremiumAvailable,
+   23 |   resetFeatureGate: () => resetFeatureGate
+   24 | });
+   25 | module.exports = __toCommonJS(featureGate_exports);
+   26 | var _premiumAvailable = null;
+   27 | function isPremiumAvailable() {
+   28 |   if (_premiumAvailable !== null) return _premiumAvailable;
+   29 |   try {
+   30 |     require("../../premium/electron/services/LicenseManager");
+   31 |     require("../../premium/electron/knowledge/KnowledgeOrchestrator");
+   32 |     _premiumAvailable = true;
+   33 |   } catch {
+   34 |     _premiumAvailable = false;
+   35 |     console.log("[FeatureGate] Premium modules not available \u2014 running in open-source mode.");
+   36 |   }
+   37 |   return _premiumAvailable;
+   38 | }
+   39 | function resetFeatureGate() {
+   40 |   _premiumAvailable = null;
+   41 | }
+   42 | // Annotate the CommonJS export names for ESM import in node:
+   43 | 0 && (module.exports = {
+   44 |   isPremiumAvailable,
+   45 |   resetFeatureGate
+   46 | });
+   47 | //# sourceMappingURL=featureGate.js.map
+
+===== FILE: dist-electron/electron/rag/EmbeddingPipeline.js | total lines: 752 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/rag/EmbeddingPipeline.ts
+   30 | var EmbeddingPipeline_exports = {};
+   31 | __export(EmbeddingPipeline_exports, {
+   32 |   EmbeddingPipeline: () => EmbeddingPipeline
+   33 | });
+   34 | module.exports = __toCommonJS(EmbeddingPipeline_exports);
+   35 | 
+   36 | // electron/rag/providers/OpenAIEmbeddingProvider.ts
+   37 | var OpenAIEmbeddingProvider = class {
+   38 |   constructor(apiKey, model = "text-embedding-3-small") {
+   39 |     this.apiKey = apiKey;
+   40 |     this.model = model;
+   41 |   }
+   42 |   name = "openai";
+   43 |   dimensions = 1536;
+   44 |   async isAvailable() {
+   45 |     try {
+   46 |       await this.embed("test");
+   47 |       return true;
+   48 |     } catch {
+   49 |       return false;
+   50 |     }
+   51 |   }
+   52 |   async embed(text) {
+   53 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+   54 |       method: "POST",
+   55 |       headers: {
+   56 |         "Authorization": `Bearer ${this.apiKey}`,
+   57 |         "Content-Type": "application/json"
+   58 |       },
+   59 |       body: JSON.stringify({ model: this.model, input: text })
+   60 |     });
+   61 |     if (!res.ok) throw new Error(`OpenAI embedding failed: ${res.statusText}`);
+   62 |     const data = await res.json();
+   63 |     return data.data[0].embedding;
+   64 |   }
+   65 |   async embedQuery(text) {
+   66 |     return this.embed(text);
+   67 |   }
+   68 |   async embedBatch(texts) {
+   69 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+   70 |       method: "POST",
+   71 |       headers: {
+   72 |         "Authorization": `Bearer ${this.apiKey}`,
+   73 |         "Content-Type": "application/json"
+   74 |       },
+   75 |       body: JSON.stringify({ model: this.model, input: texts })
+   76 |     });
+   77 |     if (!res.ok) throw new Error(`OpenAI batch embedding failed: ${res.statusText}`);
+   78 |     const data = await res.json();
+   79 |     return data.data.map((d) => d.embedding);
+   80 |   }
+   81 | };
+   82 | 
+   83 | // electron/rag/providers/GeminiEmbeddingProvider.ts
+   84 | var GeminiEmbeddingProvider = class {
+   85 |   // Using output_dimensionality=768 to save storage
+   86 |   constructor(apiKey, model = "models/gemini-embedding-001") {
+   87 |     this.apiKey = apiKey;
+   88 |     this.model = model;
+   89 |   }
+   90 |   name = "gemini";
+   91 |   dimensions = 768;
+   92 |   async isAvailable() {
+   93 |     try {
+   94 |       await this.embed("test");
+   95 |       return true;
+   96 |     } catch {
+   97 |       return false;
+   98 |     }
+   99 |   }
+  100 |   async embed(text) {
+  101 |     const url = `https://generativelanguage.googleapis.com/v1beta/${this.model}:embedContent?key=${this.apiKey}`;
+  102 |     const res = await fetch(url, {
+  103 |       method: "POST",
+  104 |       headers: { "Content-Type": "application/json" },
+  105 |       body: JSON.stringify({
+  106 |         content: { parts: [{ text }] },
+  107 |         outputDimensionality: 768
+  108 |         // Request 768-dim embeddings to save storage
+  109 |       })
+  110 |     });
+  111 |     if (!res.ok) throw new Error(`Gemini embedding failed: ${res.statusText}`);
+  112 |     const data = await res.json();
+  113 |     return data.embedding.values;
+  114 |   }
+  115 |   async embedQuery(text) {
+  116 |     return this.embed(text);
+  117 |   }
+  118 |   async embedBatch(texts) {
+  119 |     return Promise.all(texts.map((t) => this.embed(t)));
+  120 |   }
+  121 | };
+  122 | 
+  123 | // electron/rag/providers/OllamaEmbeddingProvider.ts
+  124 | var OllamaEmbeddingProvider = class {
+  125 |   // nomic-embed-text outputs 768
+  126 |   constructor(baseUrl = "http://localhost:11434", model = "nomic-embed-text") {
+  127 |     this.baseUrl = baseUrl;
+  128 |     this.model = model;
+  129 |   }
+  130 |   name = "ollama";
+  131 |   dimensions = 768;
+  132 |   async isAvailable() {
+  133 |     try {
+  134 |       const res = await fetch(`${this.baseUrl}/api/tags`);
+  135 |       if (!res.ok) return false;
+  136 |       const data = await res.json();
+  137 |       return data.models?.some((m) => m.name.startsWith(this.model)) ?? false;
+  138 |     } catch {
+  139 |       return false;
+  140 |     }
+  141 |   }
+  142 |   async embed(text) {
+  143 |     const prefixed = `search_document: ${text}`;
+  144 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+  145 |       method: "POST",
+  146 |       headers: { "Content-Type": "application/json" },
+  147 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+  148 |     });
+  149 |     if (!res.ok) throw new Error(`Ollama embedding failed: ${res.statusText}`);
+  150 |     const data = await res.json();
+  151 |     return data.embedding;
+  152 |   }
+  153 |   async embedQuery(text) {
+  154 |     const prefixed = `search_query: ${text}`;
+  155 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+  156 |       method: "POST",
+  157 |       headers: { "Content-Type": "application/json" },
+  158 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+  159 |     });
+  160 |     if (!res.ok) throw new Error(`Ollama query embedding failed: ${res.statusText}`);
+  161 |     const data = await res.json();
+  162 |     return data.embedding;
+  163 |   }
+  164 |   async embedBatch(texts) {
+  165 |     return Promise.all(texts.map((t) => this.embed(t)));
+  166 |   }
+  167 | };
+  168 | 
+  169 | // electron/rag/providers/LocalEmbeddingProvider.ts
+  170 | var import_path = __toESM(require("path"));
+  171 | var import_electron = require("electron");
+  172 | var LocalEmbeddingProvider = class {
+  173 |   name = "local";
+  174 |   dimensions = 384;
+  175 |   // all-MiniLM-L6-v2
+  176 |   pipe = null;
+  177 |   loadingPromise = null;
+  178 |   // prevents concurrent init races
+  179 |   modelPath;
+  180 |   constructor() {
+  181 |     this.modelPath = import_path.default.join(
+  182 |       import_electron.app.isPackaged ? process.resourcesPath : import_path.default.join(__dirname, "../../../../resources"),
+  183 |       "models"
+  184 |     );
+  185 |   }
+  186 |   async isAvailable() {
+  187 |     try {
+  188 |       await this.ensureLoaded();
+  189 |       return true;
+  190 |     } catch (e) {
+  191 |       console.error("[LocalEmbeddingProvider] Model failed to load:", e);
+  192 |       return false;
+  193 |     }
+  194 |   }
+  195 |   async ensureLoaded() {
+  196 |     if (this.pipe) return;
+  197 |     if (this.loadingPromise) {
+  198 |       await this.loadingPromise;
+  199 |       return;
+  200 |     }
+  201 |     this.loadingPromise = (async () => {
+  202 |       const { pipeline, env } = await new Function('return import("@huggingface/transformers")')();
+  203 |       env.allowRemoteModels = false;
+  204 |       env.localModelPath = this.modelPath;
+  205 |       this.pipe = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", {
+  206 |         local_files_only: true
+  207 |       });
+  208 |     })();
+  209 |     try {
+  210 |       await this.loadingPromise;
+  211 |     } catch (e) {
+  212 |       this.loadingPromise = null;
+  213 |       throw e;
+  214 |     }
+  215 |   }
+  216 |   async embed(text) {
+  217 |     await this.ensureLoaded();
+  218 |     const output = await this.pipe(text, { pooling: "mean", normalize: true });
+  219 |     return Array.from(output.data);
+  220 |   }
+  221 |   async embedQuery(text) {
+  222 |     return this.embed(text);
+  223 |   }
+  224 |   async embedBatch(texts) {
+  225 |     await this.ensureLoaded();
+  226 |     const output = await this.pipe(texts, { pooling: "mean", normalize: true });
+  227 |     const batchSize = texts.length;
+  228 |     const result = [];
+  229 |     for (let i = 0; i < batchSize; i++) {
+  230 |       result.push(Array.from(output.data.slice(i * this.dimensions, (i + 1) * this.dimensions)));
+  231 |     }
+  232 |     return result;
+  233 |   }
+  234 | };
+  235 | 
+  236 | // electron/llm/ProviderRouter.ts
+  237 | var ProviderScopeError = class extends Error {
+  238 |   constructor(provider, deniedScopes) {
+  239 |     super(`Provider ${provider} blocked by data scope policy: ${deniedScopes.join(", ")}`);
+  240 |     this.provider = provider;
+  241 |     this.deniedScopes = deniedScopes;
+  242 |     this.name = "ProviderScopeError";
+  243 |   }
+  244 | };
+  245 | function getDeniedDataScopes(scopes = [], policy) {
+  246 |   return scopes.filter((scope) => policy?.[scope] === false);
+  247 | }
+  248 | function assertProviderDataScopes(provider, scopes = [], policy) {
+  249 |   const denied = getDeniedDataScopes(scopes, policy);
+  250 |   if (denied.length > 0) {
+  251 |     throw new ProviderScopeError(provider, denied);
+  252 |   }
+  253 | }
+  254 | 
+  255 | // electron/rag/EmbeddingProviderResolver.ts
+  256 | var EmbeddingProviderResolver = class {
+  257 |   /**
+  258 |    * Returns the best available provider.
+  259 |    * Runs isAvailable() checks in priority order.
+  260 |    * Local model is the unconditional fallback — always last.
+  261 |    */
+  262 |   static async resolve(config) {
+  263 |     const candidates = [];
+  264 |     if (config.openaiKey) {
+  265 |       try {
+  266 |         assertProviderDataScopes("openai_embeddings", ["embeddings"], config.providerDataScopes);
+  267 |         candidates.push(new OpenAIEmbeddingProvider(config.openaiKey));
+  268 |       } catch {
+  269 |         console.log("[EmbeddingProviderResolver] OpenAI embeddings disabled by provider data scope policy");
+  270 |       }
+  271 |     }
+  272 |     if (config.geminiKey) {
+  273 |       try {
+  274 |         assertProviderDataScopes("gemini_embeddings", ["embeddings"], config.providerDataScopes);
+  275 |         candidates.push(new GeminiEmbeddingProvider(config.geminiKey));
+  276 |       } catch {
+  277 |         console.log("[EmbeddingProviderResolver] Gemini embeddings disabled by provider data scope policy");
+  278 |       }
+  279 |     }
+  280 |     candidates.push(new OllamaEmbeddingProvider(config.ollamaUrl || "http://localhost:11434"));
+  281 |     candidates.push(new LocalEmbeddingProvider());
+  282 |     for (const provider of candidates) {
+  283 |       const available = await provider.isAvailable();
+  284 |       if (available) {
+  285 |         console.log(`[EmbeddingProviderResolver] Selected provider: ${provider.name} (${provider.dimensions}d)`);
+  286 |         return provider;
+  287 |       }
+  288 |       console.log(`[EmbeddingProviderResolver] Provider ${provider.name} unavailable, trying next...`);
+  289 |     }
+  290 |     throw new Error("No embedding provider available. The bundled model may be corrupted. Please reinstall.");
+  291 |   }
+  292 | };
+  293 | 
+  294 | // electron/rag/EmbeddingPipeline.ts
+  295 | var MAX_RETRIES = 3;
+  296 | var RETRY_DELAY_BASE_MS = 2e3;
+  297 | var EMBED_TIMEOUT_MS = 3e4;
+  298 | var EmbeddingPipeline = class {
+  299 |   provider = null;
+  300 |   /** Always available on-device fallback (MiniLM). Null only if the bundled model is corrupted. */
+  301 |   fallbackProvider = null;
+  302 |   /** Set of meeting IDs that have been downgraded to local fallback after primary provider exhaustion. */
+  303 |   fallbackMeetings = /* @__PURE__ */ new Set();
+  304 |   db;
+  305 |   vectorStore;
+  306 |   isProcessing = false;
+  307 |   initPromise = null;
+  308 |   /** Tracks the config used in the most recent successful initialize() call to enable idempotency. */
+  309 |   _lastConfig = null;
+  310 |   constructor(db, vectorStore) {
+  311 |     this.db = db;
+  312 |     this.vectorStore = vectorStore;
+  313 |   }
+  314 |   /**
+  315 |    * Initialize with provider config (picks best available provider)
+  316 |    * Idempotent: re-initialization only runs if the new config adds at least one
+  317 |    * key/URL that was not present in the last config (e.g., Ollama becomes available,
+  318 |    * or a cloud API key is loaded from CredentialsManager after startup).
+  319 |    * If the config is unchanged or strictly worse, the existing initPromise is returned.
+  320 |    */
+  321 |   async initialize(config) {
+  322 |     if (this._lastConfig && !this._isConfigImprovement(this._lastConfig, config)) {
+  323 |       console.log("[EmbeddingPipeline] Config unchanged or no new keys \u2014 skipping re-initialization");
+  324 |       return this.initPromise ?? Promise.resolve();
+  325 |     }
+  326 |     this._lastConfig = { ...config };
+  327 |     console.log("[EmbeddingPipeline] Initializing with config:", config);
+  328 |     this.initPromise = this._doInitialize(config);
+  329 |     return this.initPromise;
+  330 |   }
+  331 |   /**
+  332 |    * Returns true if `next` provides at least one credential that `prev` did not have.
+  333 |    * Prevents redundant re-initialization when the same keys are passed again.
+  334 |    */
+  335 |   _isConfigImprovement(prev, next) {
+  336 |     const hasNew = (prevVal, nextVal) => !prevVal && !!nextVal;
+  337 |     return hasNew(prev.openaiKey, next.openaiKey) || hasNew(prev.geminiKey, next.geminiKey) || hasNew(prev.ollamaUrl, next.ollamaUrl);
+  338 |   }
+  339 |   async _doInitialize(config) {
+  340 |     try {
+  341 |       const local = new LocalEmbeddingProvider();
+  342 |       if (await local.isAvailable()) {
+  343 |         this.fallbackProvider = local;
+  344 |         console.log(`[EmbeddingPipeline] Local fallback provider ready (${local.dimensions}d)`);
+  345 |       } else {
+  346 |         console.warn("[EmbeddingPipeline] Local fallback provider unavailable \u2014 bundled model may be missing");
+  347 |       }
+  348 |     } catch (e) {
+  349 |       console.warn("[EmbeddingPipeline] Could not initialize local fallback provider:", e);
+  350 |     }
+  351 |     try {
+  352 |       this.provider = await EmbeddingProviderResolver.resolve(config);
+  353 |       console.log(`[EmbeddingPipeline] Ready with provider: ${this.provider.name} (${this.provider.dimensions}d)`);
+  354 |       if (this.provider instanceof LocalEmbeddingProvider) {
+  355 |         this.fallbackProvider = this.provider;
+  356 |       }
+  357 |       const stateRow = this.db.prepare("SELECT value FROM app_state WHERE key = 'last_embedding_provider'").get();
+  358 |       const lastProvider = stateRow?.value;
+  359 |       if (lastProvider && lastProvider !== this.provider.name) {
+  360 |         const count = this.vectorStore.getIncompatibleMeetingsCount(this.provider.name);
+  361 |         if (count > 0) {
+  362 |           console.log(`[EmbeddingPipeline] Found ${count} incompatible meetings from ${lastProvider}.`);
+  363 |           const { BrowserWindow } = require("electron");
+  364 |           BrowserWindow.getAllWindows().forEach((win) => {
+  365 |             if (!win.isDestroyed()) {
+  366 |               win.webContents.send("embedding:incompatible-provider-warning", {
+  367 |                 count,
+  368 |                 oldProvider: lastProvider,
+  369 |                 newProvider: this.provider.name
+  370 |               });
+  371 |             }
+  372 |           });
+  373 |         }
+  374 |       }
+  375 |       this.db.prepare("INSERT OR REPLACE INTO app_state (key, value) VALUES ('last_embedding_provider', ?)").run(this.provider.name);
+  376 |     } catch (err) {
+  377 |       console.error("[EmbeddingPipeline] Failed to initialize primary provider:", err);
+  378 |       if (!this.fallbackProvider) {
+  379 |         throw err;
+  380 |       }
+  381 |       console.warn("[EmbeddingPipeline] Falling back to local-only mode for all meetings.");
+  382 |       this.provider = this.fallbackProvider;
+  383 |       try {
+  384 |         this.db.prepare("INSERT OR REPLACE INTO app_state (key, value) VALUES ('last_embedding_provider', ?)").run(this.provider.name);
+  385 |       } catch (_) {
+  386 |       }
+  387 |     }
+  388 |     setTimeout(() => {
+  389 |       this.processQueue().catch((err) => {
+  390 |         console.warn("[EmbeddingPipeline] Post-init queue flush failed (non-fatal):", err.message);
+  391 |       });
+  392 |     }, 0);
+  393 |   }
+  394 |   /**
+  395 |    * Check if pipeline is ready
+  396 |    */
+  397 |   isReady() {
+  398 |     return this.provider !== null;
+  399 |   }
+  400 |   /**
+  401 |    * Wait for the pipeline to finish initializing.
+  402 |    * Safe to call multiple times — resolves immediately if already ready.
+  403 |    * Throws if initialization failed entirely.
+  404 |    */
+  405 |   async waitForReady(timeoutMs = 15e3) {
+  406 |     if (this.provider) return;
+  407 |     if (this.initPromise) {
+  408 |       await Promise.race([
+  409 |         this.initPromise,
+  410 |         new Promise(
+  411 |           (_, reject) => setTimeout(() => reject(new Error(`Embedding pipeline initialization timed out after ${timeoutMs}ms`)), timeoutMs)
+  412 |         )
+  413 |       ]);
+  414 |       return;
+  415 |     }
+  416 |     throw new Error("Embedding pipeline has not been initialized");
+  417 |   }
+  418 |   /**
+  419 |    * Get the currently active provider name (used for dimension safety checks)
+  420 |    */
+  421 |   getActiveProviderName() {
+  422 |     return this.provider?.name;
+  423 |   }
+  424 |   /**
+  425 |    * Queue a meeting for embedding processing
+  426 |    * Called when meeting ends
+  427 |    */
+  428 |   async queueMeeting(meetingId) {
+  429 |     const chunks = this.vectorStore.getChunksWithoutEmbeddings(meetingId);
+  430 |     if (chunks.length === 0) {
+  431 |       console.log(`[EmbeddingPipeline] No chunks to embed for meeting ${meetingId}`);
+  432 |       return;
+  433 |     }
+  434 |     const insert = this.db.prepare(`
+  435 |             INSERT OR IGNORE INTO embedding_queue (meeting_id, chunk_id, status)
+  436 |             VALUES (?, ?, 'pending')
+  437 |         `);
+  438 |     const queueAll = this.db.transaction(() => {
+  439 |       for (const chunk of chunks) {
+  440 |         insert.run(meetingId, chunk.id);
+  441 |       }
+  442 |       insert.run(meetingId, null);
+  443 |     });
+  444 |     queueAll();
+  445 |     console.log(`[EmbeddingPipeline] Queued ${chunks.length} chunks + 1 summary for meeting ${meetingId}`);
+  446 |     this.processQueue().catch((err) => {
+  447 |       console.error("[EmbeddingPipeline] Queue processing error:", err);
+  448 |     });
+  449 |   }
+  450 |   /**
+  451 |    * Process pending embeddings from queue.
+  452 |    * If an item exhausts MAX_RETRIES with the primary provider, the entire
+  453 |    * meeting is transparently downgraded to LocalEmbeddingProvider (on-device)
+  454 |    * and its queue is reset so it re-embeds from scratch at the correct dimensions.
+  455 |    */
+  456 |   async processQueue() {
+  457 |     if (this.isProcessing) {
+  458 |       console.log("[EmbeddingPipeline] Already processing queue");
+  459 |       return;
+  460 |     }
+  461 |     if (!this.provider) {
+  462 |       console.log("[EmbeddingPipeline] No provider, skipping queue processing");
+  463 |       return;
+  464 |     }
+  465 |     const stuckCount = this.db.prepare(
+  466 |       `UPDATE embedding_queue SET status = 'pending' WHERE status = 'processing'`
+  467 |     ).run().changes;
+  468 |     if (stuckCount > 0) {
+  469 |       console.warn(`[EmbeddingPipeline] Recovered ${stuckCount} stuck 'processing' items from prior crash.`);
+  470 |     }
+  471 |     this.isProcessing = true;
+  472 |     try {
+  473 |       while (true) {
+  474 |         const pending = this.db.prepare(`
+  475 |                     SELECT * FROM embedding_queue 
+  476 |                     WHERE status = 'pending'
+  477 |                       AND (retry_count < ? OR retry_count = -1)
+  478 |                     ORDER BY created_at ASC
+  479 |                     LIMIT 1
+  480 |                 `).get(MAX_RETRIES);
+  481 |         if (!pending) {
+  482 |           console.log("[EmbeddingPipeline] Queue empty");
+  483 |           break;
+  484 |         }
+  485 |         const useFallback = pending.retry_count === -1 || this.fallbackMeetings.has(pending.meeting_id);
+  486 |         const activeProvider = useFallback ? this.fallbackProvider : this.provider;
+  487 |         if (!activeProvider) {
+  488 |           this.db.prepare(
+  489 |             `UPDATE embedding_queue SET status = 'pending', error_message = 'No provider available' WHERE id = ?`
+  490 |           ).run(pending.id);
+  491 |           console.warn("[EmbeddingPipeline] No provider available (not even local fallback). Stopping queue processing.");
+  492 |           break;
+  493 |         }
+  494 |         this.db.prepare(
+  495 |           `UPDATE embedding_queue SET status = 'processing' WHERE id = ?`
+  496 |         ).run(pending.id);
+  497 |         try {
+  498 |           if (pending.chunk_id) {
+  499 |             await this.embedChunk(pending.chunk_id, activeProvider);
+  500 |           } else {
+  501 |             await this.embedMeetingSummary(pending.meeting_id, activeProvider);
+  502 |           }
+  503 |           this.db.prepare(`
+  504 |                         UPDATE embedding_queue 
+  505 |                         SET status = 'completed', processed_at = ?
+  506 |                         WHERE id = ?
+  507 |                     `).run((/* @__PURE__ */ new Date()).toISOString(), pending.id);
+  508 |         } catch (error) {
+  509 |           const newRetryCount = (pending.retry_count === -1 ? 0 : pending.retry_count) + 1;
+  510 |           console.error(
+  511 |             `[EmbeddingPipeline] Error processing queue item ${pending.id} (retry ${newRetryCount}/${MAX_RETRIES}, provider: ${activeProvider.name}):`,
+  512 |             error.message
+  513 |           );
+  514 |           if (!useFallback && newRetryCount >= MAX_RETRIES && this.fallbackProvider) {
+  515 |             await this.activateMeetingFallback(pending.meeting_id);
+  516 |           } else {
+  517 |             this.db.prepare(`
+  518 |                             UPDATE embedding_queue 
+  519 |                             SET status = 'pending', retry_count = retry_count + 1, error_message = ?
+  520 |                             WHERE id = ?
+  521 |                         `).run(error.message, pending.id);
+  522 |             if (!useFallback) {
+  523 |               const delay = RETRY_DELAY_BASE_MS * Math.pow(2, pending.retry_count);
+  524 |               await this.delay(delay);
+  525 |             }
+  526 |           }
+  527 |         }
+  528 |       }
+  529 |     } finally {
+  530 |       this.isProcessing = false;
+  531 |     }
+  532 |   }
+  533 |   /**
+  534 |    * Downgrade a meeting to on-device (local) embedding after primary provider exhaustion.
+  535 |    * 1. Clears all PENDING/PROCESSING embeddings so dimension mismatch cannot occur.
+  536 |    *    Already-completed items are left alone to avoid redundant re-embedding.
+  537 |    * 2. Resets non-completed queue items for the meeting back to pending with sentinel retry_count=-1
+  538 |    *    so processQueue knows to use fallbackProvider unconditionally.
+  539 |    * 3. Notifies the renderer so the user sees an informative toast.
+  540 |    */
+  541 |   async activateMeetingFallback(meetingId) {
+  542 |     if (!this.fallbackProvider) {
+  543 |       console.error(`[EmbeddingPipeline] Cannot activate fallback for ${meetingId}: no local fallback provider available.`);
+  544 |       return;
+  545 |     }
+  546 |     const fallback = this.fallbackProvider;
+  547 |     console.warn(
+  548 |       `[EmbeddingPipeline] Primary provider exhausted for meeting ${meetingId}. Activating local fallback (${fallback.name}).`
+  549 |     );
+  550 |     this.vectorStore.clearEmbeddingsForMeeting(meetingId);
+  551 |     this.db.prepare(`
+  552 |             UPDATE embedding_queue
+  553 |             SET status = 'pending', retry_count = -1,
+  554 |                 error_message = 'Falling back to local embedding'
+  555 |             WHERE meeting_id = ?
+  556 |               AND status != 'failed'
+  557 |         `).run(meetingId);
+  558 |     this.fallbackMeetings.add(meetingId);
+  559 |     try {
+  560 |       const { BrowserWindow } = require("electron");
+  561 |       BrowserWindow.getAllWindows().forEach((win) => {
+  562 |         if (!win.isDestroyed()) {
+  563 |           win.webContents.send("embedding:fallback-activated", {
+  564 |             meetingId,
+  565 |             fallbackProvider: fallback.name,
+  566 |             reason: "Primary embedding provider failed after max retries"
+  567 |           });
+  568 |         }
+  569 |       });
+  570 |     } catch (_) {
+  571 |     }
+  572 |   }
+  573 |   /**
+  574 |    * Get embedding for a document chunk (for storage).
+  575 |    * Routes through embedWithTimeout() so a frozen API cannot stall the live indexer.
+  576 |    */
+  577 |   async getEmbedding(text) {
+  578 |     if (!this.provider) {
+  579 |       throw new Error("Embedding provider not initialized");
+  580 |     }
+  581 |     return this.embedWithTimeout(this.provider, text, "live-chunk");
+  582 |   }
+  583 |   /**
+  584 |    * Batch-embed multiple document chunks in a single call. Providers that
+  585 |    * support a native batch endpoint (OpenAI, Gemini) will return all
+  586 |    * embeddings in one network round-trip; providers without a native batch
+  587 |    * implement `embedBatch` as Promise.all(map(embed)) so we still benefit
+  588 |    * from concurrency.
+  589 |    *
+  590 |    * Wraps the whole batch in a single EMBED_TIMEOUT_MS so a partial
+  591 |    * provider stall cannot dangle the caller indefinitely — same contract
+  592 |    * as getEmbedding().
+  593 |    */
+  594 |   async getEmbeddings(texts) {
+  595 |     if (!this.provider) {
+  596 |       throw new Error("Embedding provider not initialized");
+  597 |     }
+  598 |     if (texts.length === 0) return [];
+  599 |     const provider = this.provider;
+  600 |     return new Promise((resolve, reject) => {
+  601 |       const timer = setTimeout(() => {
+  602 |         reject(new Error(
+  603 |           `[EmbeddingPipeline] embedBatch() timed out after ${EMBED_TIMEOUT_MS}ms for ${texts.length} chunks via ${provider.name}`
+  604 |         ));
+  605 |       }, EMBED_TIMEOUT_MS);
+  606 |       provider.embedBatch(texts).then(
+  607 |         (results) => {
+  608 |           clearTimeout(timer);
+  609 |           resolve(results);
+  610 |         },
+  611 |         (err) => {
+  612 |           clearTimeout(timer);
+  613 |           reject(err);
+  614 |         }
+  615 |       );
+  616 |     });
+  617 |   }
+  618 |   /**
+  619 |    * Get embedding for a search query (may use different prefix for asymmetric models).
+  620 |    * Routes through embedWithTimeout() so a frozen API cannot stall the query path.
+  621 |    */
+  622 |   async getEmbeddingForQuery(text) {
+  623 |     if (!this.provider) {
+  624 |       throw new Error("Embedding provider not initialized");
+  625 |     }
+  626 |     return new Promise((resolve, reject) => {
+  627 |       const timer = setTimeout(() => {
+  628 |         reject(new Error(
+  629 |           `[EmbeddingPipeline] embedQuery() timed out after ${EMBED_TIMEOUT_MS}ms for live-query via ${this.provider.name}`
+  630 |         ));
+  631 |       }, EMBED_TIMEOUT_MS);
+  632 |       this.provider.embedQuery(text).then(
+  633 |         (result) => {
+  634 |           clearTimeout(timer);
+  635 |           resolve(result);
+  636 |         },
+  637 |         (err) => {
+  638 |           clearTimeout(timer);
+  639 |           reject(err);
+  640 |         }
+  641 |       );
+  642 |     });
+  643 |   }
+  644 |   /**
+  645 |    * BUG-5 fix: Wraps a single embed() call with a hard timeout so a frozen API
+  646 |    * (network partition, provider hang) cannot lock isProcessing=true indefinitely.
+  647 |    * Throws if the provider does not respond within EMBED_TIMEOUT_MS (30s).
+  648 |    */
+  649 |   async embedWithTimeout(provider, text, chunkLabel) {
+  650 |     return new Promise((resolve, reject) => {
+  651 |       const timer = setTimeout(() => {
+  652 |         reject(new Error(
+  653 |           `[EmbeddingPipeline] embed() timed out after ${EMBED_TIMEOUT_MS}ms for ${chunkLabel} via ${provider.name}`
+  654 |         ));
+  655 |       }, EMBED_TIMEOUT_MS);
+  656 |       provider.embed(text).then(
+  657 |         (result) => {
+  658 |           clearTimeout(timer);
+  659 |           resolve(result);
+  660 |         },
+  661 |         (err) => {
+  662 |           clearTimeout(timer);
+  663 |           reject(err);
+  664 |         }
+  665 |       );
+  666 |     });
+  667 |   }
+  668 |   /**
+  669 |    * Embed a single chunk using the given provider (defaults to this.provider).
+  670 |    */
+  671 |   async embedChunk(chunkId, provider) {
+  672 |     const p = provider ?? this.provider;
+  673 |     if (!p) throw new Error("No embedding provider");
+  674 |     const row = this.db.prepare("SELECT cleaned_text, meeting_id FROM chunks WHERE id = ?").get(chunkId);
+  675 |     if (!row) {
+  676 |       console.log(`[EmbeddingPipeline] Chunk ${chunkId} not found, skipping`);
+  677 |       return;
+  678 |     }
+  679 |     const embedding = await this.embedWithTimeout(p, row.cleaned_text, `chunk ${chunkId}`);
+  680 |     this.vectorStore.storeEmbedding(chunkId, embedding);
+  681 |     try {
+  682 |       this.db.prepare(
+  683 |         "UPDATE meetings SET embedding_provider = ?, embedding_dimensions = ? WHERE id = ? AND embedding_provider IS NULL"
+  684 |       ).run(p.name, p.dimensions, row.meeting_id);
+  685 |     } catch (e) {
+  686 |     }
+  687 |     console.log(`[EmbeddingPipeline] Embedded chunk ${chunkId} via ${p.name}`);
+  688 |   }
+  689 |   /**
+  690 |    * Embed meeting summary using the given provider (defaults to this.provider).
+  691 |    */
+  692 |   async embedMeetingSummary(meetingId, provider) {
+  693 |     const p = provider ?? this.provider;
+  694 |     if (!p) throw new Error("No embedding provider");
+  695 |     const row = this.db.prepare(
+  696 |       "SELECT summary_text FROM chunk_summaries WHERE meeting_id = ?"
+  697 |     ).get(meetingId);
+  698 |     if (!row) {
+  699 |       console.log(`[EmbeddingPipeline] No summary for meeting ${meetingId}, skipping`);
+  700 |       return;
+  701 |     }
+  702 |     const embedding = await this.embedWithTimeout(p, row.summary_text, `summary:${meetingId}`);
+  703 |     this.vectorStore.storeSummaryEmbedding(meetingId, embedding);
+  704 |     try {
+  705 |       this.db.prepare(
+  706 |         "UPDATE meetings SET embedding_provider = ?, embedding_dimensions = ? WHERE id = ? AND embedding_provider IS NULL"
+  707 |       ).run(p.name, p.dimensions, meetingId);
+  708 |     } catch (e) {
+  709 |     }
+  710 |     console.log(`[EmbeddingPipeline] Embedded summary for meeting ${meetingId} via ${p.name}`);
+  711 |   }
+  712 |   /**
+  713 |    * Get queue status
+  714 |    */
+  715 |   getQueueStatus() {
+  716 |     const counts = this.db.prepare(`
+  717 |             SELECT status, COUNT(*) as count FROM embedding_queue GROUP BY status
+  718 |         `).all();
+  719 |     const result = { pending: 0, processing: 0, completed: 0, failed: 0 };
+  720 |     for (const row of counts) {
+  721 |       if (row.status === "pending") result.pending = row.count;
+  722 |       else if (row.status === "processing") result.processing = row.count;
+  723 |       else if (row.status === "completed") result.completed = row.count;
+  724 |       else if (row.status === "failed") result.failed = row.count;
+  725 |     }
+  726 |     const effectivelyStalled = this.db.prepare(`
+  727 |             SELECT COUNT(*) as count FROM embedding_queue 
+  728 |             WHERE status = 'pending' AND retry_count >= ? AND retry_count != -1
+  729 |         `).get(MAX_RETRIES);
+  730 |     result.failed += effectivelyStalled.count || 0;
+  731 |     result.pending = Math.max(0, result.pending - (effectivelyStalled.count || 0));
+  732 |     return result;
+  733 |   }
+  734 |   /**
+  735 |    * Clear completed queue items older than N days
+  736 |    */
+  737 |   cleanupQueue(daysOld = 7) {
+  738 |     const cutoff = new Date(Date.now() - daysOld * 24 * 60 * 60 * 1e3).toISOString();
+  739 |     this.db.prepare(`
+  740 |             DELETE FROM embedding_queue 
+  741 |             WHERE status = 'completed' AND processed_at < ?
+  742 |         `).run(cutoff);
+  743 |   }
+  744 |   delay(ms) {
+  745 |     return new Promise((resolve) => setTimeout(resolve, ms));
+  746 |   }
+  747 | };
+  748 | // Annotate the CommonJS export names for ESM import in node:
+  749 | 0 && (module.exports = {
+  750 |   EmbeddingPipeline
+  751 | });
+  752 | //# sourceMappingURL=EmbeddingPipeline.js.map
+
+===== FILE: dist-electron/electron/rag/EmbeddingProviderResolver.js | total lines: 297 =====
+    1 | var __create = Object.create;
+    2 | var __defProp = Object.defineProperty;
+    3 | var __getOwnPropDesc = Object.getOwnPropertyDescriptor;
+    4 | var __getOwnPropNames = Object.getOwnPropertyNames;
+    5 | var __getProtoOf = Object.getPrototypeOf;
+    6 | var __hasOwnProp = Object.prototype.hasOwnProperty;
+    7 | var __export = (target, all) => {
+    8 |   for (var name in all)
+    9 |     __defProp(target, name, { get: all[name], enumerable: true });
+   10 | };
+   11 | var __copyProps = (to, from, except, desc) => {
+   12 |   if (from && typeof from === "object" || typeof from === "function") {
+   13 |     for (let key of __getOwnPropNames(from))
+   14 |       if (!__hasOwnProp.call(to, key) && key !== except)
+   15 |         __defProp(to, key, { get: () => from[key], enumerable: !(desc = __getOwnPropDesc(from, key)) || desc.enumerable });
+   16 |   }
+   17 |   return to;
+   18 | };
+   19 | var __toESM = (mod, isNodeMode, target) => (target = mod != null ? __create(__getProtoOf(mod)) : {}, __copyProps(
+   20 |   // If the importer is in node compatibility mode or this is not an ESM
+   21 |   // file that has been converted to a CommonJS file using a Babel-
+   22 |   // compatible transform (i.e. "__esModule" has not been set), then set
+   23 |   // "default" to the CommonJS "module.exports" for node compatibility.
+   24 |   isNodeMode || !mod || !mod.__esModule ? __defProp(target, "default", { value: mod, enumerable: true }) : target,
+   25 |   mod
+   26 | ));
+   27 | var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: true }), mod);
+   28 | 
+   29 | // electron/rag/EmbeddingProviderResolver.ts
+   30 | var EmbeddingProviderResolver_exports = {};
+   31 | __export(EmbeddingProviderResolver_exports, {
+   32 |   EmbeddingProviderResolver: () => EmbeddingProviderResolver
+   33 | });
+   34 | module.exports = __toCommonJS(EmbeddingProviderResolver_exports);
+   35 | 
+   36 | // electron/rag/providers/OpenAIEmbeddingProvider.ts
+   37 | var OpenAIEmbeddingProvider = class {
+   38 |   constructor(apiKey, model = "text-embedding-3-small") {
+   39 |     this.apiKey = apiKey;
+   40 |     this.model = model;
+   41 |   }
+   42 |   name = "openai";
+   43 |   dimensions = 1536;
+   44 |   async isAvailable() {
+   45 |     try {
+   46 |       await this.embed("test");
+   47 |       return true;
+   48 |     } catch {
+   49 |       return false;
+   50 |     }
+   51 |   }
+   52 |   async embed(text) {
+   53 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+   54 |       method: "POST",
+   55 |       headers: {
+   56 |         "Authorization": `Bearer ${this.apiKey}`,
+   57 |         "Content-Type": "application/json"
+   58 |       },
+   59 |       body: JSON.stringify({ model: this.model, input: text })
+   60 |     });
+   61 |     if (!res.ok) throw new Error(`OpenAI embedding failed: ${res.statusText}`);
+   62 |     const data = await res.json();
+   63 |     return data.data[0].embedding;
+   64 |   }
+   65 |   async embedQuery(text) {
+   66 |     return this.embed(text);
+   67 |   }
+   68 |   async embedBatch(texts) {
+   69 |     const res = await fetch("https://api.openai.com/v1/embeddings", {
+   70 |       method: "POST",
+   71 |       headers: {
+   72 |         "Authorization": `Bearer ${this.apiKey}`,
+   73 |         "Content-Type": "application/json"
+   74 |       },
+   75 |       body: JSON.stringify({ model: this.model, input: texts })
+   76 |     });
+   77 |     if (!res.ok) throw new Error(`OpenAI batch embedding failed: ${res.statusText}`);
+   78 |     const data = await res.json();
+   79 |     return data.data.map((d) => d.embedding);
+   80 |   }
+   81 | };
+   82 | 
+   83 | // electron/rag/providers/GeminiEmbeddingProvider.ts
+   84 | var GeminiEmbeddingProvider = class {
+   85 |   // Using output_dimensionality=768 to save storage
+   86 |   constructor(apiKey, model = "models/gemini-embedding-001") {
+   87 |     this.apiKey = apiKey;
+   88 |     this.model = model;
+   89 |   }
+   90 |   name = "gemini";
+   91 |   dimensions = 768;
+   92 |   async isAvailable() {
+   93 |     try {
+   94 |       await this.embed("test");
+   95 |       return true;
+   96 |     } catch {
+   97 |       return false;
+   98 |     }
+   99 |   }
+  100 |   async embed(text) {
+  101 |     const url = `https://generativelanguage.googleapis.com/v1beta/${this.model}:embedContent?key=${this.apiKey}`;
+  102 |     const res = await fetch(url, {
+  103 |       method: "POST",
+  104 |       headers: { "Content-Type": "application/json" },
+  105 |       body: JSON.stringify({
+  106 |         content: { parts: [{ text }] },
+  107 |         outputDimensionality: 768
+  108 |         // Request 768-dim embeddings to save storage
+  109 |       })
+  110 |     });
+  111 |     if (!res.ok) throw new Error(`Gemini embedding failed: ${res.statusText}`);
+  112 |     const data = await res.json();
+  113 |     return data.embedding.values;
+  114 |   }
+  115 |   async embedQuery(text) {
+  116 |     return this.embed(text);
+  117 |   }
+  118 |   async embedBatch(texts) {
+  119 |     return Promise.all(texts.map((t) => this.embed(t)));
+  120 |   }
+  121 | };
+  122 | 
+  123 | // electron/rag/providers/OllamaEmbeddingProvider.ts
+  124 | var OllamaEmbeddingProvider = class {
+  125 |   // nomic-embed-text outputs 768
+  126 |   constructor(baseUrl = "http://localhost:11434", model = "nomic-embed-text") {
+  127 |     this.baseUrl = baseUrl;
+  128 |     this.model = model;
+  129 |   }
+  130 |   name = "ollama";
+  131 |   dimensions = 768;
+  132 |   async isAvailable() {
+  133 |     try {
+  134 |       const res = await fetch(`${this.baseUrl}/api/tags`);
+  135 |       if (!res.ok) return false;
+  136 |       const data = await res.json();
+  137 |       return data.models?.some((m) => m.name.startsWith(this.model)) ?? false;
+  138 |     } catch {
+  139 |       return false;
+  140 |     }
+  141 |   }
+  142 |   async embed(text) {
+  143 |     const prefixed = `search_document: ${text}`;
+  144 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+  145 |       method: "POST",
+  146 |       headers: { "Content-Type": "application/json" },
+  147 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+  148 |     });
+  149 |     if (!res.ok) throw new Error(`Ollama embedding failed: ${res.statusText}`);
+  150 |     const data = await res.json();
+  151 |     return data.embedding;
+  152 |   }
+  153 |   async embedQuery(text) {
+  154 |     const prefixed = `search_query: ${text}`;
+  155 |     const res = await fetch(`${this.baseUrl}/api/embeddings`, {
+  156 |       method: "POST",
+  157 |       headers: { "Content-Type": "application/json" },
+  158 |       body: JSON.stringify({ model: this.model, prompt: prefixed })
+  159 |     });
+  160 |     if (!res.ok) throw new Error(`Ollama query embedding failed: ${res.statusText}`);
+  161 |     const data = await res.json();
+  162 |     return data.embedding;
+  163 |   }
+  164 |   async embedBatch(texts) {
+  165 |     return Promise.all(texts.map((t) => this.embed(t)));
+  166 |   }
+  167 | };
+  168 | 
+  169 | // electron/rag/providers/LocalEmbeddingProvider.ts
+  170 | var import_path = __toESM(require("path"));
+  171 | var import_electron = require("electron");
+  172 | var LocalEmbeddingProvider = class {
+  173 |   name = "local";
+  174 |   dimensions = 384;
+  175 |   // all-MiniLM-L6-v2
+  176 |   pipe = null;
+  177 |   loadingPromise = null;
+  178 |   // prevents concurrent init races
+  179 |   modelPath;
+  180 |   constructor() {
+  181 |     this.modelPath = import_path.default.join(
+  182 |       import_electron.app.isPackaged ? process.resourcesPath : import_path.default.join(__dirname, "../../../../resources"),
+  183 |       "models"
+  184 |     );
+  185 |   }
+  186 |   async isAvailable() {
+  187 |     try {
+  188 |       await this.ensureLoaded();
+  189 |       return true;
+  190 |     } catch (e) {
+  191 |       console.error("[LocalEmbeddingProvider] Model failed to load:", e);
+  192 |       return false;
+  193 |     }
+  194 |   }
+  195 |   async ensureLoaded() {
+  196 |     if (this.pipe) return;
+  197 |     if (this.loadingPromise) {
+  198 |       await this.loadingPromise;
+  199 |       return;
+  200 |     }
+  201 |     this.loadingPromise = (async () => {
+  202 |       const { pipeline, env } = await new Function('return import("@huggingface/transformers")')();
+  203 |       env.allowRemoteModels = false;
+  204 |       env.localModelPath = this.modelPath;
+  205 |       this.pipe = await pipeline("feature-extraction", "Xenova/all-MiniLM-L6-v2", {
+  206 |         local_files_only: true
+  207 |       });
+  208 |     })();
+  209 |     try {
+  210 |       await this.loadingPromise;
+  211 |     } catch (e) {
+  212 |       this.loadingPromise = null;
+  213 |       throw e;
+  214 |     }
+  215 |   }
+  216 |   async embed(text) {
+  217 |     await this.ensureLoaded();
+  218 |     const output = await this.pipe(text, { pooling: "mean", normalize: true });
+  219 |     return Array.from(output.data);
+  220 |   }
+  221 |   async embedQuery(text) {
+  222 |     return this.embed(text);
+  223 |   }
+  224 |   async embedBatch(texts) {
+  225 |     await this.ensureLoaded();
+  226 |     const output = await this.pipe(texts, { pooling: "mean", normalize: true });
+  227 |     const batchSize = texts.length;
+  228 |     const result = [];
+  229 |     for (let i = 0; i < batchSize; i++) {
+  230 |       result.push(Array.from(output.data.slice(i * this.dimensions, (i + 1) * this.dimensions)));
+  231 |     }
+  232 |     return result;
+  233 |   }
+  234 | };
+  235 | 
+  236 | // electron/llm/ProviderRouter.ts
+  237 | var ProviderScopeError = class extends Error {
+  238 |   constructor(provider, deniedScopes) {
+  239 |     super(`Provider ${provider} blocked by data scope policy: ${deniedScopes.join(", ")}`);
+  240 |     this.provider = provider;
+  241 |     this.deniedScopes = deniedScopes;
+  242 |     this.name = "ProviderScopeError";
+  243 |   }
+  244 | };
+  245 | function getDeniedDataScopes(scopes = [], policy) {
+  246 |   return scopes.filter((scope) => policy?.[scope] === false);
+  247 | }
+  248 | function assertProviderDataScopes(provider, scopes = [], policy) {
+  249 |   const denied = getDeniedDataScopes(scopes, policy);
+  250 |   if (denied.length > 0) {
+  251 |     throw new ProviderScopeError(provider, denied);
+  252 |   }
+  253 | }
+  254 | 
+  255 | // electron/rag/EmbeddingProviderResolver.ts
+  256 | var EmbeddingProviderResolver = class {
+  257 |   /**
+  258 |    * Returns the best available provider.
+  259 |    * Runs isAvailable() checks in priority order.
+  260 |    * Local model is the unconditional fallback — always last.
+  261 |    */
+  262 |   static async resolve(config) {
+  263 |     const candidates = [];
+  264 |     if (config.openaiKey) {
+  265 |       try {
+  266 |         assertProviderDataScopes("openai_embeddings", ["embeddings"], config.providerDataScopes);
+  267 |         candidates.push(new OpenAIEmbeddingProvider(config.openaiKey));
+  268 |       } catch {
+  269 |         console.log("[EmbeddingProviderResolver] OpenAI embeddings disabled by provider data scope policy");
+  270 |       }
+  271 |     }
+  272 |     if (config.geminiKey) {
+  273 |       try {
+  274 |         assertProviderDataScopes("gemini_embeddings", ["embeddings"], config.providerDataScopes);
+  275 |         candidates.push(new GeminiEmbeddingProvider(config.geminiKey));
+  276 |       } catch {
+  277 |         console.log("[EmbeddingProviderResolver] Gemini embeddings disabled by provider data scope policy");
+  278 |       }
+  279 |     }
+  280 |     candidates.push(new OllamaEmbeddingProvider(config.ollamaUrl || "http://localhost:11434"));
+  281 |     candidates.push(new LocalEmbeddingProvider());
+  282 |     for (const provider of candidates) {
+  283 |       const available = await provider.isAvailable();
+  284 |       if (available) {
+  285 |         console.log(`[EmbeddingProviderResolver] Selected provider: ${provider.name} (${provider.dimensions}d)`);
+  286 |         return provider;
+  287 |       }
+  288 |       console.log(`[EmbeddingProviderResolver] Provider ${provider.name} unavailable, trying next...`);
+  289 |     }
+  290 |     throw new Error("No embedding provider available. The bundled model may be corrupted. Please reinstall.");
+  291 |   }
+  292 | };
+  293 | // Annotate the CommonJS export names for ESM import in node:
+  294 | 0 && (module.exports = {
+  295 |   EmbeddingProviderResolver
+  296 | });
+  297 | //# sourceMappingURL=EmbeddingProviderResolver.js.map
+
