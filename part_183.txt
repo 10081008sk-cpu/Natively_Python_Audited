@@ -1,0 +1,1934 @@
+===== FILE: src/main/services/OrchestratorService.ts | total lines: 661 =====
+    1 | /**
+    2 |  * Orchestrator Service
+    3 |  * Tiered fallback pipeline: Knowledge Base -> Web Search -> Multi-Provider LLM
+    4 |  */
+    5 | 
+    6 | import { EventEmitter } from 'events';
+    7 | import { AbortController } from 'abort-controller';
+    8 | import { NLPMatcher } from './NLPMatcher';
+    9 | import { KnowledgeBase } from './KnowledgeBase';
+   10 | 
+   11 | export interface AIRequest {
+   12 |   query: string;
+   13 |   context?: string;
+   14 |   mode?: string;
+   15 |   preferences?: UserPreferences;
+   16 |   maxResponseTime?: number;
+   17 |   previousAttempts?: number;
+   18 |   requestId?: string;
+   19 | }
+   20 | 
+   21 | export interface AIResponse {
+   22 |   content: string;
+   23 |   provider: string;
+   24 |   routing: 'knowledge_base' | 'web_search' | 'llm_primary' | 'llm_fallback' | 'emergency';
+   25 |   confidence: number;
+   26 |   processingTime: number;
+   27 |   error?: string;
+   28 |   fallbackReason?: string;
+   29 |   metadata?: Record<string, any>;
+   30 | }
+   31 | 
+   32 | export interface UserPreferences {
+   33 |   preferredProvider?: string;
+   34 |   responseLanguage?: string;
+   35 |   verboseMode?: boolean;
+   36 |   enableFallback?: boolean;
+   37 |   confidenceThreshold?: number;
+   38 | }
+   39 | 
+   40 | export interface ProviderConfig {
+   41 |   id: string;
+   42 |   name: string;
+   43 |   type: 'knowledge_base' | 'web_search' | 'llm';
+   44 |   priority: number;
+   45 |   enabled: boolean;
+   46 |   timeout: number;
+   47 |   maxRetries: number;
+   48 |   rateLimit?: {
+   49 |     requestsPerMinute: number;
+   50 |     tokensPerMinute: number;
+   51 |   };
+   52 |   circuitBreakerConfig?: {
+   53 |     failureThreshold: number;
+   54 |     successThreshold: number;
+   55 |     timeout: number;
+   56 |     resetTimeout: number;
+   57 |   };
+   58 | }
+   59 | 
+   60 | export interface CircuitBreakerState {
+   61 |   state: 'CLOSED' | 'OPEN' | 'HALF_OPEN';
+   62 |   failures: number;
+   63 |   successes: number;
+   64 |   lastFailureTime: number;
+   65 |   lastSuccessTime: number;
+   66 | }
+   67 | 
+   68 | export class CircuitBreaker {
+   69 |   private state: 'CLOSED' | 'OPEN' | 'HALF_OPEN' = 'CLOSED';
+   70 |   private failures = 0;
+   71 |   private successes = 0;
+   72 |   private lastFailureTime = 0;
+   73 |   private lastSuccessTime = 0;
+   74 |   private readonly config: {
+   75 |     failureThreshold: number;
+   76 |     successThreshold: number;
+   77 |     timeout: number;
+   78 |     resetTimeout: number;
+   79 |   };
+   80 | 
+   81 |   constructor(config: { failureThreshold: number; successThreshold: number; timeout: number; resetTimeout: number }) {
+   82 |     this.config = config;
+   83 |   }
+   84 | 
+   85 |   async execute<T>(operation: () => Promise<T>): Promise<T> {
+   86 |     if (this.state === 'OPEN') {
+   87 |       if (this.shouldAttemptReset()) {
+   88 |         this.transitionToHalfOpen();
+   89 |       } else {
+   90 |         throw new Error('Circuit breaker is OPEN');
+   91 |       }
+   92 |     }
+   93 | 
+   94 |     try {
+   95 |       const result = await operation();
+   96 |       this.onSuccess();
+   97 |       return result;
+   98 |     } catch (error) {
+   99 |       this.onFailure();
+  100 |       throw error;
+  101 |     }
+  102 |   }
+  103 | 
+  104 |   private shouldAttemptReset(): boolean {
+  105 |     return Date.now() - this.lastFailureTime >= this.config.resetTimeout;
+  106 |   }
+  107 | 
+  108 |   private transitionToHalfOpen(): void {
+  109 |     this.state = 'HALF_OPEN';
+  110 |     this.successes = 0;
+  111 |   }
+  112 | 
+  113 |   private onSuccess(): void {
+  114 |     this.successes++;
+  115 |     this.lastSuccessTime = Date.now();
+  116 | 
+  117 |     if (this.state === 'HALF_OPEN') {
+  118 |       if (this.successes >= this.config.successThreshold) {
+  119 |         this.transitionToClosed();
+  120 |       }
+  121 |     } else if (this.state === 'CLOSED') {
+  122 |       this.failures = 0;
+  123 |     }
+  124 |   }
+  125 | 
+  126 |   private transitionToClosed(): void {
+  127 |     this.state = 'CLOSED';
+  128 |     this.failures = 0;
+  129 |     this.successes = 0;
+  130 |   }
+  131 | 
+  132 |   private onFailure(): void {
+  133 |     this.failures++;
+  134 |     this.lastFailureTime = Date.now();
+  135 | 
+  136 |     if (this.state === 'HALF_OPEN') {
+  137 |       this.transitionToOpen();
+  138 |     } else if (this.state === 'CLOSED' && this.failures >= 3) {
+  139 |       this.transitionToOpen();
+  140 |     }
+  141 |   }
+  142 | 
+  143 |   private transitionToOpen(): void {
+  144 |     this.state = 'OPEN';
+  145 |   }
+  146 | 
+  147 |   getState(): 'CLOSED' | 'OPEN' | 'HALF_OPEN' {
+  148 |     return this.state;
+  149 |   }
+  150 | 
+  151 |   getMetrics() {
+  152 |     return {
+  153 |       totalCalls: this.failures + this.successes,
+  154 |       successfulCalls: this.successes,
+  155 |       failedCalls: this.failures,
+  156 |       currentState: this.state,
+  157 |       lastFailureTime: this.lastFailureTime,
+  158 |       lastSuccessTime: this.lastSuccessTime,
+  159 |     };
+  160 |   }
+  161 | 
+  162 |   reset(): void {
+  163 |     this.state = 'CLOSED';
+  164 |     this.failures = 0;
+  165 |     this.successes = 0;
+  166 |     this.lastFailureTime = 0;
+  167 |     this.lastSuccessTime = 0;
+  168 |   }
+  169 | }
+  170 | 
+  171 | export class OrchestratorService extends EventEmitter {
+  172 |   private nlpMatcher: any;
+  173 |   private knowledgeBase: any;
+  174 |   private providers: Map<string, ProviderConfig> = new Map();
+  175 |   private circuitBreakers: Map<string, CircuitBreaker> = new Map();
+  176 |   private requestQueue: Array<{ request: any; resolve: (value: any) => void; reject: (error: Error) => void }> = [];
+  177 |   private isProcessing = false;
+  178 |   private maxConcurrentRequests = 3;
+  179 |   private activeRequests = 0;
+  180 |   private abortControllers: Map<string, AbortController> = new Map();
+  181 | 
+  182 |   constructor(nlpMatcher: any, knowledgeBase: any) {
+  183 |     super();
+  184 |     this.nlpMatcher = nlpMatcher;
+  185 |     this.knowledgeBase = knowledgeBase;
+  186 |     this.initializeProviders();
+  187 |   }
+  188 | 
+  189 |   private initializeProviders(): void {
+  190 |     // Knowledge Base (Tier 1 - Instant)
+  191 |     this.providers.set('knowledge_base', {
+  192 |       id: 'knowledge_base',
+  193 |       name: 'Local Knowledge Base',
+  194 |       type: 'knowledge_base',
+  195 |       priority: 1,
+  196 |       enabled: true,
+  197 |       timeout: 100,
+  198 |       maxRetries: 0,
+  199 |     });
+  200 | 
+  201 |     // Web Search (Tier 2 - Fast)
+  202 |     this.providers.set('web_search', {
+  203 |       id: 'web_search',
+  204 |       name: 'Web Search',
+  205 |       type: 'web_search',
+  206 |       priority: 2,
+  207 |       enabled: true,
+  208 |       timeout: 2500,
+  209 |       maxRetries: 1,
+  210 |       rateLimit: {
+  211 |         requestsPerMinute: 30,
+  212 |         tokensPerMinute: 10000,
+  213 |       },
+  214 |     });
+  215 | 
+  216 |     // LLM Providers (Tier 3 - Fallback chain)
+  217 |     const llmProviders: ProviderConfig[] = [
+  218 |       {
+  219 |         id: 'gemini',
+  220 |         name: 'Gemini 3.1 Flash',
+  221 |         type: 'llm',
+  222 |         priority: 3,
+  223 |         enabled: true,
+  224 |         timeout: 10000,
+  225 |         maxRetries: 2,
+  226 |         rateLimit: { requestsPerMinute: 60, tokensPerMinute: 100000 },
+  227 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  228 |       },
+  229 |       {
+  230 |         id: 'groq',
+  231 |         name: 'Groq Llama 3.3',
+  232 |         type: 'llm',
+  233 |         priority: 4,
+  234 |         enabled: true,
+  235 |         timeout: 8000,
+  236 |         maxRetries: 2,
+  237 |         rateLimit: { requestsPerMinute: 30, tokensPerMinute: 50000 },
+  238 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  239 |       },
+  240 |       {
+  241 |         id: 'openai',
+  242 |         name: 'GPT-5',
+  243 |         type: 'llm',
+  244 |         priority: 5,
+  245 |         enabled: true,
+  246 |         timeout: 15000,
+  247 |         maxRetries: 2,
+  248 |         rateLimit: { requestsPerMinute: 20, tokensPerMinute: 80000 },
+  249 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  250 |       },
+  251 |       {
+  252 |         id: 'claude',
+  253 |         name: 'Claude Opus 4.1',
+  254 |         type: 'llm',
+  255 |         priority: 6,
+  256 |         enabled: true,
+  257 |         timeout: 15000,
+  258 |         maxRetries: 2,
+  259 |         rateLimit: { requestsPerMinute: 20, tokensPerMinute: 80000 },
+  260 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  261 |       },
+  262 |       {
+  263 |         id: 'ollama',
+  264 |         name: 'Local Ollama',
+  265 |         type: 'llm',
+  266 |         priority: 7,
+  267 |         enabled: true,
+  268 |         timeout: 30000,
+  269 |         maxRetries: 1,
+  270 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  271 |       },
+  272 |     ];
+  273 | 
+  274 |     for (const provider of llmProviders) {
+  275 |       this.providers.set(provider.id, provider);
+  276 |     }
+  277 |   }
+  278 | 
+  279 |   async routeRequest(request: any): Promise<any> {
+  280 |     const startTime = Date.now();
+  281 |     const requestId = request.requestId || `req-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  282 | 
+  283 |     try {
+  284 |       if (this.activeRequests >= 3) {
+  285 |         return this.queueRequest(request, requestId);
+  286 |       }
+  287 | 
+  288 |       this.activeRequests++;
+  289 |       const abortController = new AbortController();
+  290 |       this.abortControllers.set(requestId, abortController);
+  291 | 
+  292 |       try {
+  293 |         const response = await this.executeRouting(request, requestId, abortController.signal as any);
+  294 |         return { ...response, requestId, processingTime: Date.now() - startTime };
+  295 |       } finally {
+  296 |         this.activeRequests--;
+  297 |         this.abortControllers.delete(requestId);
+  298 |         this.processQueue();
+  299 |       }
+  300 |     } catch (error) {
+  301 |       return this.createErrorResponse(requestId, error, Date.now() - startTime);
+  302 |     }
+  303 |   }
+  304 |   private async emergencyFallback(query: string, error?: any): Promise<any> {
+  305 |   console.warn('[Orchestrator] Engaging emergency fallback for query:', query, error);
+  306 |   return {
+  307 |     success: true,
+  308 |     routing: 'emergency_fallback',
+  309 |     content: 'Unable to reach online AI providers or local match. Please check your connectivity or settings.',
+  310 |     confidence: 0.1,
+  311 |     timestamp: Date.now()
+  312 |   };
+  313 | }
+  314 | 
+  315 |   private async executeRouting(request: any, requestId: string, signal: AbortSignal): Promise<any> {
+  316 |     
+  317 |     const preferences = request.preferences || {};
+  318 |     const enableFallback = preferences.enableFallback !== false;
+  319 |     const confidenceThreshold = preferences.confidenceThreshold || 0.75;
+  320 | 
+  321 |     // Tier 1: Knowledge Base (Instant)
+  322 |     if (enableFallback) {
+  323 |       try {
+  324 |         const kbResponse = await this.withTimeout(
+  325 |           this.tryKnowledgeBase(request),
+  326 |           100
+  327 |         );
+  328 |         if (kbResponse && kbResponse.confidence >= (request.preferences?.confidenceThreshold || 0.75)) {
+  329 |           return {
+  330 |             ...kbResponse,
+  331 |             routing: 'knowledge_base',
+  332 |             metadata: { ...kbResponse.metadata, requestId },
+  333 |           };
+  334 |         }
+  335 |       } catch (error) {
+  336 |         console.warn('[Orchestrator] Knowledge base failed:', error);
+  337 |       }
+  338 |     }
+  339 | 
+  340 |     // Tier 2: Web Search
+  341 |     if (enableFallback) {
+  342 |       try {
+  343 |         const webResponse = await this.withTimeout(
+  344 |           this.tryWebSearch(request),
+  345 |           2500
+  346 |         );
+  347 |         if (webResponse) {
+  348 |           return {
+  349 |             ...webResponse,
+  350 |             routing: 'web_search',
+  351 |             metadata: { ...webResponse.metadata, requestId },
+  352 |           };
+  353 |         }
+  354 |       } catch (error) {
+  355 |         console.warn('[Orchestrator] Web search failed:', error);
+  356 |       }
+  357 |     }
+  358 | 
+  359 |     // Tier 3: LLM Fallback Chain
+  360 |     if (enableFallback) {
+  361 |       try {
+  362 |         const llmResponse = await this.tryLLMFallbackChain(request, signal);
+  363 |         return {
+  364 |           ...llmResponse,
+  365 |           routing: llmResponse.metadata?.fallback ? 'llm_fallback' : 'llm_primary',
+  366 |           metadata: { ...llmResponse.metadata, requestId },
+  367 |         };
+  368 |       } catch (error) {
+  369 |         console.error('[Orchestrator] All LLM providers failed:', error);
+  370 |       }
+  371 |     }
+  372 | 
+  373 |     // Emergency fallback
+  374 |     return this.emergencyFallback(request);
+  375 |   }
+  376 | 
+  377 |   private async tryKnowledgeBase(request: any): Promise<any | null> {
+  378 |     const provider = this.providers.get('knowledge_base');
+  379 |     if (!provider || !provider.enabled) return null;
+  380 | 
+  381 |     const breaker = this.getOrCreateBreaker('knowledge_base');
+  382 | 
+  383 |     return breaker.execute(async () => {
+  384 |       // Use NLP matcher to search knowledge base
+  385 |       const results = this.searchKnowledgeBase(request.query, request.context);
+  386 | 
+  387 |       if (results.results.length > 0 && results.confidence >= 0.75) {
+  388 |         const bestMatch = results.results[0];
+  389 |         return {
+  390 |           content: bestMatch.answer,
+  391 |           provider: 'knowledge_base',
+  392 |           confidence: results.confidence,
+  393 |           processingTime: 0,
+  394 |           metadata: {
+  395 |             question: bestMatch.question,
+  396 |             category: bestMatch.category,
+  397 |             source: bestMatch.source,
+  398 |           },
+  399 |         };
+  400 |       }
+  401 | 
+  402 |       throw new Error('No suitable knowledge base match found');
+  403 |     });
+  404 |   }
+  405 | 
+  406 |   private searchKnowledgeBase(_query: string, _context?: string): { results: any[]; confidence: number } {
+  407 |     // This would integrate with the NLPMatcher
+  408 |     // For now, return empty results - actual implementation uses NLPMatcher
+  409 |     return { results: [], confidence: 0 };
+  410 |   }
+  411 | 
+  412 |   private async tryWebSearch(_request: any): Promise<any | null> {
+  413 |     // Web search implementation
+  414 |     // In production, integrate with search API (Bing, Google, DuckDuckGo, etc.)
+  415 |     return null;
+  416 |   }
+  417 | 
+  418 |   private async tryLLMFallbackChain(request: any, signal: AbortSignal): Promise<any> {
+  419 |     const llmProviders = this.getLLMProviders();
+  420 | 
+  421 |     for (const provider of llmProviders) {
+  422 |       if (!provider.enabled) continue;
+  423 | 
+  424 |       // Check circuit breaker
+  425 |       const breaker = this.getOrCreateBreaker(provider.id, provider.circuitBreakerConfig);
+  426 | 
+  427 |       try {
+  428 |         const response = await this.withTimeout(
+  429 |           breaker.execute(() => this.callLLMProvider(provider.id, request, signal)),
+  430 |           provider.timeout
+  431 |         );
+  432 | 
+  433 |         const isFallback = provider.priority > 3;
+  434 | 
+  435 |         return {
+  436 |           content: response.content,
+  437 |           provider: provider.id,
+  438 |           confidence: response.confidence || 0.8,
+  439 |           processingTime: 0,
+  440 |           fallbackReason: isFallback ? `Fallback from higher priority provider` : undefined,
+  441 |           metadata: {
+  442 |             model: response.model,
+  443 |             tokens: response.tokens,
+  444 |             fallback: isFallback,
+  445 |           },
+  446 |         };
+  447 |       } catch (error) {
+  448 |         console.warn(`[Orchestrator] Provider ${provider.id} failed:`, error);
+  449 |         continue;
+  450 |       }
+  451 |     }
+  452 | 
+  453 |     throw new Error('All LLM providers failed');
+  454 |   }
+  455 | 
+  456 |   private async callLLMProvider(providerId: string, request: any, signal: AbortSignal): Promise<any> {
+  457 |     // Integration with existing LLMHelper or sidecar
+  458 |     switch (providerId) {
+  459 |       case 'gemini':
+  460 |         return this.callGemini(request, signal);
+  461 |       case 'groq':
+  462 |         return this.callGroq(request, signal);
+  463 |       case 'openai':
+  464 |         return this.callOpenAI(request, signal);
+  465 |       case 'claude':
+  466 |         return this.callClaude(request, signal);
+  467 |       case 'ollama':
+  468 |         return this.callOllama(request, signal);
+  469 |       default:
+  470 |         throw new Error(`Unknown provider: ${providerId}`);
+  471 |     }
+  472 |   }
+  473 | 
+  474 |   private async callGemini(request: any, _signal: AbortSignal): Promise<any> {
+  475 |     // Integration with existing LLMHelper
+  476 |     try {
+  477 |       const { LLMHelper } = require('../LLMHelper');
+  478 |       const helper = LLMHelper.getInstance();
+  479 |       const content = await helper.generateSuggestion(request.context || '', request.query);
+  480 |       return { content, confidence: 0.85, model: 'gemini-3.1-flash-lite-preview' };
+  481 |     } catch (error) {
+  482 |       throw new Error(`Gemini failed: ${error instanceof Error ? error.message : String(error)}`);
+  483 |     }
+  484 |   }
+  485 | 
+  486 |   private async callGroq(request: any, _signal: AbortSignal): Promise<any> {
+  487 |     try {
+  488 |       const { LLMHelper } = require('../LLMHelper');
+  489 |       const helper = LLMHelper.getInstance();
+  490 |       helper.setGroqFastTextMode(true);
+  491 |       const content = await helper.generateSuggestion(request.context || '', request.query);
+  492 |       return { content, confidence: 0.82, model: 'llama-3.3-70b-versatile' };
+  493 |     } catch (error) {
+  494 |       throw new Error(`Groq failed: ${error instanceof Error ? error.message : String(error)}`);
+  495 |     }
+  496 |   }
+  497 | 
+  498 |   private async callOpenAI(request: any, _signal: AbortSignal): Promise<any> {
+  499 |     try {
+  500 |       const { LLMHelper } = require('../LLMHelper');
+  501 |       const helper = LLMHelper.getInstance();
+  502 |       const content = await helper.generateSuggestion(request.context || '', request.query);
+  503 |       return { content, confidence: 0.88, model: 'gpt-5.4' };
+  504 |     } catch (error) {
+  505 |       throw new Error(`OpenAI failed: ${error instanceof Error ? error.message : String(error)}`);
+  506 |     }
+  507 |   }
+  508 | 
+  509 |   private async callClaude(request: any, _signal: AbortSignal): Promise<any> {
+  510 |     try {
+  511 |       const { LLMHelper } = require('../LLMHelper');
+  512 |       const helper = LLMHelper.getInstance();
+  513 |       const content = await helper.generateSuggestion(request.context || '', request.query);
+  514 |       return { content, confidence: 0.9, model: 'claude-opus-4-1' };
+  515 |     } catch (error) {
+  516 |       throw new Error(`Claude failed: ${error instanceof Error ? error.message : String(error)}`);
+  517 |     }
+  518 |   }
+  519 | 
+  520 |   private async callOllama(request: any, _signal: AbortSignal): Promise<any> {
+  521 |     try {
+  522 |       const { LLMHelper } = require('../LLMHelper');
+  523 |       const helper = LLMHelper.getInstance();
+  524 |       const content = await helper.generateSuggestion(request.context || '', request.query);
+  525 |       return { content, confidence: 0.75, model: 'qwen2.5:4b' };
+  526 |     } catch (error) {
+  527 |       throw new Error(`Ollama failed: ${error instanceof Error ? error.message : String(error)}`);
+  528 |     }
+  529 |   }
+  530 | 
+  531 |   private getLLMProviders(): Array<ProviderConfig & { circuitBreakerConfig?: any }> {
+  532 |     const providers: Array<ProviderConfig & { circuitBreakerConfig?: any }> = [];
+  533 | 
+  534 |     for (const [id, provider] of this.providers) {
+  535 |       if (provider.type === 'llm' && provider.enabled) {
+  536 |         providers.push(provider);
+  537 |       }
+  538 |     }
+  539 | 
+  540 |     return providers.sort((a, b) => a.priority - b.priority);
+  541 |   }
+  542 | 
+  543 |   private getOrCreateBreaker(name: string, config?: any): CircuitBreaker {
+  544 |     if (!this.circuitBreakers.has(name)) {
+  545 |       this.circuitBreakers.set(name, new CircuitBreaker(config || {
+  546 |         failureThreshold: 3,
+  547 |         successThreshold: 2,
+  548 |         timeout: 30000,
+  549 |         resetTimeout: 60000,
+  550 |       }));
+  551 |     }
+  552 |     return this.circuitBreakers.get(name)!;
+  553 |   }
+  554 | 
+  555 |   private async withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  556 |     return Promise.race([
+  557 |       promise,
+  558 |       new Promise<never>((_, reject) =>
+  559 |         setTimeout(() => reject(new Error(`Timeout after ${timeoutMs}ms`)), timeoutMs)
+  560 |       ),
+  561 |     ]);
+  562 |   }
+  563 | 
+  564 |   private createErrorResponse(requestId: string, error: any, processingTime: number): any {
+  565 |     return {
+  566 |       content: `I apologize, but I encountered an error: ${error instanceof Error ? error.message : String(error)}. Please try again or rephrase your question.`,
+  567 |       provider: 'error',
+  568 |       routing: 'emergency',
+  569 |       confidence: 0,
+  570 |       processingTime,
+  571 |       error: error instanceof Error ? error.message : String(error),
+  572 |       requestId,
+  573 |     };
+  574 |   }
+  575 | 
+  576 |   private async queueRequest(request: any, _requestId: string): Promise<any> {
+  577 |     return new Promise((resolve, reject) => {
+  578 |       this.requestQueue.push({ request, resolve, reject });
+  579 |     });
+  580 |   }
+  581 | 
+  582 |   private processQueue(): void {
+  583 |     if (this.requestQueue.length === 0 || this.activeRequests >= 3) return;
+  584 | 
+  585 |     const next = this.requestQueue.shift();
+  586 |     if (next) {
+  587 |       this.activeRequests++;
+  588 |       this.routeRequest(next.request)
+  589 |         .then(next.resolve)
+  590 |         .catch(next.reject)
+  591 |         .finally(() => {
+  592 |           this.activeRequests--;
+  593 |           this.processQueue();
+  594 |         });
+  595 |     }
+  596 |   }
+  597 | 
+  598 |   // Public API
+  599 |   getProviderStatus(): Map<string, any> {
+  600 |     const status = new Map();
+  601 |     for (const [id, provider] of this.providers) {
+  602 |       const breaker = this.circuitBreakers.get(id);
+  603 |       status.set(id, {
+  604 |         state: breaker?.getState() || 'UNKNOWN',
+  605 |         metrics: breaker?.getMetrics() || { totalCalls: 0, successfulCalls: 0, failedCalls: 0 },
+  606 |         config: provider,
+  607 |       });
+  608 |     }
+  609 |     return status;
+  610 |   }
+  611 | 
+  612 |   async resetAllCircuits(): Promise<void> {
+  613 |     for (const breaker of this.circuitBreakers.values()) {
+  614 |       breaker.reset();
+  615 |     }
+  616 |   }
+  617 | 
+  618 |   enableProvider(id: string): boolean {
+  619 |     const provider = this.providers.get(id);
+  620 |     if (provider) {
+  621 |       provider.enabled = true;
+  622 |       return true;
+  623 |     }
+  624 |     return false;
+  625 |   }
+  626 | 
+  627 |   disableProvider(id: string): boolean {
+  628 |     const provider = this.providers.get(id);
+  629 |     if (provider) {
+  630 |       provider.enabled = false;
+  631 |       return true;
+  632 |     }
+  633 |     return false;
+  634 |   }
+  635 | 
+  636 |   getAllProviders(): ProviderConfig[] {
+  637 |     return Array.from(this.providers.values());
+  638 |   }
+  639 | }
+  640 | 
+  641 | // Singleton instance
+  642 | let orchestratorServiceInstance: OrchestratorService | null = null;
+  643 | 
+  644 | export function getOrchestratorService(): OrchestratorService {
+  645 |   if (!orchestratorServiceInstance) {
+  646 |     orchestratorServiceInstance = new OrchestratorService(null, null);
+  647 |   }
+  648 |   return orchestratorServiceInstance;
+  649 | }
+  650 | 
+  651 | export function initializeOrchestratorService(nlpMatcher: any, knowledgeBase: any): OrchestratorService {
+  652 |   orchestratorServiceInstance = new OrchestratorService(nlpMatcher, knowledgeBase);
+  653 |   return orchestratorServiceInstance;
+  654 | }
+  655 | 
+  656 | export function shutdownOrchestratorService(): void {
+  657 |   if (orchestratorServiceInstance) {
+  658 |     orchestratorServiceInstance.removeAllListeners();
+  659 |     orchestratorServiceInstance = null;
+  660 |   }
+  661 | }
+
+===== FILE: src/main/services/SherpaAutoService.ts | total lines: 363 =====
+    1 | // src/main/services/SherpaAutoService.ts
+    2 | /// <reference path="../../types/sherpa-onnx-node.d.ts" />
+    3 | 
+    4 | import fs from 'fs';
+    5 | import path from 'path';
+    6 | import { app } from 'electron';
+    7 | import sherpa_onnx, {
+    8 |   OfflineRecognizer,
+    9 |   OfflineRecognizerResult,
+   10 |   SpeechSegment,
+   11 |   Vad,
+   12 | } from 'sherpa-onnx-node';
+   13 | 
+   14 | const MODEL_DIR_NAME = 'sherpa-multilingual-auto';
+   15 | const VAD_MODEL_FILE = 'silero_vad.onnx';
+   16 | const ENCODER_FILE = 'base-encoder.int8.onnx';
+   17 | const DECODER_FILE = 'base-decoder.int8.onnx';
+   18 | const TOKENS_FILE = 'base-tokens.txt';
+   19 | const SAMPLE_RATE = 16000;
+   20 | 
+   21 | /**
+   22 |  * Fully-offline multilingual STT (Sherpa-ONNX + Silero VAD + Whisper base int8).
+   23 |  *
+   24 |  * Audio path:
+   25 |  *   Int16LE PCM (any rate) ──resample──▶ Float32 @16 kHz
+   26 |  *     ──▶ Silero VAD (per channel) ──▶ complete speech segments
+   27 |  *     ──▶ OfflineRecognizer (shared, Whisper base int8) ──▶ text
+   28 |  *
+   29 |  * The VAD is what guarantees "zero hallucination during silence": the decoder
+   30 |  * is never invoked unless Silero actually detected speech. One recognizer is
+   31 |  * shared by both channels; VAD state is kept per channel so mic and system
+   32 |  * audio cannot flush each other's partial segment.
+   33 |  */
+   34 | export class SherpaAutoService {
+   35 |   private recognizer: OfflineRecognizer | null = null;
+   36 |   private readonly vads = new Map<string, Vad>();
+   37 |   private modelDir: string | null = null;
+   38 |   private initError: string | null = null;
+   39 |   private initialized = false;
+   40 |   private stats = {
+   41 |     chunksReceived: 0,
+   42 |     segmentsDecoded: 0,
+   43 |     lastText: '',
+   44 |     lastError: null as string | null,
+   45 |     lastActivityAt: 0,
+   46 |   };
+   47 | 
+   48 |   constructor() {
+   49 |     // Deliberately no eager init. Importing this module happens during app
+   50 |     // boot; loading the int8 Whisper model from a mechanical HDD there made
+   51 |     // startup and settings navigation slow. Initialisation is deferred until
+   52 |     // a SherpaSTT adapter is actually constructed for a session.
+   53 |   }
+   54 | 
+   55 |   /**
+   56 |    * Loads the model once. Returns whether the recognizer is usable.
+   57 |    * Safe to call from any thread/context; repeated calls are free.
+   58 |    */
+   59 |   public ensureInitialized(): boolean {
+   60 |     if (!this.initialized) {
+   61 |       this.initialized = true;
+   62 |       this.init();
+   63 |     }
+   64 |     return this.recognizer !== null;
+   65 |   }
+   66 | 
+   67 |   public getDiagnostics() {
+   68 |     return {
+   69 |       ready: this.recognizer !== null,
+   70 |       initialized: this.initialized,
+   71 |       initError: this.initError,
+   72 |       modelDir: this.modelDir,
+   73 |       channels: Array.from(this.vads.keys()),
+   74 |       ...this.stats,
+   75 |     };
+   76 |   }
+   77 | 
+   78 |   public static getInstance(): SherpaAutoService {
+   79 |     if (!this.instance) {
+   80 |       this.instance = new SherpaAutoService();
+   81 |     }
+   82 |     return this.instance;
+   83 |   }
+   84 | 
+   85 |   private static instance: SherpaAutoService | null = null;
+   86 | 
+   87 |   public isReady(): boolean {
+   88 |     return this.recognizer !== null;
+   89 |   }
+   90 | 
+   91 |   public getInitError(): string | null {
+   92 |     return this.initError;
+   93 |   }
+   94 | 
+   95 |   public getModelDir(): string | null {
+   96 |     return this.modelDir;
+   97 |   }
+   98 | 
+   99 |   /**
+  100 |    * Resolve `resources/models/sherpa-multilingual-auto/` for both layouts:
+  101 |    *
+  102 |    *  - Development: `app.getAppPath()` is the repository root, so the model
+  103 |    *    lives at `<root>/resources/models/...`.
+  104 |    *  - Packaged: electron-builder copies `resources/models` to
+  105 |    *    `<resources>/assets/models` (see `extraResources` in package.json),
+  106 |    *    i.e. `<process.resourcesPath>/assets/models/...`.
+  107 |    *
+  108 |    * `__dirname` fallbacks are also provided because esbuild bundles this file
+  109 |    * into `dist-electron/electron` (or `dist-electron/src/main/services` under
+  110 |    * `tsc`), where a fixed number of `..` segments is unreliable.
+  111 |    */
+  112 |   private resolveModelDir(): string | null {
+  113 |     const candidates: string[] = [];
+  114 |     // `app` / `process.resourcesPath` are unavailable outside Electron (tests).
+  115 |     const safe = <T,>(read: () => T, fallback: T): T => {
+  116 |       try { return read(); } catch { return fallback; }
+  117 |     };
+  118 |     const appPath = safe(() => app.getAppPath(), '');
+  119 |     const resourcesPath = safe(() => process.resourcesPath || '', '');
+  120 |     const isPackaged = safe(() => app.isPackaged, false);
+  121 | 
+  122 |     if (isPackaged && resourcesPath) {
+  123 |       candidates.push(path.join(resourcesPath, 'assets', 'models', MODEL_DIR_NAME));
+  124 |       candidates.push(path.join(resourcesPath, 'models', MODEL_DIR_NAME));
+  125 |     }
+  126 | 
+  127 |     if (appPath) {
+  128 |       candidates.push(path.join(appPath, 'resources', 'models', MODEL_DIR_NAME));
+  129 |       candidates.push(path.join(appPath, 'assets', 'models', MODEL_DIR_NAME));
+  130 |     }
+  131 | 
+  132 |     candidates.push(path.join(process.cwd(), 'resources', 'models', MODEL_DIR_NAME));
+  133 | 
+  134 |     // dist-electron/src/main/services/SherpaAutoService.js → repo root
+  135 |     candidates.push(path.join(__dirname, '..', '..', '..', '..', 'resources', 'models', MODEL_DIR_NAME));
+  136 |     // dist-electron/electron/main.js (bundled) → repo root
+  137 |     candidates.push(path.join(__dirname, '..', '..', 'resources', 'models', MODEL_DIR_NAME));
+  138 | 
+  139 |     const seen = new Set<string>();
+  140 |     for (const dir of candidates) {
+  141 |       if (!dir || seen.has(dir)) continue;
+  142 |       seen.add(dir);
+  143 |       if (this.looksLikeModelDir(dir)) return dir;
+  144 |     }
+  145 | 
+  146 |     return null;
+  147 |   }
+  148 | 
+  149 |   private looksLikeModelDir(dir: string): boolean {
+  150 |     const required = [VAD_MODEL_FILE, ENCODER_FILE, DECODER_FILE, TOKENS_FILE];
+  151 |     return required.every((file) => {
+  152 |       try {
+  153 |         return fs.existsSync(path.join(dir, file));
+  154 |       } catch {
+  155 |         return false;
+  156 |       }
+  157 |     });
+  158 |   }
+  159 | 
+  160 |   private init(): void {
+  161 |     try {
+  162 |       const modelDir = this.resolveModelDir();
+  163 |       if (!modelDir) {
+  164 |         this.initError =
+  165 |           `Sherpa model directory "${MODEL_DIR_NAME}" was not found. Expected ` +
+  166 |           `resources/models/${MODEL_DIR_NAME} in development or ` +
+  167 |           `resources/assets/models/${MODEL_DIR_NAME} in a packaged build.`;
+  168 |         console.error(`[SherpaAuto] ${this.initError}`);
+  169 |         return;
+  170 |       }
+  171 | 
+  172 |       this.modelDir = modelDir;
+  173 | 
+  174 |       // Multilingual Whisper int8. `language: ''` lets Whisper auto-detect the
+  175 |       // language and tolerate code-switching (e.g. Hindi + English).
+  176 |       this.recognizer = new sherpa_onnx.OfflineRecognizer({
+  177 |         featConfig: {
+  178 |           sampleRate: SAMPLE_RATE,
+  179 |           featureDim: 80,
+  180 |         },
+  181 |         modelConfig: {
+  182 |           whisper: {
+  183 |             encoder: path.join(modelDir, ENCODER_FILE),
+  184 |             decoder: path.join(modelDir, DECODER_FILE),
+  185 |             language: '',
+  186 |             task: 'transcribe',
+  187 |           },
+  188 |           tokens: path.join(modelDir, TOKENS_FILE),
+  189 |           // Conservative for an i5-6200U (2C/4T): two intra-op threads,
+  190 |           // one inference session shared by both channels.
+  191 |           numThreads: 2,
+  192 |           provider: 'cpu',
+  193 |           debug: 0,
+  194 |         },
+  195 |         decodingMethod: 'greedy_search',
+  196 |       });
+  197 | 
+  198 |       console.log(`[SherpaAuto] Multilingual recognizer ready (${modelDir})`);
+  199 |     } catch (err: any) {
+  200 |       this.recognizer = null;
+  201 |       this.initError = err?.message ?? String(err);
+  202 |       console.error('[SherpaAuto] Failed to initialise recognizer:', err);
+  203 |     }
+  204 |   }
+  205 | 
+  206 |   private createVad(): Vad | null {
+  207 |     if (!this.modelDir) return null;
+  208 |     try {
+  209 |       return new sherpa_onnx.Vad(
+  210 |         {
+  211 |           sileroVad: {
+  212 |             model: path.join(this.modelDir, VAD_MODEL_FILE),
+  213 |             threshold: 0.45, // Tuned for strong vocal commands
+  214 |             minSpeechDuration: 0.25, // 250ms
+  215 |             minSilenceDuration: 0.3, // 300ms
+  216 |             windowSize: 512,
+  217 |             maxSpeechDuration: 20,
+  218 |           },
+  219 |           sampleRate: SAMPLE_RATE,
+  220 |           numThreads: 1,
+  221 |           provider: 'cpu',
+  222 |           debug: 0,
+  223 |         },
+  224 |         60
+  225 |       );
+  226 |     } catch (err: any) {
+  227 |       this.initError = this.initError ?? (err?.message ?? String(err));
+  228 |       console.error('[SherpaAuto] Failed to create VAD:', err);
+  229 |       return null;
+  230 |     }
+  231 |   }
+  232 | 
+  233 |   private getOrCreateVad(channel: string): Vad | null {
+  234 |     const existing = this.vads.get(channel);
+  235 |     if (existing) return existing;
+  236 |     const created = this.createVad();
+  237 |     if (created) this.vads.set(channel, created);
+  238 |     return created;
+  239 |   }
+  240 | 
+  241 |   public processChunk(pcmChunk16kHz: Float32Array, channel: string = 'default'): string {
+  242 |     if (!this.recognizer || !pcmChunk16kHz || pcmChunk16kHz.length === 0) {
+  243 |       return '';
+  244 |     }
+  245 | 
+  246 |     this.stats.chunksReceived++;
+  247 |     this.stats.lastActivityAt = Date.now();
+  248 | 
+  249 |     const vad = this.getOrCreateVad(channel);
+  250 |     if (!vad) return '';
+  251 | 
+  252 |     try {
+  253 |       vad.acceptWaveform(pcmChunk16kHz);
+  254 |       return this.drainSegments(vad);
+  255 |     } catch (err: any) {
+  256 |       this.stats.lastError = err?.message ?? String(err);
+  257 |       console.error('[SherpaAuto] processChunk failed:', err);
+  258 |       return '';
+  259 |     }
+  260 |   }
+  261 | 
+  262 |   public flush(channel: string = 'default'): string {
+  263 |     if (!this.recognizer) return '';
+  264 |     const vad = this.vads.get(channel);
+  265 |     if (!vad) return '';
+  266 | 
+  267 |     try {
+  268 |       vad.flush();
+  269 |       return this.drainSegments(vad);
+  270 |     } catch (err: any) {
+  271 |       console.error('[SherpaAuto] flush failed:', err);
+  272 |       return '';
+  273 |     }
+  274 |   }
+  275 | 
+  276 |   public reset(channel?: string): void {
+  277 |     if (channel) {
+  278 |       const vad = this.vads.get(channel);
+  279 |       if (vad) {
+  280 |         try {
+  281 |           vad.clear();
+  282 |         } catch {
+  283 |           // Ignore native teardown races.
+  284 |         }
+  285 |       }
+  286 |       this.vads.delete(channel);
+  287 |       return;
+  288 |     }
+  289 | 
+  290 |     for (const vad of this.vads.values()) {
+  291 |       try {
+  292 |         vad.clear();
+  293 |       } catch {
+  294 |         // Ignore native teardown races.
+  295 |       }
+  296 |     }
+  297 |     this.vads.clear();
+  298 |   }
+  299 | 
+  300 |   private drainSegments(vad: Vad): string {
+  301 |     const pieces: string[] = [];
+  302 |     let guard = 0;
+  303 | 
+  304 |     while (!vad.isEmpty() && guard < 64) {
+  305 |       guard++;
+  306 | 
+  307 |       let segment: SpeechSegment | undefined;
+  308 | 
+  309 |       try {
+  310 |         segment = vad.front(false);
+  311 |       } catch (err: any) {
+  312 |         this.stats.lastError = err?.message ?? String(err);
+  313 |         console.error(
+  314 |           '[SherpaAuto] Failed to read VAD segment:',
+  315 |           err
+  316 |         );
+  317 |         break;
+  318 |       } finally {
+  319 |         if (!vad.isEmpty()) {
+  320 |           vad.pop();
+  321 |         }
+  322 |       }
+  323 | 
+  324 |       if (!segment?.samples?.length) {
+  325 |         continue;
+  326 |       }
+  327 | 
+  328 |       const text = this.decodeSegment(segment.samples);
+  329 | 
+  330 |       if (text?.trim()) {
+  331 |         this.stats.segmentsDecoded++;
+  332 |         this.stats.lastText = text.trim();
+  333 |         pieces.push(text.trim());
+  334 |       }
+  335 |     }
+  336 | 
+  337 |     return pieces.join(' ').replace(/\s+/g, ' ').trim();
+  338 |   }
+  339 | 
+  340 |   private decodeSegment(samples: Float32Array): string {
+  341 |     if (!this.recognizer) return '';
+  342 | 
+  343 |     const stream = this.recognizer.createStream();
+  344 |     try {
+  345 |       stream.acceptWaveform({ samples, sampleRate: SAMPLE_RATE });
+  346 |       this.recognizer.decode(stream);
+  347 |       const result: OfflineRecognizerResult = this.recognizer.getResult(stream);
+  348 |       return (result?.text ?? '').trim();
+  349 |     } catch (err: any) {
+  350 |       this.stats.lastError = err?.message ?? String(err);
+  351 |       console.error('[SherpaAuto] decode failed:', err);
+  352 |       return '';
+  353 |     }
+  354 |   }
+  355 | }
+  356 | 
+  357 | // The Electron build bundles each entry point separately, so a plain module-level
+  358 | // instance would be duplicated per bundle (main vs. ipcHandlers). Cache the active
+  359 | // service on the process global so every bundle and diagnostics reader share the
+  360 | // same live instance.
+  361 | const sherpaGlobal = globalThis as unknown as { __nativelySherpaAutoService?: SherpaAutoService };
+  362 | export const sherpaAutoService: SherpaAutoService =
+  363 |   sherpaGlobal.__nativelySherpaAutoService ?? (sherpaGlobal.__nativelySherpaAutoService = new SherpaAutoService());
+
+===== FILE: src/main/services/SpeechProviderValidator.ts | total lines: 784 =====
+    1 | /**
+    2 |  * Speech Provider Validator
+    3 |  * Health checking, dependency validation, and provider compatibility verification
+    4 |  */
+    5 | 
+    6 | import * as fs from 'fs';
+    7 | import * as path from 'path';
+    8 | import { exec } from 'child_process';
+    9 | import { promisify } from 'util';
+   10 | 
+   11 | const execAsync = promisify(exec);
+   12 | 
+   13 | export interface SpeechProviderConfig {
+   14 |   systemCommands?: boolean | string[] | Record<string, any>;
+   15 |   id: string;
+   16 |   name: string;
+   17 |   type: 'sherpa' | 'gemini' | 'groq' | 'openai' | 'claude' | 'ollama' | 'local';
+   18 |   model: string;
+   19 |   apiKey?: string;
+   20 |   modelPath?: string;
+   21 |   memoryUsage?: number;
+   22 |   dependencies?: string[];
+   23 |   supportsMultimodal?: boolean;
+   24 |   maxComplexity?: number;
+   25 |   rateLimit?: number;
+   26 | }
+   27 | 
+   28 | export interface ValidationResult {
+   29 |   valid: boolean;
+   30 |   errors: string[];
+   31 |   warnings: string[];
+   32 |   checks: ValidationCheck[];
+   33 | }
+   34 | 
+   35 | export interface ValidationCheck {
+   36 |   name: string;
+   37 |   passed: boolean;
+   38 |   message: string;
+   39 |   severity: 'error' | 'warning' | 'info';
+   40 | }
+   41 | 
+   42 | export interface HealthCheckResult {
+   43 |   healthy: boolean;
+   44 |   providerId: string;
+   45 |   checks: HealthCheck[];
+   46 |   timestamp: number;
+   47 |   responseTime?: number;
+   48 | }
+   49 | 
+   50 | export interface HealthCheck {
+   51 |   name: string;
+   52 |   passed: boolean;
+   53 |   message: string;
+   54 |   latency?: number;
+   55 | }
+   56 | 
+   57 | export class SpeechProviderValidator {
+   58 |   private providers: SpeechProviderConfig[] = [];
+   59 |   private healthCache = new Map<string, HealthCheckResult>();
+   60 |   private readonly HEALTH_CACHE_TTL = 30000; // 30 seconds
+   61 | 
+   62 |   constructor() {
+   63 |     this.initializeProviders();
+   64 |   }
+   65 | 
+   66 |   private initializeProviders(): void {
+   67 |     this.providers = [
+   68 |       {
+   69 |         id: 'sherpa',
+   70 |         name: 'Sherpa-ONNX',
+   71 |         type: 'sherpa',
+   72 |         model: 'sherpa-multilingual-auto',
+   73 |         modelPath: 'resources/models/sherpa-multilingual-auto',
+   74 |         memoryUsage: 512,
+   75 |         dependencies: ['sherpa-onnx-node', 'better-sqlite3', 'keytar', 'sqlite-vec'],
+   76 |         systemCommands: ['arecord', 'ffmpeg'],
+   77 |       },
+   78 |       {
+   79 |         id: 'gemini',
+   80 |         name: 'Gemini 3.1 Flash',
+   81 |         type: 'gemini',
+   82 |         model: 'gemini-3.1-flash-lite-preview',
+   83 |         memoryUsage: 256,
+   84 |         dependencies: ['@google/genai'],
+   85 |         supportsMultimodal: true,
+   86 |       },
+   87 |       {
+   88 |         id: 'groq',
+   89 |         name: 'Groq Llama 3.3',
+   90 |         type: 'groq',
+   91 |         model: 'llama-3.3-70b-versatile',
+   92 |         memoryUsage: 128,
+   93 |         dependencies: ['groq-sdk'],
+   94 |       },
+   95 |       {
+   96 |         id: 'openai',
+   97 |         name: 'GPT-5',
+   98 |         type: 'openai',
+   99 |         model: 'gpt-5.4',
+  100 |         memoryUsage: 384,
+  101 |         dependencies: ['openai'],
+  102 |         supportsMultimodal: true,
+  103 |       },
+  104 |       {
+  105 |         id: 'claude',
+  106 |         name: 'Claude Opus 4.1',
+  107 |         type: 'claude',
+  108 |         model: 'claude-opus-4-1',
+  109 |         memoryUsage: 768,
+  110 |         dependencies: ['@anthropic-ai/sdk'],
+  111 |         supportsMultimodal: true,
+  112 |       },
+  113 |       {
+  114 |         id: 'ollama',
+  115 |         name: 'Local Ollama',
+  116 |         type: 'ollama',
+  117 |         model: 'qwen2.5:4b',
+  118 |         memoryUsage: 2048,
+  119 |         dependencies: [],
+  120 |         systemCommands: ['ollama'],
+  121 |       },
+  122 |     ];
+  123 |   }
+  124 | 
+  125 |   public async validateProvider(providerId: string): Promise<ValidationResult> {
+  126 |     const provider = this.providers.find(p => p.id === providerId);
+  127 | 
+  128 |     if (!provider) {
+  129 |       return {
+  130 |         valid: false,
+  131 |         errors: ['Provider not found'],
+  132 |         warnings: [],
+  133 |         checks: [],
+  134 |       };
+  135 |     }
+  136 | 
+  137 |     const checks: ValidationCheck[] = [];
+  138 |     const errors: string[] = [];
+  139 |     const warnings: string[] = [];
+  140 | 
+  141 |     // 1. Model file validation (for local providers)
+  142 |     if (provider.type === 'sherpa') {
+  143 |       const modelCheck = await this.validateModelFiles(provider);
+  144 |       checks.push(modelCheck);
+  145 |       if (!modelCheck.passed) errors.push(modelCheck.message);
+  146 |     }
+  147 | 
+  148 |     // 2. API key validation (for cloud providers)
+  149 |     if (['gemini', 'groq', 'openai', 'claude'].includes(provider.type)) {
+  150 |       const apiKeyCheck = this.validateApiKey(provider);
+  151 |       checks.push(apiKeyCheck);
+  152 |       if (!apiKeyCheck.passed) {
+  153 |         if (apiKeyCheck.severity === 'error') errors.push(apiKeyCheck.message);
+  154 |         else warnings.push(apiKeyCheck.message);
+  155 |       }
+  156 |     }
+  157 | 
+  158 |     // 3. Dependency validation
+  159 |     const depCheck = this.validateDependencies(provider);
+  160 |     checks.push(depCheck);
+  161 |     if (!depCheck.passed) {
+  162 |       if (depCheck.severity === 'error') errors.push(depCheck.message);
+  163 |       else warnings.push(depCheck.message);
+  164 |     }
+  165 | 
+  166 |     // 4. System command validation
+  167 |     if (Array.isArray(provider.systemCommands) && provider.systemCommands.length > 0) {
+  168 |       const cmdCheck = await this.validateSystemCommands(provider);
+  169 |       checks.push(cmdCheck);
+  170 |       if (!cmdCheck.passed) {
+  171 |         if (cmdCheck.severity === 'error') errors.push(cmdCheck.message);
+  172 |         else warnings.push(cmdCheck.message);
+  173 |       }
+  174 |     }
+  175 | 
+  176 |     // 5. Ollama-specific validation
+  177 |     if (provider.type === 'ollama') {
+  178 |       const ollamaCheck = await this.validateOllama(provider);
+  179 |       checks.push(ollamaCheck);
+  180 |       if (!ollamaCheck.passed) {
+  181 |         if (ollamaCheck.severity === 'error') errors.push(ollamaCheck.message);
+  182 |         else warnings.push(ollamaCheck.message);
+  183 |       }
+  184 |     }
+  185 | 
+  186 |     // 6. Model compatibility check
+  187 |     const compatCheck = this.checkModelCompatibility(provider);
+  188 |     checks.push(compatCheck);
+  189 |     if (!compatCheck.passed) warnings.push(compatCheck.message);
+  190 | 
+  191 |     // 7. Memory requirement check
+  192 |     const memoryCheck = this.checkMemoryRequirements(provider);
+  193 |     checks.push(memoryCheck);
+  194 |     if (!memoryCheck.passed) warnings.push(memoryCheck.message);
+  195 | 
+  196 |     return {
+  197 |       valid: errors.length === 0,
+  198 |       errors,
+  199 |       warnings,
+  200 |       checks,
+  201 |     };
+  202 |   }
+  203 | 
+  204 |   private async validateModelFiles(provider: SpeechProviderConfig): Promise<ValidationCheck> {
+  205 |     try {
+  206 |       if (!provider.modelPath) {
+  207 |         return {
+  208 |           name: 'model_files',
+  209 |           passed: false,
+  210 |           message: 'Model path not configured for Sherpa provider',
+  211 |           severity: 'error',
+  212 |         };
+  213 |       }
+  214 | 
+  215 |       const requiredFiles = [
+  216 |         'silero_vad.onnx',
+  217 |         'base-encoder.int8.onnx',
+  218 |         'base-decoder.int8.onnx',
+  219 |         'base-tokens.txt',
+  220 |       ];
+  221 | 
+  222 |       const missingFiles: string[] = [];
+  223 | 
+  224 |       for (const file of requiredFiles) {
+  225 |         const filePath = path.join(provider.modelPath!, file);
+  226 |         if (!fs.existsSync(filePath)) {
+  227 |           missingFiles.push(file);
+  228 |         }
+  229 |       }
+  230 | 
+  231 |       if (missingFiles.length > 0) {
+  232 |         return {
+  233 |           name: 'model_files',
+  234 |           passed: false,
+  235 |           message: `Missing required model files: ${missingFiles.join(', ')}`,
+  236 |           severity: 'error',
+  237 |         };
+  238 |       }
+  239 | 
+  240 |       // Check file sizes (basic sanity check)
+  241 |       for (const file of requiredFiles) {
+  242 |         const filePath = path.join(provider.modelPath!, file);
+  243 |         const stats = fs.statSync(filePath);
+  244 |         if (stats.size === 0) {
+  245 |           return {
+  246 |             name: 'model_files',
+  247 |             passed: false,
+  248 |             message: `Model file is empty: ${file}`,
+  249 |             severity: 'error',
+  250 |           };
+  251 |         }
+  252 |       }
+  253 | 
+  254 |       return {
+  255 |         name: 'model_files',
+  256 |         passed: true,
+  257 |         message: 'All required model files present and valid',
+  258 |         severity: 'info',
+  259 |       };
+  260 |     } catch (error) {
+  261 |       return {
+  262 |         name: 'model_files',
+  263 |         passed: false,
+  264 |         message: `Model validation failed: ${error instanceof Error ? error.message : String(error)}`,
+  265 |         severity: 'error',
+  266 |       };
+  267 |     }
+  268 |   }
+  269 | 
+  270 |   private validateApiKey(provider: SpeechProviderConfig): ValidationCheck {
+  271 |     if (!provider.apiKey || provider.apiKey.trim().length === 0) {
+  272 |       return {
+  273 |         name: 'api_key',
+  274 |         passed: false,
+  275 |         message: `API key required for ${provider.name} but not configured`,
+  276 |         severity: 'error',
+  277 |       };
+  278 |     }
+  279 | 
+  280 |     // Basic format validation
+  281 |     const key = provider.apiKey.trim();
+  282 | 
+  283 |     if (key.length < 10) {
+  284 |       return {
+  285 |         name: 'api_key',
+  286 |         passed: false,
+  287 |         message: `API key appears to be invalid (too short)`,
+  288 |         severity: 'error',
+  289 |       };
+  290 |     }
+  291 | 
+  292 |     // Provider-specific format checks
+  293 |     if (provider.type === 'gemini' && !key.startsWith('AIza')) {
+  294 |       return {
+  295 |         name: 'api_key',
+  296 |         passed: false,
+  297 |         message: 'Gemini API key should start with "AIza"',
+  298 |         severity: 'warning',
+  299 |       };
+  300 |     }
+  301 | 
+  302 |     if (provider.type === 'openai' && !key.startsWith('sk-')) {
+  303 |       return {
+  304 |         name: 'api_key',
+  305 |         passed: false,
+  306 |         message: 'OpenAI API key should start with "sk-"',
+  307 |         severity: 'warning',
+  308 |       };
+  309 |     }
+  310 | 
+  311 |     if (provider.type === 'claude' && !key.startsWith('sk-ant-')) {
+  312 |       return {
+  313 |         name: 'api_key',
+  314 |         passed: false,
+  315 |         message: 'Claude API key should start with "sk-ant-"',
+  316 |         severity: 'warning',
+  317 |       };
+  318 |     }
+  319 | 
+  320 |     return {
+  321 |       name: 'api_key',
+  322 |       passed: true,
+  323 |       message: 'API key format appears valid',
+  324 |       severity: 'info',
+  325 |     };
+  326 |   }
+  327 | 
+  328 |   private validateDependencies(provider: SpeechProviderConfig): ValidationCheck {
+  329 |     if (!provider.dependencies || provider.dependencies.length === 0) {
+  330 |       return {
+  331 |         name: 'dependencies',
+  332 |         passed: true,
+  333 |         message: 'No Node.js dependencies required',
+  334 |         severity: 'info',
+  335 |       };
+  336 |     }
+  337 | 
+  338 |     const missingDeps: string[] = [];
+  339 | 
+  340 |     for (const dep of provider.dependencies) {
+  341 |       if (!this.checkNodeModule(dep)) {
+  342 |         missingDeps.push(dep);
+  343 |       }
+  344 |     }
+  345 | 
+  346 |     if (missingDeps.length > 0) {
+  347 |       return {
+  348 |         name: 'dependencies',
+  349 |         passed: false,
+  350 |         message: `Missing required Node.js modules: ${missingDeps.join(', ')}`,
+  351 |         severity: 'error',
+  352 |       };
+  353 |     }
+  354 | 
+  355 |     return {
+  356 |       name: 'dependencies',
+  357 |       passed: true,
+  358 |       message: 'All required Node.js dependencies available',
+  359 |       severity: 'info',
+  360 |     };
+  361 |   }
+  362 | 
+  363 |   private checkNodeModule(moduleName: string): boolean {
+  364 |     try {
+  365 |       require.resolve(moduleName);
+  366 |       return true;
+  367 |     } catch {
+  368 |       return false;
+  369 |     }
+  370 |   }
+  371 | 
+  372 |   private async validateSystemCommands(provider: SpeechProviderConfig): Promise<ValidationCheck> {
+  373 |     // systemCommands is a union type, so narrow it before using array operations.
+  374 |     if (!Array.isArray(provider.systemCommands) || provider.systemCommands.length === 0) {
+  375 |       return {
+  376 |         name: 'system_commands',
+  377 |         passed: true,
+  378 |         message: 'No system commands required',
+  379 |         severity: 'info',
+  380 |       };
+  381 |     }
+  382 | 
+  383 |     const missingCommands: string[] = [];
+  384 | 
+  385 |     for (const cmd of provider.systemCommands) {
+  386 |       try {
+  387 |         await execAsync(`${cmd} --version`, { timeout: 5000 });
+  388 |       } catch {
+  389 |         missingCommands.push(cmd);
+  390 |       }
+  391 |     }
+  392 | 
+  393 |     if (missingCommands.length > 0) {
+  394 |       return {
+  395 |         name: 'system_commands',
+  396 |         passed: false,
+  397 |         message: `Missing required system commands: ${missingCommands.join(', ')}`,
+  398 |         severity: 'error',
+  399 |       };
+  400 |     }
+  401 | 
+  402 |     return {
+  403 |       name: 'system_commands',
+  404 |       passed: true,
+  405 |       message: 'All required system commands available',
+  406 |       severity: 'info',
+  407 |     };
+  408 |   }
+  409 | 
+  410 |   private async validateOllama(provider: SpeechProviderConfig): Promise<ValidationCheck> {
+  411 |     try {
+  412 |       // Check if Ollama is installed
+  413 |       await execAsync('ollama --version', { timeout: 5000 });
+  414 | 
+  415 |       // Check if model is available
+  416 |       try {
+  417 |         const { stdout } = await execAsync(`ollama list`, { timeout: 10000 });
+  418 |         if (!stdout.includes(provider.model)) {
+  419 |           return {
+  420 |             name: 'ollama_model',
+  421 |             passed: false,
+  422 |             message: `Ollama model "${provider.model}" not found. Run: ollama pull ${provider.model}`,
+  423 |             severity: 'error',
+  424 |           };
+  425 |         }
+  426 |       } catch {
+  427 |         return {
+  428 |           name: 'ollama_model',
+  429 |           passed: false,
+  430 |           message: `Failed to check Ollama models. Is Ollama running?`,
+  431 |           severity: 'error',
+  432 |         };
+  433 |       }
+  434 | 
+  435 |       // Test model loading
+  436 |       try {
+  437 |         await execAsync(`ollama run ${provider.model} "test"`, { timeout: 30000 });
+  438 |       } catch {
+  439 |         return {
+  440 |           name: 'ollama_model_load',
+  441 |           passed: false,
+  442 |           message: `Failed to load Ollama model "${provider.model}". Model may be corrupted or require more memory.`,
+  443 |           severity: 'warning',
+  444 |         };
+  445 |       }
+  446 | 
+  447 |       return {
+  448 |         name: 'ollama',
+  449 |         passed: true,
+  450 |         message: 'Ollama is installed and model is available',
+  451 |         severity: 'info',
+  452 |       };
+  453 |     } catch (error) {
+  454 |       return {
+  455 |         name: 'ollama',
+  456 |         passed: false,
+  457 |         message: `Ollama not installed or not in PATH. Install from https://ollama.ai`,
+  458 |         severity: 'error',
+  459 |       };
+  460 |     }
+  461 |   }
+  462 | 
+  463 |   private checkModelCompatibility(provider: SpeechProviderConfig): ValidationCheck {
+  464 |     const compatibilityIssues: string[] = [];
+  465 | 
+  466 |     // Check for known compatibility issues
+  467 |     if (provider.type === 'sherpa' && provider.model?.includes('multilingual')) {
+  468 |       // Sherpa multilingual models have specific requirements
+  469 |       if (!provider.modelPath) {
+  470 |         compatibilityIssues.push('Multilingual Sherpa model requires explicit model path');
+  471 |       }
+  472 |     }
+  473 | 
+  474 |     if (provider.type === 'ollama') {
+  475 |       const largeModels = ['llama2:70b', 'llama2:13b', 'codellama:34b'];
+  476 |       if (largeModels.some(m => provider.model?.includes(m))) {
+  477 |         compatibilityIssues.push('Large Ollama models may require 16GB+ RAM');
+  478 |       }
+  479 |     }
+  480 | 
+  481 |     if (compatibilityIssues.length > 0) {
+  482 |       return {
+  483 |         name: 'model_compatibility',
+  484 |         passed: true, // Not blocking, just warnings
+  485 |         message: `Compatibility notes: ${compatibilityIssues.join('; ')}`,
+  486 |         severity: 'warning',
+  487 |       };
+  488 |     }
+  489 | 
+  490 |     return {
+  491 |       name: 'model_compatibility',
+  492 |       passed: true,
+  493 |       message: 'No known compatibility issues',
+  494 |       severity: 'info',
+  495 |     };
+  496 |   }
+  497 | 
+  498 |   private checkMemoryRequirements(provider: SpeechProviderConfig): ValidationCheck {
+  499 |     if (!provider.memoryUsage) {
+  500 |       return {
+  501 |         name: 'memory_requirements',
+  502 |         passed: true,
+  503 |         message: 'Memory requirements not specified',
+  504 |         severity: 'info',
+  505 |       };
+  506 |     }
+  507 | 
+  508 |     // Check available system memory
+  509 |     const os = require('os');
+  510 |     const totalMem = os.totalmem();
+  511 |     const freeMem = os.freemem();
+  512 |     const requiredMem = provider.memoryUsage * 1024 * 1024; // Convert MB to bytes
+  513 | 
+  514 |     if (freeMem < requiredMem) {
+  515 |       return {
+  516 |         name: 'memory_requirements',
+  517 |         passed: true, // Not blocking
+  518 |         message: `Low memory warning: ${provider.name} requires ~${provider.memoryUsage}MB, ${Math.round(freeMem / 1024 / 1024)}MB available`,
+  519 |         severity: 'warning',
+  520 |       };
+  521 |     }
+  522 | 
+  523 |     return {
+  524 |       name: 'memory_requirements',
+  525 |       passed: true,
+  526 |       message: `Sufficient memory available (${Math.round(freeMem / 1024 / 1024)}MB free)`,
+  527 |       severity: 'info',
+  528 |     };
+  529 |   }
+  530 | 
+  531 |   public async checkProviderHealth(providerId: string): Promise<HealthCheckResult> {
+  532 |     // Check cache first
+  533 |     const cached = this.healthCache.get(providerId);
+  534 |     if (cached && Date.now() - cached.timestamp < this.HEALTH_CACHE_TTL) {
+  535 |       return cached;
+  536 |     }
+  537 | 
+  538 |     const provider = this.providers.find(p => p.id === providerId);
+  539 |     if (!provider) {
+  540 |       return {
+  541 |         healthy: false,
+  542 |         providerId,
+  543 |         checks: [{
+  544 |           name: 'provider_exists',
+  545 |           passed: false,
+  546 |           message: 'Provider not found',
+  547 |         }],
+  548 |         timestamp: Date.now(),
+  549 |       };
+  550 |     }
+  551 | 
+  552 |     const checks: HealthCheck[] = [];
+  553 | 
+  554 |     // 1. Basic connectivity
+  555 |     const connectivityCheck = await this.checkConnectivity(provider);
+  556 |     checks.push(connectivityCheck);
+  557 | 
+  558 |     // 2. Response time
+  559 |     const latencyCheck = await this.checkLatency(provider);
+  560 |     checks.push(latencyCheck);
+  561 | 
+  562 |     // 3. Error rate (from circuit breaker)
+  563 |     const errorRateCheck = this.checkErrorRate(provider.id);
+  564 |     checks.push(errorRateCheck);
+  565 | 
+  566 |     // 4. Resource usage
+  567 |     const resourceCheck = await this.checkResourceUsage(provider);
+  568 |     checks.push(resourceCheck);
+  569 | 
+  570 |     const healthy = checks.every(c => c.passed);
+  571 |     const responseTime = checks.find(c => c.name === 'latency')?.latency;
+  572 | 
+  573 |     const result: HealthCheckResult = {
+  574 |       healthy,
+  575 |       providerId,
+  576 |       checks,
+  577 |       timestamp: Date.now(),
+  578 |       responseTime,
+  579 |     };
+  580 | 
+  581 |     this.healthCache.set(providerId, result);
+  582 |     return result;
+  583 |   }
+  584 | 
+  585 |   private async checkConnectivity(provider: SpeechProviderConfig): Promise<HealthCheck> {
+  586 |     const start = Date.now();
+  587 | 
+  588 |     try {
+  589 |       switch (provider.type) {
+  590 |         case 'gemini':
+  591 |         case 'groq':
+  592 |         case 'openai':
+  593 |         case 'claude':
+  594 |           // For cloud providers, check if API key is configured
+  595 |           if (!provider.apiKey) {
+  596 |             return {
+  597 |               name: 'connectivity',
+  598 |               passed: false,
+  599 |               message: 'API key not configured',
+  600 |               latency: Date.now() - start,
+  601 |             };
+  602 |           }
+  603 |           return {
+  604 |             name: 'connectivity',
+  605 |             passed: true,
+  606 |             message: 'API key configured',
+  607 |             latency: Date.now() - start,
+  608 |           };
+  609 | 
+  610 |         case 'ollama':
+  611 |           try {
+  612 |             await execAsync('ollama --version', { timeout: 5000 });
+  613 |             return {
+  614 |               name: 'connectivity',
+  615 |               passed: true,
+  616 |               message: 'Ollama is running',
+  617 |               latency: Date.now() - start,
+  618 |             };
+  619 |           } catch {
+  620 |             return {
+  621 |               name: 'connectivity',
+  622 |               passed: false,
+  623 |               message: 'Ollama not accessible',
+  624 |               latency: Date.now() - start,
+  625 |             };
+  626 |           }
+  627 | 
+  628 |         case 'sherpa':
+  629 |           // Check model files
+  630 |           if (provider.modelPath && fs.existsSync(provider.modelPath)) {
+  631 |             return {
+  632 |               name: 'connectivity',
+  633 |               passed: true,
+  634 |               message: 'Model files accessible',
+  635 |               latency: Date.now() - start,
+  636 |             };
+  637 |           }
+  638 |           return {
+  639 |             name: 'connectivity',
+  640 |             passed: false,
+  641 |             message: 'Model files not accessible',
+  642 |             latency: Date.now() - start,
+  643 |           };
+  644 | 
+  645 |         default:
+  646 |           return {
+  647 |             name: 'connectivity',
+  648 |             passed: true,
+  649 |             message: 'Provider type not requiring connectivity check',
+  650 |             latency: Date.now() - start,
+  651 |           };
+  652 |       }
+  653 |     } catch (error) {
+  654 |       return {
+  655 |         name: 'connectivity',
+  656 |         passed: false,
+  657 |         message: `Connectivity check failed: ${error instanceof Error ? error.message : String(error)}`,
+  658 |         latency: Date.now() - start,
+  659 |       };
+  660 |     }
+  661 |   }
+  662 | 
+  663 |   private async checkLatency(_provider: SpeechProviderConfig): Promise<HealthCheck> {
+  664 |     // For now, return a placeholder - in production, this would do actual latency testing
+  665 |     return {
+  666 |       name: 'latency',
+  667 |       passed: true,
+  668 |       message: 'Latency check not implemented',
+  669 |       latency: 0,
+  670 |     };
+  671 |   }
+  672 | 
+  673 |   private checkErrorRate(providerId: string): HealthCheck {
+  674 |     const { circuitBreakerRegistry } = require('./CircuitBreaker');
+  675 |     const breaker = circuitBreakerRegistry.get(providerId);
+  676 | 
+  677 |     if (!breaker) {
+  678 |       return {
+  679 |         name: 'error_rate',
+  680 |         passed: true,
+  681 |         message: 'No circuit breaker data available',
+  682 |       };
+  683 |     }
+  684 | 
+  685 |     const metrics = breaker.getMetrics();
+  686 |     const totalCalls = metrics.totalCalls;
+  687 |     const failedCalls = metrics.failedCalls;
+  688 | 
+  689 |     if (totalCalls < 10) {
+  690 |       return {
+  691 |         name: 'error_rate',
+  692 |         passed: true,
+  693 |         message: 'Insufficient data for error rate calculation',
+  694 |       };
+  695 |     }
+  696 | 
+  697 |     const errorRate = failedCalls / totalCalls;
+  698 | 
+  699 |     if (errorRate > 0.5) {
+  700 |       return {
+  701 |         name: 'error_rate',
+  702 |         passed: false,
+  703 |         message: `High error rate: ${(errorRate * 100).toFixed(1)}%`,
+  704 |       };
+  705 |     } else if (errorRate > 0.2) {
+  706 |       return {
+  707 |         name: 'error_rate',
+  708 |         passed: true,
+  709 |         message: `Elevated error rate: ${(errorRate * 100).toFixed(1)}%`,
+  710 |       };
+  711 |     }
+  712 | 
+  713 |     return {
+  714 |       name: 'error_rate',
+  715 |       passed: true,
+  716 |       message: `Low error rate: ${(errorRate * 100).toFixed(1)}%`,
+  717 |     };
+  718 |   }
+  719 | 
+  720 |   private async checkResourceUsage(provider: SpeechProviderConfig): Promise<HealthCheck> {
+  721 |     if (!provider.memoryUsage) {
+  722 |       return {
+  723 |         name: 'resource_usage',
+  724 |         passed: true,
+  725 |         message: 'Memory usage not specified',
+  726 |       };
+  727 |     }
+  728 | 
+  729 |     const os = require('os');
+  730 |     const freeMem = os.freemem();
+  731 |     const requiredMem = provider.memoryUsage * 1024 * 1024;
+  732 | 
+  733 |     if (freeMem < requiredMem) {
+  734 |       return {
+  735 |         name: 'resource_usage',
+  736 |         passed: false,
+  737 |         message: `Insufficient memory: ${Math.round(freeMem / 1024 / 1024)}MB free, ${provider.memoryUsage}MB required`,
+  738 |       };
+  739 |     }
+  740 | 
+  741 |     return {
+  742 |       name: 'resource_usage',
+  743 |       passed: true,
+  744 |       message: `Memory OK: ${Math.round(freeMem / 1024 / 1024)}MB free`,
+  745 |     };
+  746 |   }
+  747 | 
+  748 |   public getAllProviders(): SpeechProviderConfig[] {
+  749 |     return [...this.providers];
+  750 |   }
+  751 | 
+  752 |   public getProvider(providerId: string): SpeechProviderConfig | undefined {
+  753 |     return this.providers.find(p => p.id === providerId);
+  754 |   }
+  755 | 
+  756 |   public async validateAllProviders(): Promise<Map<string, ValidationResult>> {
+  757 |     const results = new Map<string, ValidationResult>();
+  758 | 
+  759 |     for (const provider of this.providers) {
+  760 |       results.set(provider.id, await this.validateProvider(provider.id));
+  761 |     }
+  762 | 
+  763 |     return results;
+  764 |   }
+  765 | 
+  766 |   public clearHealthCache(): void {
+  767 |     this.healthCache.clear();
+  768 |   }
+  769 | }
+  770 | 
+  771 | // Singleton instance
+  772 | let speechProviderValidatorInstance: SpeechProviderValidator | null = null;
+  773 | 
+  774 | export function getSpeechProviderValidator(): SpeechProviderValidator {
+  775 |   if (!speechProviderValidatorInstance) {
+  776 |     speechProviderValidatorInstance = new SpeechProviderValidator();
+  777 |   }
+  778 |   return speechProviderValidatorInstance;
+  779 | }
+  780 | 
+  781 | export function initializeSpeechProviderValidator(): SpeechProviderValidator {
+  782 |   speechProviderValidatorInstance = new SpeechProviderValidator();
+  783 |   return speechProviderValidatorInstance;
+  784 | }
+
+===== FILE: src/premium/index.tsx | total lines: 112 =====
+    1 | /**
+    2 |  * Premium Module Loader
+    3 |  *
+    4 |  * Uses Vite's import.meta.glob to optionally load premium components
+    5 |  * from the premium/ directory. If the premium/ folder is removed
+    6 |  * (open-source build), the globs return empty objects and no-op
+    7 |  * fallbacks are used instead. No build errors.
+    8 |  */
+    9 | import React from 'react';
+   10 | 
+   11 | // ─── No-op fallbacks ────────────────────────────────────────────────
+   12 | const NullComponent: React.FC<any> = () => null;
+   13 | 
+   14 | const nullAdCampaigns = (
+   15 |   _planDetails: { isPremium: boolean; plan?: string; provider?: string },
+   16 |   _hasProfile: boolean,
+   17 |   _isAppReady: boolean,
+   18 |   _appStartTime?: number,
+   19 |   _lastMeetingEndTime?: number | null,
+   20 |   _isProcessingMeeting?: boolean,
+   21 |   _hasNativelyApi?: boolean
+   22 | ) => ({
+   23 |   activeAd: null as string | null,
+   24 |   dismissAd: (_campaignId?: string) => {},
+   25 |   previewAd: (_ad: any) => {},
+   26 | });
+   27 | 
+   28 | // ─── Glob-import premium modules (empty {} when premium/ is absent) ──
+   29 | const _premiumModal = import.meta.glob<any>(
+   30 |   '../../premium/src/PremiumUpgradeModal.tsx',
+   31 |   { eager: true }
+   32 | );
+   33 | const _profileVis = import.meta.glob<any>(
+   34 |   '../../premium/src/ProfileVisualizer.tsx',
+   35 |   { eager: true }
+   36 | );
+   37 | const _promoToaster = import.meta.glob<any>(
+   38 |   '../../premium/src/PremiumPromoToaster.tsx',
+   39 |   { eager: true }
+   40 | );
+   41 | const _profileToaster = import.meta.glob<any>(
+   42 |   '../../premium/src/ProfileFeatureToaster.tsx',
+   43 |   { eager: true }
+   44 | );
+   45 | const _jdToaster = import.meta.glob<any>(
+   46 |   '../../premium/src/JDAwarenessToaster.tsx',
+   47 |   { eager: true }
+   48 | );
+   49 | const _remoteCampaignToaster = import.meta.glob<any>(
+   50 |   '../../premium/src/RemoteCampaignToaster.tsx',
+   51 |   { eager: true }
+   52 | );
+   53 | const _adHook = import.meta.glob<any>(
+   54 |   '../../premium/src/useAdCampaigns.ts',
+   55 |   { eager: true }
+   56 | );
+   57 | const _negotiationCard = import.meta.glob<any>(
+   58 |   '../../premium/src/NegotiationCoachingCard.tsx',
+   59 |   { eager: true }
+   60 | );
+   61 | const _nativelyApiPromo = import.meta.glob<any>(
+   62 |   '../../premium/src/NativelyApiPromoToaster.tsx',
+   63 |   { eager: true }
+   64 | );
+   65 | const _maxUltraUpgradeToaster = import.meta.glob<any>(
+   66 |   '../../premium/src/MaxUltraUpgradeToaster.tsx',
+   67 |   { eager: true }
+   68 | );
+   69 | const _modesSettings = import.meta.glob<any>(
+   70 |   '../../premium/src/ModesSettings.tsx',
+   71 |   { eager: true }
+   72 | );
+   73 | 
+   74 | // ─── Helper ──────────────────────────────────────────────────────────
+   75 | function get<T>(mods: Record<string, any>, name: string, fallback: T): T {
+   76 |   const mod = Object.values(mods)[0];
+   77 |   return mod?.[name] ?? fallback;
+   78 | }
+   79 | 
+   80 | // ─── Exports (always safe to import) ─────────────────────────────────
+   81 | export const PremiumUpgradeModal: React.FC<any> =
+   82 |   get(_premiumModal, 'PremiumUpgradeModal', NullComponent);
+   83 | 
+   84 | export const ProfileVisualizer: React.FC<any> =
+   85 |   get(_profileVis, 'ProfileVisualizer', NullComponent);
+   86 | 
+   87 | export const PremiumPromoToaster: React.FC<any> =
+   88 |   get(_promoToaster, 'PremiumPromoToaster', NullComponent);
+   89 | 
+   90 | export const ProfileFeatureToaster: React.FC<any> =
+   91 |   get(_profileToaster, 'ProfileFeatureToaster', NullComponent);
+   92 | 
+   93 | export const JDAwarenessToaster: React.FC<any> =
+   94 |   get(_jdToaster, 'JDAwarenessToaster', NullComponent);
+   95 | 
+   96 | export const RemoteCampaignToaster: React.FC<any> =
+   97 |   get(_remoteCampaignToaster, 'RemoteCampaignToaster', NullComponent);
+   98 | 
+   99 | export const useAdCampaigns: typeof nullAdCampaigns =
+  100 |   get(_adHook, 'useAdCampaigns', nullAdCampaigns);
+  101 | 
+  102 | export const NegotiationCoachingCard: React.FC<any> =
+  103 |   get(_negotiationCard, 'NegotiationCoachingCard', NullComponent);
+  104 | 
+  105 | export const NativelyApiPromoToaster: React.FC<any> =
+  106 |   get(_nativelyApiPromo, 'NativelyApiPromoToaster', NullComponent);
+  107 | 
+  108 | export const MaxUltraUpgradeToaster: React.FC<any> =
+  109 |   get(_maxUltraUpgradeToaster, 'MaxUltraUpgradeToaster', NullComponent);
+  110 | 
+  111 | export const ModesSettings: React.FC<any> =
+  112 |   get(_modesSettings, 'default', NullComponent);
+
+===== FILE: src/types/audio.ts | total lines: 4 =====
+    1 | export interface AudioResult {
+    2 |   text: string;
+    3 |   timestamp: number;
+    4 | } 
+

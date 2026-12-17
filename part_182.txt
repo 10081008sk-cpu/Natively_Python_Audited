@@ -1,0 +1,2084 @@
+===== FILE: src/main/services/IntelligentRouter.ts | total lines: 476 =====
+    1 | /**
+    2 |  * Intelligent Router - Tiered Fallback Engine
+    3 |  * Orchestrates requests across Knowledge Base, Web Search, and LLM Providers
+    4 |  */
+    5 | 
+    6 | import { CircuitBreaker, circuitBreakerRegistry } from './CircuitBreaker';
+    7 | import { KnowledgeBase, KnowledgeEntry } from './KnowledgeBase';
+    8 | 
+    9 | export interface AIRequest {
+   10 |   query: string;
+   11 |   context?: string;
+   12 |   mode?: string;
+   13 |   preferences?: UserPreferences;
+   14 |   maxResponseTime?: number;
+   15 |   previousAttempts?: number;
+   16 | }
+   17 | 
+   18 | export interface AIResponse {
+   19 |   content: string;
+   20 |   provider: string;
+   21 |   routing: 'knowledge_base' | 'web_search' | 'llm_primary' | 'llm_fallback' | 'emergency';
+   22 |   confidence: number;
+   23 |   processingTime: number;
+   24 |   error?: string;
+   25 |   fallbackReason?: string;
+   26 |   metadata?: Record<string, any>;
+   27 | }
+   28 | 
+   29 | export interface UserPreferences {
+   30 |   preferredProvider?: string;
+   31 |   responseLanguage?: string;
+   32 |   verboseMode?: boolean;
+   33 |   enableFallback?: boolean;
+   34 | }
+   35 | 
+   36 | export interface ProviderConfig {
+   37 |   id: string;
+   38 |   name: string;
+   39 |   type: 'knowledge_base' | 'web_search' | 'llm';
+   40 |   priority: number;
+   41 |   enabled: boolean;
+   42 |   timeout: number;
+   43 |   maxRetries: number;
+   44 |   rateLimit?: {
+   45 |     requestsPerMinute: number;
+   46 |     tokensPerMinute: number;
+   47 |   };
+   48 |   circuitBreakerConfig?: {
+   49 |     failureThreshold: number;
+   50 |     successThreshold: number;
+   51 |     timeout: number;
+   52 |     resetTimeout: number;
+   53 |   };
+   54 | }
+   55 | 
+   56 | export class IntelligentRouter {
+   57 |   private providers: Map<string, ProviderConfig> = new Map();
+   58 |   private knowledgeBase: KnowledgeBase;
+   59 |   private requestQueue: Array<{ request: AIRequest; resolve: (value: AIResponse) => void; reject: (error: Error) => void }> = [];
+   60 |   private isProcessing = false;
+   61 |   private maxConcurrentRequests = 3;
+   62 |   private activeRequests = 0;
+   63 | 
+   64 |   constructor() {
+   65 |     this.knowledgeBase = new (require('./KnowledgeBase').KnowledgeBase)();
+   66 |     this.initializeProviders();
+   67 |   }
+   68 | 
+   69 |   private initializeProviders(): void {
+   70 |     // Knowledge Base (Tier 1 - Instant)
+   71 |     this.providers.set('knowledge_base', {
+   72 |       id: 'knowledge_base',
+   73 |       name: 'Local Knowledge Base',
+   74 |       type: 'knowledge_base',
+   75 |       priority: 1,
+   76 |       enabled: true,
+   77 |       timeout: 100, // 100ms max
+   78 |       maxRetries: 0,
+   79 |     });
+   80 | 
+   81 |     // Web Search (Tier 2 - Fast)
+   82 |     this.providers.set('web_search', {
+   83 |       id: 'web_search',
+   84 |       name: 'Web Search',
+   85 |       type: 'web_search',
+   86 |       priority: 2,
+   87 |       enabled: true,
+   88 |       timeout: 2500, // 2.5 seconds
+   89 |       maxRetries: 1,
+   90 |       rateLimit: {
+   91 |         requestsPerMinute: 30,
+   92 |         tokensPerMinute: 10000,
+   93 |       },
+   94 |     });
+   95 | 
+   96 |     // LLM Providers (Tier 3 - Fallback chain)
+   97 |     const llmProviders: ProviderConfig[] = [
+   98 |       {
+   99 |         id: 'gemini',
+  100 |         name: 'Gemini 3.1 Flash',
+  101 |         type: 'llm',
+  102 |         priority: 3,
+  103 |         enabled: true,
+  104 |         timeout: 10000,
+  105 |         maxRetries: 2,
+  106 |         rateLimit: { requestsPerMinute: 60, tokensPerMinute: 100000 },
+  107 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  108 |       },
+  109 |       {
+  110 |         id: 'groq',
+  111 |         name: 'Groq Llama 3.3',
+  112 |         type: 'llm',
+  113 |         priority: 4,
+  114 |         enabled: true,
+  115 |         timeout: 8000,
+  116 |         maxRetries: 2,
+  117 |         rateLimit: { requestsPerMinute: 30, tokensPerMinute: 50000 },
+  118 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  119 |       },
+  120 |       {
+  121 |         id: 'openai',
+  122 |         name: 'GPT-5',
+  123 |         type: 'llm',
+  124 |         priority: 5,
+  125 |         enabled: true,
+  126 |         timeout: 15000,
+  127 |         maxRetries: 2,
+  128 |         rateLimit: { requestsPerMinute: 20, tokensPerMinute: 80000 },
+  129 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  130 |       },
+  131 |       {
+  132 |         id: 'claude',
+  133 |         name: 'Claude Opus 4.1',
+  134 |         type: 'llm',
+  135 |         priority: 6,
+  136 |         enabled: true,
+  137 |         timeout: 15000,
+  138 |         maxRetries: 2,
+  139 |         rateLimit: { requestsPerMinute: 20, tokensPerMinute: 80000 },
+  140 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  141 |       },
+  142 |       {
+  143 |         id: 'ollama',
+  144 |         name: 'Local Ollama',
+  145 |         type: 'llm',
+  146 |         priority: 7,
+  147 |         enabled: true,
+  148 |         timeout: 30000,
+  149 |         maxRetries: 1,
+  150 |         circuitBreakerConfig: { failureThreshold: 3, successThreshold: 2, timeout: 30000, resetTimeout: 60000 },
+  151 |       },
+  152 |     ];
+  153 | 
+  154 |     for (const provider of llmProviders) {
+  155 |       this.providers.set(provider.id, provider);
+  156 |     }
+  157 |   }
+  158 | 
+  159 |   async routeRequest(request: AIRequest): Promise<AIResponse> {
+  160 |     const startTime = Date.now();
+  161 | 
+  162 |     try {
+  163 |       // Check if request should be queued
+  164 |       if (this.activeRequests >= this.maxConcurrentRequests) {
+  165 |         return this.queueRequest(request);
+  166 |       }
+  167 | 
+  168 |       this.activeRequests++;
+  169 |       const response = await this.executeRouting(request);
+  170 |       return response;
+  171 |     } finally {
+  172 |       this.activeRequests--;
+  173 |       this.processQueue();
+  174 |     }
+  175 |   }
+  176 | 
+  177 |   private async executeRouting(request: AIRequest): Promise<AIResponse> {
+  178 |     const preferences = request.preferences || {};
+  179 |     const enableFallback = preferences.enableFallback !== false;
+  180 | 
+  181 |     // Tier 1: Knowledge Base (Instant)
+  182 |     if (enableFallback) {
+  183 |       try {
+  184 |         const kbResponse = await this.tryKnowledgeBase(request);
+  185 |         if (kbResponse && kbResponse.confidence >= 0.75) {
+  186 |           return {
+  187 |             ...kbResponse,
+  188 |             processingTime: Date.now() - Date.now(), // Will be calculated at end
+  189 |             routing: 'knowledge_base',
+  190 |           };
+  191 |         }
+  192 |       } catch (error) {
+  193 |         console.warn('[IntelligentRouter] Knowledge base failed:', error);
+  194 |       }
+  195 |     }
+  196 | 
+  197 |     // Tier 2: Web Search
+  198 |     if (enableFallback) {
+  199 |       try {
+  200 |         const webResponse = await this.tryWebSearch(request);
+  201 |         if (webResponse) {
+  202 |           return {
+  203 |             ...webResponse,
+  204 |             processingTime: Date.now() - Date.now(),
+  205 |             routing: 'web_search',
+  206 |           };
+  207 |         }
+  208 |       } catch (error) {
+  209 |         console.warn('[IntelligentRouter] Web search failed:', error);
+  210 |       }
+  211 |     }
+  212 | 
+  213 |     // Tier 3: LLM Fallback Chain
+  214 |     if (enableFallback) {
+  215 |       try {
+  216 |         const llmResponse = await this.tryLLMFallbackChain(request);
+  217 |         return {
+  218 |           ...llmResponse,
+  219 |           processingTime: Date.now() - Date.now(),
+  220 |           routing: llmResponse.metadata?.fallback ? 'llm_fallback' : 'llm_primary',
+  221 |         };
+  222 |       } catch (error) {
+  223 |         console.error('[IntelligentRouter] All LLM providers failed:', error);
+  224 |       }
+  225 |     }
+  226 | 
+  227 |     // Emergency fallback
+  228 |     return this.emergencyFallback(request);
+  229 |   }
+  230 | 
+  231 |   private async tryKnowledgeBase(request: AIRequest): Promise<AIResponse | null> {
+  232 |     const provider = this.providers.get('knowledge_base');
+  233 |     if (!provider || !provider.enabled) return null;
+  234 | 
+  235 |     const breaker = this.getOrCreateBreaker(provider.id, provider.circuitBreakerConfig);
+  236 | 
+  237 |     return breaker.execute(async () => {
+  238 |       const kbResult = await this.knowledgeBase.search(request.query, request.context);
+  239 | 
+  240 |       if (kbResult.results.length > 0 && kbResult.confidence >= 0.75) {
+  241 |         // Use the best match
+  242 |         const bestMatch = kbResult.results[0];
+  243 |         return {
+  244 |           content: bestMatch.answer,
+  245 |           provider: 'knowledge_base',
+  246 |           routing: 'knowledge_base',
+  247 |           confidence: kbResult.confidence,
+  248 |           processingTime: 0,
+  249 |           metadata: {
+  250 |             question: bestMatch.question,
+  251 |             category: bestMatch.category,
+  252 |             source: bestMatch.source,
+  253 |           },
+  254 |         };
+  255 |       }
+  256 | 
+  257 |       throw new Error('No suitable knowledge base match found');
+  258 |     });
+  259 |   }
+  260 | 
+  261 |   private async tryWebSearch(_request: AIRequest): Promise<AIResponse | null> {
+  262 |     const provider = this.providers.get('web_search');
+  263 |     if (!provider || !provider.enabled) return null;
+  264 | 
+  265 |     // Web search implementation would go here
+  266 |     // For now, return null to fall through to LLM
+  267 |     return null;
+  268 |   }
+  269 | 
+  270 |   private async tryLLMFallbackChain(request: AIRequest): Promise<AIResponse> {
+  271 |     const llmProviders = this.getLLMProviders();
+  272 | 
+  273 |     for (const provider of llmProviders) {
+  274 |       if (!provider.enabled) continue;
+  275 | 
+  276 |       try {
+  277 |         const breaker = this.getOrCreateBreaker(provider.id, provider.circuitBreakerConfig);
+  278 | 
+  279 |         const response = await breaker.execute(async () => {
+  280 |           return await this.callLLMProvider(provider.id, request);
+  281 |         });
+  282 | 
+  283 |         // Check if this was a fallback
+  284 |         const isFallback = provider.priority > 3;
+  285 | 
+  286 |         return {
+  287 |           content: response.content,
+  288 |           provider: provider.id,
+  289 |           routing: isFallback ? 'llm_fallback' : 'llm_primary',
+  290 |           confidence: response.confidence || 0.8,
+  291 |           processingTime: 0,
+  292 |           fallbackReason: isFallback ? `Fallback from higher priority provider` : undefined,
+  293 |           metadata: {
+  294 |             model: response.model,
+  295 |             tokens: response.tokens,
+  296 |             fallback: isFallback,
+  297 |           },
+  298 |         };
+  299 |       } catch (error) {
+  300 |         console.warn(`[IntelligentRouter] Provider ${provider.id} failed:`, error);
+  301 |         continue;
+  302 |       }
+  303 |     }
+  304 | 
+  305 |     throw new Error('All LLM providers failed');
+  306 |   }
+  307 | 
+  308 |   private async callLLMProvider(providerId: string, request: AIRequest): Promise<any> {
+  309 |     // This would integrate with existing LLMHelper or similar
+  310 |     // For now, return a placeholder response
+  311 |     switch (providerId) {
+  312 |       case 'gemini':
+  313 |         return this.callGemini(request);
+  314 |       case 'groq':
+  315 |         return this.callGroq(request);
+  316 |       case 'openai':
+  317 |         return this.callOpenAI(request);
+  318 |       case 'claude':
+  319 |         return this.callClaude(request);
+  320 |       case 'ollama':
+  321 |         return this.callOllama(request);
+  322 |       default:
+  323 |         throw new Error(`Unknown provider: ${providerId}`);
+  324 |     }
+  325 |   }
+  326 | 
+  327 |   private async callGemini(request: AIRequest): Promise<any> {
+  328 |     // Integrate with existing LLMHelper
+  329 |     const { LLMHelper } = require('../../../electron/LLMHelper');
+  330 |     const helper = LLMHelper.getInstance();
+  331 |     const content = await helper.generateSuggestion(request.context || '', request.query);
+  332 |     return { content, confidence: 0.85, model: 'gemini-3.1-flash-lite-preview' };
+  333 |   }
+  334 | 
+  335 |   private async callGroq(request: AIRequest): Promise<any> {
+  336 |     const { LLMHelper } = require('../../../electron/LLMHelper');
+  337 |     const helper = LLMHelper.getInstance();
+  338 |     helper.setGroqFastTextMode(true);
+  339 |     const content = await helper.generateSuggestion(request.context || '', request.query);
+  340 |     return { content, confidence: 0.82, model: 'llama-3.3-70b-versatile' };
+  341 |   }
+  342 | 
+  343 |   private async callOpenAI(request: AIRequest): Promise<any> {
+  344 |     const { LLMHelper } = require('../../../electron/LLMHelper');
+  345 |     const helper = LLMHelper.getInstance();
+  346 |     const content = await helper.generateSuggestion(request.context || '', request.query);
+  347 |     return { content, confidence: 0.88, model: 'gpt-5.4' };
+  348 |   }
+  349 | 
+  350 |   private async callClaude(request: AIRequest): Promise<any> {
+  351 |     const { LLMHelper } = require('../../../electron/LLMHelper');
+  352 |     const helper = LLMHelper.getInstance();
+  353 |     const content = await helper.generateSuggestion(request.context || '', request.query);
+  354 |     return { content, confidence: 0.9, model: 'claude-opus-4-1' };
+  355 |   }
+  356 | 
+  357 |   private async callOllama(request: AIRequest): Promise<any> {
+  358 |     const { LLMHelper } = require('../../../electron/LLMHelper');
+  359 |     const helper = LLMHelper.getInstance();
+  360 |     const content = await helper.generateSuggestion(request.context || '', request.query);
+  361 |     return { content, confidence: 0.75, model: 'qwen2.5:4b' };
+  362 |   }
+  363 | 
+  364 |   private getLLMProviders(): Array<ProviderConfig & { circuitBreakerConfig?: any }> {
+  365 |     const providers: Array<ProviderConfig & { circuitBreakerConfig?: any }> = [];
+  366 | 
+  367 |     for (const [id, provider] of this.providers) {
+  368 |       if (provider.type === 'llm' && provider.enabled) {
+  369 |         providers.push(provider);
+  370 |       }
+  371 |     }
+  372 | 
+  373 |     // Sort by priority
+  374 |     return providers.sort((a, b) => a.priority - b.priority);
+  375 |   }
+  376 | 
+  377 |   private getOrCreateBreaker(name: string, config?: any): CircuitBreaker {
+  378 |     const { circuitBreakerRegistry } = require('./CircuitBreaker');
+  379 |     return circuitBreakerRegistry.getOrCreate(name, config);
+  380 |   }
+  381 | 
+  382 |   private async queueRequest(request: AIRequest): Promise<AIResponse> {
+  383 |     return new Promise((resolve, reject) => {
+  384 |       this.requestQueue.push({ request, resolve, reject });
+  385 |     });
+  386 |   }
+  387 | 
+  388 |   private processQueue(): void {
+  389 |     if (this.requestQueue.length === 0 || this.activeRequests >= this.maxConcurrentRequests) {
+  390 |       return;
+  391 |     }
+  392 | 
+  393 |     const next = this.requestQueue.shift();
+  394 |     if (next) {
+  395 |       this.activeRequests++;
+  396 |       this.executeRouting(next.request)
+  397 |         .then(next.resolve)
+  398 |         .catch(next.reject)
+  399 |         .finally(() => {
+  400 |           this.activeRequests--;
+  401 |           this.processQueue();
+  402 |         });
+  403 |     }
+  404 |   }
+  405 | 
+  406 |   private emergencyFallback(request: AIRequest): AIResponse {
+  407 |     return {
+  408 |       content: `I apologize, but all AI services are currently unavailable. Here's what I can tell you based on available knowledge:\n\nBased on your question "${request.query}", I don't have specific information available locally. Please try again in a few moments or check your internet connection.\n\nIf this is urgent, you may want to try rephrasing your question or checking the settings to ensure your API keys are configured correctly.`,
+  409 |       provider: 'emergency',
+  410 |       routing: 'emergency',
+  411 |       confidence: 0.1,
+  412 |       processingTime: 0,
+  413 |       error: 'All providers unavailable',
+  414 |       metadata: { emergency: true },
+  415 |     };
+  416 |   }
+  417 | 
+  418 |   // Public API
+  419 |   getProviderStatus(): Map<string, { state: string; metrics: any }> {
+  420 |     const { circuitBreakerRegistry } = require('./CircuitBreaker');
+  421 |     const states = circuitBreakerRegistry.getAllStates();
+  422 |     const metrics = circuitBreakerRegistry.getAllMetrics();
+  423 | 
+  424 |     const status = new Map();
+  425 |     for (const [id, provider] of this.providers) {
+  426 |       status.set(id, {
+  427 |         state: states.get(id) || 'UNKNOWN',
+  428 |         metrics: metrics.get(id) || { totalCalls: 0, successfulCalls: 0, failedCalls: 0 },
+  429 |         config: provider,
+  430 |       });
+  431 |     }
+  432 |     return status;
+  433 |   }
+  434 | 
+  435 |   async resetAllCircuits(): Promise<void> {
+  436 |     const { circuitBreakerRegistry } = require('./CircuitBreaker');
+  437 |     circuitBreakerRegistry.resetAll();
+  438 |   }
+  439 | 
+  440 |   enableProvider(id: string): boolean {
+  441 |     const provider = this.providers.get(id);
+  442 |     if (provider) {
+  443 |       provider.enabled = true;
+  444 |       return true;
+  445 |     }
+  446 |     return false;
+  447 |   }
+  448 | 
+  449 |   disableProvider(id: string): boolean {
+  450 |     const provider = this.providers.get(id);
+  451 |     if (provider) {
+  452 |       provider.enabled = false;
+  453 |       return true;
+  454 |     }
+  455 |     return false;
+  456 |   }
+  457 | 
+  458 |   getAllProviders(): ProviderConfig[] {
+  459 |     return Array.from(this.providers.values());
+  460 |   }
+  461 | }
+  462 | 
+  463 | // Singleton instance
+  464 | let intelligentRouterInstance: any = null;
+  465 | 
+  466 | export function getIntelligentRouter(): any {
+  467 |   if (!intelligentRouterInstance) {
+  468 |     intelligentRouterInstance = new IntelligentRouter();
+  469 |   }
+  470 |   return intelligentRouterInstance;
+  471 | }
+  472 | 
+  473 | export function initializeIntelligentRouter(): any {
+  474 |   intelligentRouterInstance = new IntelligentRouter();
+  475 |   return intelligentRouterInstance;
+  476 | }
+
+===== FILE: src/main/services/KnowledgeBase.ts | total lines: 533 =====
+    1 | /**
+    2 |  * Knowledge Base Service
+    3 |  * Local Q&A file parsing, indexing, and semantic search
+    4 |  */
+    5 | 
+    6 | import * as fs from 'fs';
+    7 | import * as path from 'path';
+    8 | import { createHash } from 'crypto';
+    9 | 
+   10 | export interface KnowledgeEntry {
+   11 |   id: string;
+   12 |   question: string;
+   13 |   answer: string;
+   14 |   category: string;
+   15 |   confidence: number;
+   16 |   source: string;
+   17 |   keywords?: string[];
+   18 |   createdAt: number;
+   19 |   updatedAt: number;
+   20 | }
+   21 | 
+   22 | export interface KnowledgeResult {
+   23 |   results: KnowledgeEntry[];
+   24 |   confidence: number;
+   25 |   source: 'knowledge_base' | 'cache';
+   26 | }
+   27 | 
+   28 | export interface CachedResult {
+   29 |   results: KnowledgeEntry[];
+   30 |   confidence: number;
+   31 |   timestamp: number;
+   32 | }
+   33 | 
+   34 | export class KnowledgeBase {
+   35 |   private entries: KnowledgeEntry[] = [];
+   36 |   private cache = new Map<string, CachedResult>();
+   37 |   private lruKeys: string[] = [];
+   38 |   private readonly MAX_CACHE_SIZE = 1000;
+   39 |   private readonly CACHE_TTL = 3600000; // 1 hour
+   40 |   private knowledgeBasePath: string;
+   41 | 
+   42 |   constructor() {
+   43 |     this.knowledgeBasePath = path.join(
+   44 |       process.env.APPDATA || process.env.HOME || '',
+   45 |       '.natively',
+   46 |       'knowledge-base'
+   47 |     );
+   48 |     this.initialize();
+   49 |   }
+   50 | 
+   51 |   private async initialize(): Promise<void> {
+   52 |     // Ensure knowledge base directory exists
+   53 |     if (!fs.existsSync(this.knowledgeBasePath)) {
+   54 |       fs.mkdirSync(this.knowledgeBasePath, { recursive: true });
+   55 |     }
+   56 | 
+   57 |     // Load existing knowledge base
+   58 |     await this.loadKnowledgeBase();
+   59 | 
+   60 |     // Start cache cleanup interval
+   61 |     setInterval(() => this.cleanupCache(), 300000); // Every 5 minutes
+   62 |   }
+   63 | 
+   64 |   private async loadKnowledgeBase(): Promise<void> {
+   65 |     try {
+   66 |       const files = fs.readdirSync(this.knowledgeBasePath);
+   67 |       const jsonFiles = files.filter(f => f.endsWith('.json'));
+   68 | 
+   69 |       for (const file of jsonFiles) {
+   70 |         try {
+   71 |           const filePath = path.join(this.knowledgeBasePath, file);
+   72 |           const content = fs.readFileSync(filePath, 'utf8');
+   73 |           const entries = JSON.parse(content);
+   74 | 
+   75 |           if (Array.isArray(entries)) {
+   76 |             this.entries.push(...entries);
+   77 |           }
+   78 |         } catch (error) {
+   79 |           console.error(`Failed to load knowledge base file ${file}:`, error);
+   80 |         }
+   81 |       }
+   82 | 
+   83 |       console.log(`[KnowledgeBase] Loaded ${this.entries.length} entries from ${jsonFiles.length} files`);
+   84 |     } catch (error) {
+   85 |       console.error('[KnowledgeBase] Failed to load knowledge base:', error);
+   86 |     }
+   87 |   }
+   88 | 
+   89 |   async search(query: string, context?: string): Promise<KnowledgeResult> {
+   90 |     if (!query || query.trim().length === 0) {
+   91 |       return { results: [], confidence: 0, source: 'knowledge_base' };
+   92 |     }
+   93 | 
+   94 |     // Fast path: Check cache
+   95 |     const cacheKey = this.generateCacheKey(query, context);
+   96 |     const cached = this.cache.get(cacheKey);
+   97 | 
+   98 |     if (cached && !this.isCacheExpired(cached.timestamp)) {
+   99 |       return {
+  100 |         results: cached.results,
+  101 |         confidence: cached.confidence,
+  102 |         source: 'cache',
+  103 |       };
+  104 |     }
+  105 | 
+  106 |     // Perform hybrid search
+  107 |     const results = this.performHybridSearch(query, context);
+  108 | 
+  109 |     // Cache results
+  110 |     this.cacheResult(cacheKey, results);
+  111 | 
+  112 |     return {
+  113 |       results,
+  114 |       confidence: this.calculateOverallConfidence(results),
+  115 |       source: 'knowledge_base',
+  116 |     };
+  117 |   }
+  118 | 
+  119 |   private performHybridSearch(query: string, context?: string): KnowledgeEntry[] {
+  120 |     const queryWords = this.normalizeText(query).split(/\s+/).filter(w => w.length > 1);
+  121 |     const contextWords = context ? this.normalizeText(context).split(/\s+/).filter(w => w.length > 1) : [];
+  122 | 
+  123 |     if (queryWords.length === 0) return [];
+  124 | 
+  125 |     const scoredResults: { entry: KnowledgeEntry; score: number }[] = [];
+  126 | 
+  127 |     for (const entry of this.entries) {
+  128 |       const entryText = this.normalizeText(`${entry.question} ${entry.answer} ${entry.keywords?.join(' ') || ''}`);
+  129 | 
+  130 |       // Calculate relevance score using hybrid approach
+  131 |       const queryScore = this.calculateRelevance(queryWords, entryText);
+  132 |       const contextScore = context ? this.calculateContextRelevance(contextWords, entryText) : 0;
+  133 |       const keywordScore = this.calculateKeywordMatch(queryWords, entry);
+  134 | 
+  135 |       // Combine scores with weights
+  136 |       const combinedScore = (queryScore * 0.5) + (contextScore * 0.3) + (keywordScore * 0.2);
+  137 | 
+  138 |       if (combinedScore >= 0.3 && entry.confidence >= 0.7) {
+  139 |         scoredResults.push({ entry, score: combinedScore });
+  140 |       }
+  141 |     }
+  142 | 
+  143 |     // Sort by score descending
+  144 |     scoredResults.sort((a, b) => b.score - a.score);
+  145 | 
+  146 |     // Return top results
+  147 |     return scoredResults.slice(0, 5).map(r => r.entry);
+  148 |   }
+  149 | 
+  150 |   private calculateRelevance(queryWords: string[], entryText: string): number {
+  151 |     if (queryWords.length === 0) return 0;
+  152 | 
+  153 |     let matches = 0;
+  154 |     for (const word of queryWords) {
+  155 |       if (entryText.includes(word)) {
+  156 |         matches++;
+  157 |       }
+  158 |     }
+  159 | 
+  160 |     return matches / queryWords.length;
+  161 |   }
+  162 | 
+  163 |   private calculateContextRelevance(contextWords: string[], entryText: string): number {
+  164 |     if (contextWords.length === 0) return 0;
+  165 | 
+  166 |     let matches = 0;
+  167 |     for (const word of contextWords) {
+  168 |       if (entryText.includes(word)) {
+  169 |         matches++;
+  170 |       }
+  171 |     }
+  172 | 
+  173 |     return matches / contextWords.length;
+  174 |   }
+  175 | 
+  176 |   private calculateKeywordMatch(queryWords: string[], entry: KnowledgeEntry): number {
+  177 |     if (!entry.keywords || entry.keywords.length === 0) return 0;
+  178 | 
+  179 |     let matches = 0;
+  180 |     for (const keyword of entry.keywords) {
+  181 |       for (const word of queryWords) {
+  182 |         if (keyword.toLowerCase().includes(word) || word.includes(keyword.toLowerCase())) {
+  183 |           matches++;
+  184 |           break;
+  185 |         }
+  186 |       }
+  187 |     }
+  188 | 
+  189 |     return entry.keywords.length > 0 ? matches / entry.keywords.length : 0;
+  190 |   }
+  191 | 
+  192 |   private normalizeText(text: string): string {
+  193 |     return text
+  194 |       .toLowerCase()
+  195 |       .replace(/[^\w\s]/g, ' ')
+  196 |       .replace(/\s+/g, ' ')
+  197 |       .trim();
+  198 |   }
+  199 | 
+  200 |   private generateCacheKey(query: string, context?: string): string {
+  201 |     const data = `${query}|${context || ''}`;
+  202 |     return createHash('md5').update(data).digest('hex');
+  203 |   }
+  204 | 
+  205 |   private cacheResult(cacheKey: string, results: KnowledgeEntry[]): void {
+  206 |     // Evict oldest if at capacity
+  207 |     if (this.cache.size >= this.MAX_CACHE_SIZE) {
+  208 |       const oldestKey = this.lruKeys.shift();
+  209 |       if (oldestKey) {
+  210 |         this.cache.delete(oldestKey);
+  211 |       }
+  212 |     }
+  213 | 
+  214 |     const confidence = this.calculateOverallConfidence(results);
+  215 |     this.cache.set(cacheKey, {
+  216 |       results,
+  217 |       confidence,
+  218 |       timestamp: Date.now(),
+  219 |     });
+  220 |     this.lruKeys.push(cacheKey);
+  221 |   }
+  222 | 
+  223 |   private isCacheExpired(timestamp: number): boolean {
+  224 |     return Date.now() - timestamp > this.CACHE_TTL;
+  225 |   }
+  226 | 
+  227 |   private calculateOverallConfidence(results: KnowledgeEntry[]): number {
+  228 |     if (results.length === 0) return 0;
+  229 |     return results.reduce((sum, entry) => sum + entry.confidence, 0) / results.length;
+  230 |   }
+  231 | 
+  232 |   private cleanupCache(): void {
+  233 |     const now = Date.now();
+  234 |     for (const [key, value] of this.cache.entries()) {
+  235 |       if (now - value.timestamp > this.CACHE_TTL) {
+  236 |         this.cache.delete(key);
+  237 |         const index = this.lruKeys.indexOf(key);
+  238 |         if (index > -1) {
+  239 |           this.lruKeys.splice(index, 1);
+  240 |         }
+  241 |       }
+  242 |     }
+  243 |   }
+  244 | 
+  245 |   // Public API for managing knowledge base
+  246 | 
+  247 |   async addEntry(entry: Omit<KnowledgeEntry, 'id' | 'createdAt' | 'updatedAt'>): Promise<string> {
+  248 |     const newEntry: KnowledgeEntry = {
+  249 |       ...entry,
+  250 |       id: this.generateId(),
+  251 |       createdAt: Date.now(),
+  252 |       updatedAt: Date.now(),
+  253 |     };
+  254 | 
+  255 |     this.entries.push(newEntry);
+  256 |     await this.saveKnowledgeBase();
+  257 | 
+  258 |     // Invalidate relevant cache entries
+  259 |     this.invalidateCacheForEntry(newEntry);
+  260 | 
+  261 |     return newEntry.id;
+  262 |   }
+  263 | 
+  264 |   async updateEntry(id: string, updates: Partial<KnowledgeEntry>): Promise<boolean> {
+  265 |     const index = this.entries.findIndex(e => e.id === id);
+  266 |     if (index === -1) return false;
+  267 | 
+  268 |     this.entries[index] = {
+  269 |       ...this.entries[index],
+  270 |       ...updates,
+  271 |       updatedAt: Date.now(),
+  272 |     };
+  273 | 
+  274 |     await this.saveKnowledgeBase();
+  275 |     this.invalidateCacheForEntry(this.entries[index]);
+  276 |     return true;
+  277 |   }
+  278 | 
+  279 |   async deleteEntry(id: string): Promise<boolean> {
+  280 |     const index = this.entries.findIndex(e => e.id === id);
+  281 |     if (index === -1) return false;
+  282 | 
+  283 |     const entry = this.entries[index];
+  284 |     this.entries.splice(index, 1);
+  285 |     await this.saveKnowledgeBase();
+  286 |     this.invalidateCacheForEntry(entry);
+  287 |     return true;
+  288 |   }
+  289 | 
+  290 |   async importFromFile(filePath: string): Promise<ImportResult> {
+  291 |     try {
+  292 |       const extension = path.extname(filePath).toLowerCase();
+  293 |       let entries: Omit<KnowledgeEntry, 'id' | 'createdAt' | 'updatedAt'>[] = [];
+  294 | 
+  295 |       switch (extension) {
+  296 |         case '.json':
+  297 |           entries = await this.parseJSONFile(filePath);
+  298 |           break;
+  299 |         case '.md':
+  300 |         case '.txt':
+  301 |           entries = await this.parseTextFile(filePath);
+  302 |           break;
+  303 |         case '.csv':
+  304 |           entries = await this.parseCSVFile(filePath);
+  305 |           break;
+  306 |         default:
+  307 |           return { success: false, imported: 0, errors: [`Unsupported file format: ${extension}`] };
+  308 |       }
+  309 | 
+  310 |       let imported = 0;
+  311 |       const errors: string[] = [];
+  312 | 
+  313 |       for (const entry of entries) {
+  314 |         try {
+  315 |           await this.addEntry(entry);
+  316 |           imported++;
+  317 |         } catch (error) {
+  318 |           errors.push(`Failed to import entry: ${error instanceof Error ? error.message : String(error)}`);
+  319 |         }
+  320 |       }
+  321 | 
+  322 |       return { success: true, imported, errors };
+  323 |     } catch (error) {
+  324 |       return {
+  325 |         success: false,
+  326 |         imported: 0,
+  327 |         errors: [`Failed to import file: ${error instanceof Error ? error.message : String(error)}`],
+  328 |       };
+  329 |     }
+  330 |   }
+  331 | 
+  332 |   private async parseJSONFile(filePath: string): Promise<Omit<KnowledgeEntry, 'id' | 'createdAt' | 'updatedAt'>[]> {
+  333 |     const content = fs.readFileSync(filePath, 'utf8');
+  334 |     const data = JSON.parse(content);
+  335 | 
+  336 |     if (!Array.isArray(data)) {
+  337 |       throw new Error('JSON file must contain an array of entries');
+  338 |     }
+  339 | 
+  340 |     return data.map(entry => ({
+  341 |       question: entry.question || '',
+  342 |       answer: entry.answer || '',
+  343 |       category: entry.category || 'general',
+  344 |       confidence: entry.confidence || 0.8,
+  345 |       source: entry.source || 'user-import',
+  346 |       keywords: entry.keywords,
+  347 |     }));
+  348 |   }
+  349 | 
+  350 |   private async parseTextFile(filePath: string): Promise<Omit<KnowledgeEntry, 'id' | 'createdAt' | 'updatedAt'>[]> {
+  351 |     const content = fs.readFileSync(filePath, 'utf8');
+  352 |     const entries: Omit<KnowledgeEntry, 'id' | 'createdAt' | 'updatedAt'>[] = [];
+  353 | 
+  354 |     // Try different parsing strategies
+  355 |     const lines = content.split('\n');
+  356 |     let currentQuestion = '';
+  357 |     let currentAnswer = '';
+  358 |     let inAnswer = false;
+  359 | 
+  360 |     for (const line of lines) {
+  361 |       const trimmed = line.trim();
+  362 | 
+  363 |       // Check for question markers
+  364 |       if (trimmed.match(/^(Q|Question):/i) || trimmed.match(/^#\s*Q:/i)) {
+  365 |         // Save previous entry if exists
+  366 |         if (currentQuestion && currentAnswer) {
+  367 |           entries.push({
+  368 |             question: currentQuestion,
+  369 |             answer: currentAnswer,
+  370 |             category: 'general',
+  371 |             confidence: 0.8,
+  372 |             source: 'user-import',
+  373 |           });
+  374 |         }
+  375 |         currentQuestion = trimmed.replace(/^(Q|Question):/i, '').replace(/^#\s*Q:/i, '').trim();
+  376 |         currentAnswer = '';
+  377 |         inAnswer = true;
+  378 |       } else if (trimmed.match(/^(A|Answer):/i)) {
+  379 |         currentAnswer = trimmed.replace(/^(A|Answer):/i, '').trim();
+  380 |       } else if (inAnswer && trimmed) {
+  381 |         currentAnswer += (currentAnswer ? '\n' : '') + trimmed;
+  382 |       }
+  383 |     }
+  384 | 
+  385 |     // Save last entry
+  386 |     if (currentQuestion && currentAnswer) {
+  387 |       entries.push({
+  388 |         question: currentQuestion,
+  389 |         answer: currentAnswer,
+  390 |         category: 'general',
+  391 |         confidence: 0.8,
+  392 |         source: 'user-import',
+  393 |       });
+  394 |     }
+  395 | 
+  396 |     return entries;
+  397 |   }
+  398 | 
+  399 |   private async parseCSVFile(filePath: string): Promise<Omit<KnowledgeEntry, 'id' | 'createdAt' | 'updatedAt'>[]> {
+  400 |     const content = fs.readFileSync(filePath, 'utf8');
+  401 |     const lines = content.split('\n').filter(l => l.trim());
+  402 |     const entries: Omit<KnowledgeEntry, 'id' | 'createdAt' | 'updatedAt'>[] = [];
+  403 | 
+  404 |     // Assume first line is header
+  405 |     const headers = lines[0].split(',').map(h => h.trim().toLowerCase());
+  406 |     const questionIndex = headers.indexOf('question');
+  407 |     const answerIndex = headers.indexOf('answer');
+  408 |     const categoryIndex = headers.indexOf('category');
+  409 |     const confidenceIndex = headers.indexOf('confidence');
+  410 |     const keywordsIndex = headers.indexOf('keywords');
+  411 | 
+  412 |     if (questionIndex === -1 || answerIndex === -1) {
+  413 |       throw new Error('CSV must contain "question" and "answer" columns');
+  414 |     }
+  415 | 
+  416 |     for (let i = 1; i < lines.length; i++) {
+  417 |       const values = this.parseCSVLine(lines[i]);
+  418 |       if (values.length <= Math.max(questionIndex, answerIndex)) continue;
+  419 | 
+  420 |       const question = values[questionIndex]?.trim() || '';
+  421 |       const answer = values[answerIndex]?.trim() || '';
+  422 | 
+  423 |       if (!question || !answer) continue;
+  424 | 
+  425 |       entries.push({
+  426 |         question,
+  427 |         answer,
+  428 |         category: categoryIndex >= 0 ? (values[categoryIndex]?.trim() || 'general') : 'general',
+  429 |         confidence: confidenceIndex >= 0 ? parseFloat(values[confidenceIndex] || '0.8') : 0.8,
+  430 |         source: 'user-import',
+  431 |         keywords: keywordsIndex >= 0 ? values[keywordsIndex]?.split(';').map(k => k.trim()) : undefined,
+  432 |       });
+  433 |     }
+  434 | 
+  435 |     return entries;
+  436 |   }
+  437 | 
+  438 |   private parseCSVLine(line: string): string[] {
+  439 |     const result: string[] = [];
+  440 |     let current = '';
+  441 |     let inQuotes = false;
+  442 | 
+  443 |     for (let i = 0; i < line.length; i++) {
+  444 |       const char = line[i];
+  445 | 
+  446 |       if (char === '"') {
+  447 |         if (inQuotes && line[i + 1] === '"') {
+  448 |           current += '"';
+  449 |           i++;
+  450 |         } else {
+  451 |           inQuotes = !inQuotes;
+  452 |         }
+  453 |       } else if (char === ',' && !inQuotes) {
+  454 |         result.push(current);
+  455 |         current = '';
+  456 |       } else {
+  457 |         current += char;
+  458 |       }
+  459 |     }
+  460 | 
+  461 |     result.push(current);
+  462 |     return result.map(v => v.replace(/^"|"$/g, ''));
+  463 |   }
+  464 | 
+  465 |   private async saveKnowledgeBase(): Promise<void> {
+  466 |     try {
+  467 |       // Split entries into multiple files by category for better performance
+  468 |       const byCategory = new Map<string, KnowledgeEntry[]>();
+  469 | 
+  470 |       for (const entry of this.entries) {
+  471 |         const category = entry.category || 'general';
+  472 |         if (!byCategory.has(category)) {
+  473 |           byCategory.set(category, []);
+  474 |         }
+  475 |         byCategory.get(category)!.push(entry);
+  476 |       }
+  477 | 
+  478 |       for (const [category, entries] of byCategory) {
+  479 |         const fileName = `${category}.json`;
+  480 |         const filePath = path.join(this.knowledgeBasePath, fileName);
+  481 |         fs.writeFileSync(filePath, JSON.stringify(entries, null, 2), 'utf8');
+  482 |       }
+  483 |     } catch (error) {
+  484 |       console.error('[KnowledgeBase] Failed to save knowledge base:', error);
+  485 |     }
+  486 |   }
+  487 | 
+  488 |   private invalidateCacheForEntry(_entry: KnowledgeEntry): void {
+  489 |     // Simple cache invalidation - in production, use more sophisticated approach
+  490 |     if (this.cache.size > this.MAX_CACHE_SIZE * 0.5) {
+  491 |       this.cache.clear();
+  492 |       this.lruKeys = [];
+  493 |     }
+  494 |   }
+  495 | 
+  496 |   private generateId(): string {
+  497 |     return `${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+  498 |   }
+  499 | 
+  500 |   getAllEntries(): KnowledgeEntry[] {
+  501 |     return [...this.entries];
+  502 |   }
+  503 | 
+  504 |   getEntryCount(): number {
+  505 |     return this.entries.length;
+  506 |   }
+  507 | 
+  508 |   getCategories(): string[] {
+  509 |     const categories = new Set(this.entries.map(e => e.category || 'general'));
+  510 |     return Array.from(categories);
+  511 |   }
+  512 | }
+  513 | 
+  514 | export interface ImportResult {
+  515 |   success: boolean;
+  516 |   imported: number;
+  517 |   errors: string[];
+  518 | }
+  519 | 
+  520 | // Singleton instance
+  521 | let knowledgeBaseInstance: KnowledgeBase | null = null;
+  522 | 
+  523 | export function getKnowledgeBase(): KnowledgeBase {
+  524 |   if (!knowledgeBaseInstance) {
+  525 |     knowledgeBaseInstance = new KnowledgeBase();
+  526 |   }
+  527 |   return knowledgeBaseInstance;
+  528 | }
+  529 | 
+  530 | export function initializeKnowledgeBase(): KnowledgeBase {
+  531 |   knowledgeBaseInstance = new KnowledgeBase();
+  532 |   return knowledgeBaseInstance;
+  533 | }
+
+===== FILE: src/main/services/KnowledgeBaseParser.ts | total lines: 612 =====
+    1 | /**
+    2 |  * Knowledge Base Parser
+    3 |  * Parses TXT, MD, JSON, CSV, PDF, and DOCX files into semantic chunks
+    4 |  */
+    5 | 
+    6 | import * as fs from 'fs';
+    7 | import * as path from 'path';
+    8 | import { createHash } from 'crypto';
+    9 | 
+   10 | export interface ParsedKnowledgeEntry {
+   11 |   question: string;
+   12 |   answer: string;
+   13 |   category?: string;
+   14 |   keywords?: string[];
+   15 |   confidence?: number;
+   16 |   source?: string;
+   17 |   metadata?: Record<string, any>;
+   18 | }
+   19 | 
+   20 | export interface ParseResult {
+   21 |   entries: ParsedKnowledgeEntry[];
+   22 |   errors: string[];
+   23 |   warnings: string[];
+   24 |   stats: {
+   25 |     totalLines: number;
+   26 |     parsedEntries: number;
+   27 |     skippedLines: number;
+   28 |     fileSize: number;
+   29 |     parseTimeMs: number;
+   30 |   };
+   31 | }
+   32 | 
+   33 | export interface ParserOptions {
+   34 |   defaultCategory?: string;
+   35 |   defaultConfidence?: number;
+   36 |   source?: string;
+   37 |   extractKeywords?: boolean;
+   38 |   maxEntryLength?: number;
+   39 |   minEntryLength?: number;
+   40 | }
+   41 | 
+   42 | export class KnowledgeBaseParser {
+   43 |   private options: Required<ParserOptions>;
+   44 |   private contentHashes = new Set<string>();
+   45 | 
+   46 |   constructor(options: ParserOptions = {}) {
+   47 |     this.options = {
+   48 |       defaultCategory: options.defaultCategory || 'general',
+   49 |       defaultConfidence: options.defaultConfidence ?? 0.8,
+   50 |       source: options.source || 'user-import',
+   51 |       extractKeywords: options.extractKeywords ?? true,
+   52 |       maxEntryLength: options.maxEntryLength ?? 10000,
+   53 |       minEntryLength: options.minEntryLength ?? 10,
+   54 |     };
+   55 |   }
+   56 | 
+   57 |   
+   58 | async parseFile(filePath: string): Promise<ParseResult> {
+   59 |   const startTime = Date.now();
+   60 |   const errors: string[] = [];
+   61 |   const warnings: string[] = [];
+   62 |   const entries: ParsedKnowledgeEntry[] = [];
+   63 | 
+   64 |   let content = '';
+   65 |   let fileSize = 0;
+   66 | 
+   67 |   try {
+   68 |     // Get file information once
+   69 |     const stats = fs.statSync(filePath);
+   70 | 
+   71 |     if (!stats.isFile()) {
+   72 |       throw new Error('Provided path is not a file');
+   73 |     }
+   74 | 
+   75 |     fileSize = stats.size;
+   76 | 
+   77 |     const extension = path.extname(filePath).toLowerCase();
+   78 | 
+   79 |     switch (extension) {
+   80 |       case '.json': {
+   81 |         content = fs.readFileSync(filePath, 'utf8');
+   82 | 
+   83 |         const jsonResult = this.parseJSON(content);
+   84 | 
+   85 |         entries.push(...jsonResult.entries);
+   86 |         errors.push(...jsonResult.errors);
+   87 |         warnings.push(...jsonResult.warnings);
+   88 |         break;
+   89 |       }
+   90 | 
+   91 |       case '.md':
+   92 |       case '.txt': {
+   93 |         content = fs.readFileSync(filePath, 'utf8');
+   94 | 
+   95 |         const textResult = this.parseText(content);
+   96 | 
+   97 |         entries.push(...textResult.entries);
+   98 |         errors.push(...textResult.errors);
+   99 |         warnings.push(...textResult.warnings);
+  100 |         break;
+  101 |       }
+  102 | 
+  103 |       case '.csv': {
+  104 |         content = fs.readFileSync(filePath, 'utf8');
+  105 | 
+  106 |         const csvResult = this.parseCSV(content);
+  107 | 
+  108 |         entries.push(...csvResult.entries);
+  109 |         errors.push(...csvResult.errors);
+  110 |         warnings.push(...csvResult.warnings);
+  111 |         break;
+  112 |       }
+  113 | 
+  114 |       case '.pdf': {
+  115 |         warnings.push('PDF parsing not implemented, skipping');
+  116 |         break;
+  117 |       }
+  118 | 
+  119 |       case '.docx': {
+  120 |         warnings.push('DOCX parsing not implemented, skipping');
+  121 |         break;
+  122 |       }
+  123 | 
+  124 |       default: {
+  125 |         errors.push(`Unsupported file format: ${extension || 'unknown'}`);
+  126 |         break;
+  127 |       }
+  128 |     }
+  129 | 
+  130 |     // Validate and filter entries
+  131 |     const validEntries = this.validateEntries(entries);
+  132 | 
+  133 |     return {
+  134 |       entries: validEntries,
+  135 |       errors,
+  136 |       warnings,
+  137 |       stats: {
+  138 |         totalLines: content ? content.split(/\r\n|\r|\n/).length : 0,
+  139 |         parsedEntries: validEntries.length,
+  140 |         skippedLines: entries.length - validEntries.length,
+  141 |         fileSize,
+  142 |         parseTimeMs: Date.now() - startTime,
+  143 |       },
+  144 |     };
+  145 | 
+  146 |   } catch (error: unknown) {
+  147 |     return {
+  148 |       entries: [],
+  149 |       errors: [
+  150 |         `Failed to parse file: ${
+  151 |           error instanceof Error ? error.message : String(error)
+  152 |         }`,
+  153 |       ],
+  154 |       warnings,
+  155 |       stats: {
+  156 |         totalLines: 0,
+  157 |         parsedEntries: 0,
+  158 |         skippedLines: 0,
+  159 |         fileSize,
+  160 |         parseTimeMs: Date.now() - startTime,
+  161 |       },
+  162 |     };
+  163 |   }
+  164 | }
+  165 | 
+  166 | 
+  167 |   parseJSON(content: string): { entries: ParsedKnowledgeEntry[]; errors: string[]; warnings: string[] } {
+  168 |     const entries: ParsedKnowledgeEntry[] = [];
+  169 |     const errors: string[] = [];
+  170 |     const warnings: string[] = [];
+  171 | 
+  172 |     try {
+  173 |       const data = JSON.parse(content);
+  174 | 
+  175 |       if (!Array.isArray(data)) {
+  176 |         errors.push('JSON root must be an array of objects');
+  177 |         return { entries, errors, warnings };
+  178 |       }
+  179 | 
+  180 |       for (let i = 0; i < data.length; i++) {
+  181 |         const item = data[i];
+  182 | 
+  183 |         if (!item || typeof item !== 'object') {
+  184 |           warnings.push(`Item ${i}: Not an object, skipping`);
+  185 |           continue;
+  186 |         }
+  187 | 
+  188 |         // Handle different JSON formats
+  189 |         let question = '';
+  190 |         let answer = '';
+  191 |         let keywords: string[] = [];
+  192 |         let category = this.options.defaultCategory;
+  193 |         let confidence = this.options.defaultConfidence;
+  194 | 
+  195 |         // Format 1: { question: "...", answer: "..." }
+  196 |         if (item.question && item.answer) {
+  197 |           question = String(item.question).trim();
+  198 |           answer = String(item.answer).trim();
+  199 |         }
+  200 |         // Format 2: { keywords: [...], answer: "..." }
+  201 |         else if (item.keywords && item.answer) {
+  202 |           keywords = Array.isArray(item.keywords) ? item.keywords.map(String) : [String(item.keywords)];
+  203 |           answer = String(item.answer).trim();
+  204 |           question = keywords.join(', ');
+  205 |         }
+  206 |         // Format 3: { q: "...", a: "..." } or { query: "...", response: "..." }
+  207 |         else if ((item.q || item.query) && (item.a || item.response)) {
+  208 |           question = String(item.q || item.query).trim();
+  209 |           answer = String(item.a || item.response).trim();
+  210 |         }
+  211 |         // Format 4: Key-value pairs where key is short (acronym/topic)
+  212 |         else {
+  213 |           const keys = Object.keys(item);
+  214 |           if (keys.length === 1) {
+  215 |             const key = keys[0];
+  216 |             const value = item[key];
+  217 |             if (typeof value === 'string' && value.trim().length > 0) {
+  218 |               // Check if key looks like an acronym/topic
+  219 |               if (key.length <= 20 && /^[A-Z0-9_\-\s]+$/i.test(key)) {
+  220 |                 question = key;
+  221 |                 answer = value.trim();
+  222 |               } else {
+  223 |                 question = value.trim();
+  224 |                 answer = ''; // Will be filtered out
+  225 |               }
+  226 |             }
+  227 |           } else if (keys.length >= 2) {
+  228 |             // Try to find question/answer pairs
+  229 |             const questionKeys = keys.filter(k => /^(q|question|query|prompt)$/i.test(k));
+  230 |             const answerKeys = keys.filter(k => /^(a|answer|response|reply)$/i.test(k));
+  231 | 
+  232 |             if (questionKeys.length > 0 && answerKeys.length > 0) {
+  233 |               question = String(item[questionKeys[0]]).trim();
+  234 |               answer = String(item[answerKeys[0]]).trim();
+  235 |             }
+  236 |           }
+  237 |         }
+  238 | 
+  239 |         if (!question && !answer) {
+  240 |           warnings.push(`Item ${i}: No recognizable question/answer format`);
+  241 |           continue;
+  242 |         }
+  243 | 
+  244 |         if (this.options.extractKeywords && !keywords.length) {
+  245 |           keywords = this.extractKeywords(question + ' ' + answer);
+  246 |         }
+  247 | 
+  248 |         entries.push({
+  249 |           question: question || this.generateQuestionFromAnswer(answer),
+  250 |           answer: answer || '',
+  251 |           category,
+  252 |           keywords,
+  253 |           confidence,
+  254 |           source: this.options.source,
+  255 |         });
+  256 |       }
+  257 |     } catch (error) {
+  258 |       errors.push(`JSON parsing failed: ${error instanceof Error ? error.message : String(error)}`);
+  259 |     }
+  260 | 
+  261 |     return { entries, errors, warnings };
+  262 |   }
+  263 | 
+  264 |   parseText(content: string): { entries: ParsedKnowledgeEntry[]; errors: string[]; warnings: string[] } {
+  265 |     const entries: ParsedKnowledgeEntry[] = [];
+  266 |     const errors: string[] = [];
+  267 |     const warnings: string[] = [];
+  268 | 
+  269 |     const lines = content.split('\n');
+  270 |     let currentQuestion = '';
+  271 |     let currentAnswer = '';
+  272 |     let currentCategory = this.options.defaultCategory;
+  273 |     let inAnswer = false;
+  274 | 
+  275 |     for (let i = 0; i < lines.length; i++) {
+  276 |       const line = lines[i];
+  277 |       const trimmed = line.trim();
+  278 | 
+  279 |       // Skip empty lines
+  280 |       if (!trimmed) {
+  281 |         if (currentQuestion && currentAnswer) {
+  282 |           this.addEntry(entries, currentQuestion, currentAnswer, currentCategory);
+  283 |           currentQuestion = '';
+  284 |           currentAnswer = '';
+  285 |           inAnswer = false;
+  286 |         }
+  287 |         continue;
+  288 |       }
+  289 | 
+  290 |       // Check for category headers
+  291 |       const categoryMatch = trimmed.match(/^#+\s*(.+)$/);
+  292 |       if (categoryMatch) {
+  293 |         if (currentQuestion && currentAnswer) {
+  294 |           this.addEntry(entries, currentQuestion, currentAnswer, currentCategory);
+  295 |         }
+  296 |         currentCategory = categoryMatch[1].trim();
+  297 |         currentQuestion = '';
+  298 |         currentAnswer = '';
+  299 |         inAnswer = false;
+  300 |         continue;
+  301 |       }
+  302 | 
+  303 |       // Check for explicit Q/A markers
+  304 |       const qMatch = trimmed.match(/^(?:Q|Question|Query|Prompt)\s*[:]\s*(.+)$/i);
+  305 |       const aMatch = trimmed.match(/^(?:A|Answer|Response|Reply)\s*[:]\s*(.+)$/i);
+  306 | 
+  307 |       if (qMatch) {
+  308 |         if (currentQuestion && currentAnswer) {
+  309 |           this.addEntry(entries, currentQuestion, currentAnswer, currentCategory);
+  310 |         }
+  311 |         currentQuestion = qMatch[1].trim();
+  312 |         currentAnswer = '';
+  313 |         inAnswer = false;
+  314 |         continue;
+  315 |       }
+  316 | 
+  317 |       if (aMatch) {
+  318 |         currentAnswer = aMatch[1].trim();
+  319 |         inAnswer = true;
+  320 |         continue;
+  321 |       }
+  322 | 
+  323 |       // Check for key-value format (key: value)
+  324 |       const kvMatch = trimmed.match(/^([^:]{1,50}):\s*(.+)$/);
+  325 |       if (kvMatch && !trimmed.startsWith('http')) {
+  326 |         const key = kvMatch[1].trim();
+  327 |         const value = kvMatch[2].trim();
+  328 | 
+  329 |         if (currentQuestion && currentAnswer) {
+  330 |           this.addEntry(entries, currentQuestion, currentAnswer, currentCategory);
+  331 |         }
+  332 | 
+  333 |         // Check if key looks like an acronym/topic
+  334 |         if (key.length <= 30 && /^[A-Z0-9_\-\s]+$/i.test(key) && value.length > 5) {
+  335 |           entries.push({
+  336 |             question: key,
+  337 |             answer: value,
+  338 |             category: currentCategory,
+  339 |             keywords: this.options.extractKeywords ? this.extractKeywords(key + ' ' + value) : [],
+  340 |             confidence: this.options.defaultConfidence,
+  341 |             source: this.options.source,
+  342 |           });
+  343 |         } else {
+  344 |           currentQuestion = key;
+  345 |           currentAnswer = value;
+  346 |           inAnswer = true;
+  347 |         }
+  348 |         continue;
+  349 |       }
+  350 | 
+  351 |       // Regular text line
+  352 |       if (inAnswer) {
+  353 |         currentAnswer += (currentAnswer ? '\n' : '') + trimmed;
+  354 |       } else if (!currentQuestion) {
+  355 |         currentQuestion = trimmed;
+  356 |         inAnswer = true;
+  357 |       } else {
+  358 |         currentAnswer += (currentAnswer ? '\n' : '') + trimmed;
+  359 |         inAnswer = true;
+  360 |       }
+  361 |     }
+  362 | 
+  363 |     // Don't forget the last entry
+  364 |     if (currentQuestion && currentAnswer) {
+  365 |       this.addEntry(entries, currentQuestion, currentAnswer, currentCategory);
+  366 |     }
+  367 | 
+  368 |     return { entries, errors, warnings };
+  369 |   }
+  370 | 
+  371 |   parseCSV(content: string): { entries: ParsedKnowledgeEntry[]; errors: string[]; warnings: string[] } {
+  372 |     const entries: ParsedKnowledgeEntry[] = [];
+  373 |     const errors: string[] = [];
+  374 |     const warnings: string[] = [];
+  375 | 
+  376 |     const lines = content.split('\n').filter(l => l.trim());
+  377 |     if (lines.length === 0) return { entries, errors, warnings };
+  378 | 
+  379 |     // Parse header
+  380 |     const headers = this.parseCSVLine(lines[0]).map(h => h.trim().toLowerCase());
+  381 |     const questionIdx = headers.indexOf('question');
+  382 |     const answerIdx = headers.indexOf('answer');
+  383 |     const categoryIdx = headers.indexOf('category');
+  384 |     const keywordsIdx = headers.indexOf('keywords');
+  385 |     const confidenceIdx = headers.indexOf('confidence');
+  386 |     const sourceIdx = headers.indexOf('source');
+  387 | 
+  388 |     if (questionIdx === -1 || answerIdx === -1) {
+  389 |       errors.push('CSV must contain "question" and "answer" columns');
+  390 |       return { entries, errors, warnings };
+  391 |     }
+  392 | 
+  393 |     for (let i = 1; i < lines.length; i++) {
+  394 |       const values = this.parseCSVLine(lines[i]);
+  395 |       if (values.length <= Math.max(questionIdx, answerIdx)) continue;
+  396 | 
+  397 |       const question = values[questionIdx]?.trim() || '';
+  398 |       const answer = values[answerIdx]?.trim() || '';
+  399 | 
+  400 |       if (!question || !answer) continue;
+  401 | 
+  402 |       const category = categoryIdx >= 0 ? (values[categoryIdx]?.trim() || 'general') : 'general';
+  403 |       const confidence = confidenceIdx >= 0 ? parseFloat(values[confidenceIdx] || '0.8') : 0.8;
+  404 |       const source = sourceIdx >= 0 ? (values[sourceIdx]?.trim() || 'csv-import') : 'csv-import';
+  405 | 
+  406 |       let keywords: string[] = [];
+  407 |       if (keywordsIdx >= 0 && values[keywordsIdx]) {
+  408 |         keywords = values[keywordsIdx].split(';').map(k => k.trim()).filter(Boolean);
+  409 |       }
+  410 | 
+  411 |       entries.push({
+  412 |         question,
+  413 |         answer,
+  414 |         category,
+  415 |         keywords: keywords.length > 0 ? keywords : undefined,
+  416 |         confidence,
+  417 |         source,
+  418 |       });
+  419 |     }
+  420 | 
+  421 |     return { entries, errors, warnings };
+  422 |   }
+  423 | 
+  424 |   private parseCSVLine(line: string): string[] {
+  425 |     const result: string[] = [];
+  426 |     let current = '';
+  427 |     let inQuotes = false;
+  428 | 
+  429 |     for (let i = 0; i < line.length; i++) {
+  430 |       const char = line[i];
+  431 | 
+  432 |       if (char === '"') {
+  433 |         if (inQuotes && line[i + 1] === '"') {
+  434 |           current += '"';
+  435 |           i++;
+  436 |         } else {
+  437 |           inQuotes = !inQuotes;
+  438 |         }
+  439 |       } else if (char === ',' && !inQuotes) {
+  440 |         result.push(current);
+  441 |         current = '';
+  442 |       } else {
+  443 |         current += char;
+  444 |       }
+  445 |     }
+  446 | 
+  447 |     result.push(current);
+  448 |     return result.map(v => v.replace(/^"|"$/g, ''));
+  449 |   }
+  450 | 
+  451 |   private addEntry(entries: ParsedKnowledgeEntry[], question: string, answer: string, category: string): void {
+  452 |     question = question.trim();
+  453 |     answer = answer.trim();
+  454 | 
+  455 |     if (!question || !answer) return;
+  456 |     if (question.length < this.options.minEntryLength || answer.length < this.options.minEntryLength) return;
+  457 |     if (question.length > this.options.maxEntryLength || answer.length > this.options.maxEntryLength) return;
+  458 | 
+  459 |     const keywords = this.options.extractKeywords ? this.extractKeywords(question + ' ' + answer) : [];
+  460 | 
+  461 |     entries.push({
+  462 |       question: question.trim(),
+  463 |       answer: answer.trim(),
+  464 |       category,
+  465 |       keywords: keywords.length > 0 ? keywords : undefined,
+  466 |       confidence: this.options.defaultConfidence,
+  467 |       source: this.options.source,
+  468 |     });
+  469 |   }
+  470 | 
+  471 |   private validateEntries(entries: ParsedKnowledgeEntry[]): ParsedKnowledgeEntry[] {
+  472 |     const valid: ParsedKnowledgeEntry[] = [];
+  473 |     const seen = new Set<string>();
+  474 | 
+  475 |     for (const entry of entries) {
+  476 |       // Check for duplicates
+  477 |       const hash = this.hashEntry(entry.question, entry.answer);
+  478 |       if (this.contentHashes.has(hash)) continue;
+  479 |       this.contentHashes.add(hash);
+  480 | 
+  481 |       // Validate length
+  482 |       if (entry.question.length < this.options.minEntryLength ||
+  483 |           entry.answer.length < this.options.minEntryLength) {
+  484 |         continue;
+  485 |       }
+  486 | 
+  487 |       if (entry.question.length > this.options.maxEntryLength ||
+  488 |           entry.answer.length > this.options.maxEntryLength) {
+  489 |         continue;
+  490 |       }
+  491 | 
+  492 |       // Ensure required fields
+  493 |       if (!entry.question.trim() || !entry.answer.trim()) continue;
+  494 | 
+  495 |       // Ensure category
+  496 |       if (!entry.category) entry.category = this.options.defaultCategory;
+  497 | 
+  498 |       // Ensure confidence
+  499 |       if (typeof entry.confidence !== 'number' || entry.confidence < 0 || entry.confidence > 1) {
+  500 |         entry.confidence = this.options.defaultConfidence;
+  501 |       }
+  502 | 
+  503 |       // Ensure source
+  504 |       if (!entry.source) entry.source = this.options.source;
+  505 | 
+  506 |       // Ensure keywords
+  507 |       if (!entry.keywords || entry.keywords.length === 0) {
+  508 |         entry.keywords = this.extractKeywords(entry.question + ' ' + entry.answer);
+  509 |       }
+  510 | 
+  511 |       valid.push(entry);
+  512 |     }
+  513 | 
+  514 |     return valid;
+  515 |   }
+  516 | 
+  517 |   private extractKeywords(text: string): string[] {
+  518 |     const stopWords = new Set([
+  519 |       'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
+  520 |       'by', 'from', 'up', 'about', 'into', 'through', 'during', 'before', 'after',
+  521 |       'above', 'below', 'between', 'among', 'this', 'that', 'these', 'those', 'i',
+  522 |       'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them',
+  523 |       'my', 'your', 'his', 'her', 'its', 'our', 'their', 'mine', 'yours', 'hers',
+  524 |       'ours', 'theirs', 'what', 'which', 'who', 'whom', 'whose', 'where', 'when',
+  525 |       'why', 'how', 'all', 'each', 'few', 'more', 'most', 'other', 'some', 'such',
+  526 |       'no', 'nor', 'not', 'only', 'own', 'same', 'so', 'than', 'too', 'very',
+  527 |       'can', 'will', 'just', 'should', 'now', 'is', 'are', 'was', 'were', 'be',
+  528 |       'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'doing',
+  529 |     ]);
+  530 | 
+  531 |     const words = text
+  532 |       .toLowerCase()
+  533 |       .replace(/[^\w\s]/g, ' ')
+  534 |       .split(/\s+/)
+  535 |       .filter(w => w.length > 2 && !stopWords.has(w));
+  536 | 
+  537 |     // Count frequencies
+  538 |     const freq = new Map<string, number>();
+  539 |     for (const word of words) {
+  540 |       freq.set(word, (freq.get(word) || 0) + 1);
+  541 |     }
+  542 | 
+  543 |     // Return top keywords by frequency
+  544 |     return Array.from(freq.entries())
+  545 |       .sort((a, b) => b[1] - a[1])
+  546 |       .slice(0, 10)
+  547 |       .map(([word]) => word);
+  548 |   }
+  549 | 
+  550 |   private generateQuestionFromAnswer(answer: string): string {
+  551 |     // Simple heuristic: first sentence or first 50 chars
+  552 |     const sentences = answer.split(/[.!?]+/).filter(s => s.trim().length > 0);
+  553 |     if (sentences.length > 0) {
+  554 |       return sentences[0].trim().substring(0, 100);
+  555 |     }
+  556 |     return answer.substring(0, 100);
+  557 |   }
+  558 | 
+  559 |   private hashEntry(question: string, answer: string): string {
+  560 |     const crypto = require('crypto');
+  561 |     return crypto.createHash('md5').update(`${question}|${answer}`).digest('hex');
+  562 |   }
+  563 | 
+  564 |   async parseMultipleFiles(filePaths: string[]): Promise<ParseResult> {
+  565 |     const allEntries: ParsedKnowledgeEntry[] = [];
+  566 |     const allErrors: string[] = [];
+  567 |     const allWarnings: string[] = [];
+  568 |     let totalLines = 0;
+  569 |     let totalParsed = 0;
+  570 |     let totalSkipped = 0;
+  571 |     let totalSize = 0;
+  572 |     let totalTime = 0;
+  573 | 
+  574 |     for (const filePath of filePaths) {
+  575 |       const result = await this.parseFile(filePath);
+  576 |       allEntries.push(...result.entries);
+  577 |       allErrors.push(...result.errors);
+  578 |       allWarnings.push(...result.warnings);
+  579 |       totalLines += result.stats.totalLines;
+  580 |       totalParsed += result.stats.parsedEntries;
+  581 |       totalSkipped += result.stats.skippedLines;
+  582 |       totalSize += result.stats.fileSize;
+  583 |       totalTime += result.stats.parseTimeMs;
+  584 |     }
+  585 | 
+  586 |     return {
+  587 |       entries: allEntries,
+  588 |       errors: allErrors,
+  589 |       warnings: allWarnings,
+  590 |       stats: {
+  591 |         totalLines,
+  592 |         parsedEntries: totalParsed,
+  593 |         skippedLines: totalSkipped,
+  594 |         fileSize: totalSize,
+  595 |         parseTimeMs: totalTime,
+  596 |       },
+  597 |     };
+  598 |   }
+  599 | }
+  600 | 
+  601 | let knowledgeBaseParserInstance: KnowledgeBaseParser | null = null;
+  602 | 
+  603 | export function createParser(options?: any): KnowledgeBaseParser {
+  604 |   return new KnowledgeBaseParser(options);
+  605 | }
+  606 | 
+  607 | export function getKnowledgeBaseParser(): KnowledgeBaseParser {
+  608 |   if (!knowledgeBaseParserInstance) {
+  609 |     knowledgeBaseParserInstance = new KnowledgeBaseParser();
+  610 |   }
+  611 |   return knowledgeBaseParserInstance;
+  612 | }
+
+===== FILE: src/main/services/NLPMatcher.ts | total lines: 455 =====
+    1 | /**
+    2 |  * NLP Matcher
+    3 |  * Lightweight semantic matching with TF-IDF, exact keyword matching, and Levenshtein fallback
+    4 |  */
+    5 | 
+    6 | import { createHash } from 'crypto';
+    7 | 
+    8 | export interface MatchResult {
+    9 |   entry: any;
+   10 |   score: number;
+   11 |   matchType: 'exact' | 'keyword' | 'tfidf' | 'levenshtein';
+   12 |   matchedTerms: string[];
+   13 | }
+   14 | 
+   15 | export interface NLPMatcherConfig {
+   16 |   stopWords?: Set<string>;
+   17 |   ngramSize?: number;
+   18 |   tfidfWeight?: number;
+   19 |   keywordWeight?: number;
+   20 |   levenshteinWeight?: number;
+   21 |   exactMatchWeight?: number;
+   22 |   minScore?: number;
+   23 |   maxResults?: number;
+   24 |   cacheTTL?: number;
+   25 |   maxCacheSize?: number;
+   26 | }
+   27 | 
+   28 | export interface CachedResult {
+   29 |   queryHash: string;
+   30 |   results: any[];
+   31 |   confidence: number;
+   32 |   timestamp: number;
+   33 | }
+   34 | 
+   35 | export class NLPMatcher {
+   36 |   private config: Required<NLPMatcherConfig>;
+   37 |   private stopWords: Set<string>;
+   38 |   private documentFrequencies = new Map<string, number>();
+   39 |   private totalDocuments = 0;
+   40 |   private documentVectors = new Map<string, Map<string, number>>();
+   41 |   private cache = new Map<string, CachedResult>();
+   42 |   private lruKeys: string[] = [];
+   43 | 
+   44 |   constructor(config: NLPMatcherConfig = {}) {
+   45 |     this.config = {
+   46 |       stopWords: config.stopWords || new Set([
+   47 |         'the', 'a', 'an', 'and', 'or', 'but', 'in', 'on', 'at', 'to', 'for', 'of', 'with',
+   48 |         'by', 'from', 'up', 'about', 'into', 'through', 'during', 'before', 'after',
+   49 |         'above', 'below', 'between', 'among', 'this', 'that', 'these', 'those', 'i',
+   50 |         'you', 'he', 'she', 'it', 'we', 'they', 'me', 'him', 'her', 'us', 'them',
+   51 |         'my', 'your', 'his', 'her', 'its', 'our', 'their', 'mine', 'yours', 'hers',
+   52 |         'ours', 'theirs', 'what', 'which', 'who', 'whom', 'whose', 'where', 'when',
+   53 |         'why', 'how', 'all', 'each', 'few', 'more', 'most', 'other', 'some', 'such',
+   54 |         'no', 'nor', 'not', 'only', 'own', 'same', 'so', 'than', 'too', 'very',
+   55 |         'can', 'will', 'just', 'should', 'now', 'is', 'are', 'was', 'were', 'be',
+   56 |         'been', 'being', 'have', 'has', 'had', 'do', 'does', 'did', 'doing',
+   57 |       ]),
+   58 |       ngramSize: config.ngramSize ?? 2,
+   59 |       tfidfWeight: config.tfidfWeight ?? 0.4,
+   60 |       keywordWeight: config.keywordWeight ?? 0.3,
+   61 |       levenshteinWeight: config.levenshteinWeight ?? 0.2,
+   62 |       exactMatchWeight: config.exactMatchWeight ?? 0.1,
+   63 |       minScore: config.minScore ?? 0.3,
+   64 |       maxResults: config.maxResults ?? 5,
+   65 |       cacheTTL: config.cacheTTL ?? 3600000, // 1 hour
+   66 |       maxCacheSize: config.maxCacheSize ?? 1000,
+   67 |     };
+   68 | 
+   69 |     this.stopWords = this.config.stopWords;
+   70 |   }
+   71 | 
+   72 |   buildIndex(entries: any[]): void {
+   73 |     this.documentFrequencies.clear();
+   74 |     this.documentVectors.clear();
+   75 | 
+   76 |     for (const entry of entries) {
+   77 |       const text = `${entry.question} ${entry.answer} ${entry.keywords?.join(' ') || ''}`;
+   78 |       const tokens = this.tokenize(text);
+   79 | 
+   80 |       // Build n-grams
+   81 |       const unigrams = new Set(tokens);
+   82 |       const bigrams = this.getNGrams(Array.from(unigrams), 2);
+   83 |       const trigrams = this.getNGrams(Array.from(unigrams), 3);
+   84 | 
+   85 |       // Update document frequencies
+   86 |       for (const token of unigrams) {
+   87 |         this.documentFrequencies.set(token, (this.documentFrequencies.get(token) || 0) + 1);
+   88 |       }
+   89 |       for (const bigram of bigrams) {
+   90 |         this.documentFrequencies.set(bigram, (this.documentFrequencies.get(bigram) || 0) + 1);
+   91 |       }
+   92 | 
+   93 |       // Build document vector
+   94 |       const vector = new Map<string, number>();
+   95 |       for (const token of unigrams) {
+   96 |         vector.set(token, (vector.get(token) || 0) + 1);
+   97 |       }
+   98 |       for (const bigram of bigrams) {
+   99 |         vector.set(bigram, (vector.get(bigram) || 0) + 1);
+  100 |       }
+  101 | 
+  102 |       // Normalize vector
+  103 |       const magnitude = Math.sqrt(
+  104 |         Array.from(vector.values()).reduce((sum, val) => sum + val * val, 0)
+  105 |       );
+  106 |       if (magnitude > 0) {
+  107 |         for (const [key, val] of vector) {
+  108 |           vector.set(key, val / magnitude);
+  109 |         }
+  110 |       }
+  111 | 
+  112 |       // Use entry ID or generate one
+  113 |       const docId = entry.id || createHash('md5').update(JSON.stringify(entry)).digest('hex').slice(0, 16);
+  114 |       this.documentVectors.set(docId, vector);
+  115 |     }
+  116 |   }
+  117 | 
+  118 |   search(query: string, entries: any[], threshold?: number): { results: any[]; confidence: number } {
+  119 |     const minScore = threshold ?? this.config.minScore;
+  120 |     const maxResults = this.config.maxResults;
+  121 | 
+  122 |     // Check cache first
+  123 |     const cacheKey = this.generateCacheKey(query);
+  124 |     const cached = this.cache.get(query);
+  125 |     if (cached && Date.now() - cached.timestamp < this.config.cacheTTL) {
+  126 |       return {
+  127 |         results: cached.results,
+  128 |         confidence: cached.confidence,
+  129 |       };
+  130 |     }
+  131 | 
+  132 |     const queryTokens = this.tokenize(query);
+  133 |     if (queryTokens.length === 0) {
+  134 |       return { results: [], confidence: 0 };
+  135 |     }
+  136 | 
+  137 |     const scoredResults: Array<{ entry: any; score: number; matchType: string; matchedTerms: string[] }> = [];
+  138 | 
+  139 |     for (const entry of entries) {
+  140 |       const result = this.scoreEntry(query, entry);
+  141 |       if (result.score >= (threshold || this.config.minScore)) {
+  142 |         scoredResults.push({
+  143 |           entry,
+  144 |           score: result.score,
+  145 |           matchType: result.matchType,
+  146 |           matchedTerms: result.matchedTerms,
+  147 |         });
+  148 |       }
+  149 |     }
+  150 | 
+  151 |     // Sort by score descending
+  152 |     scoredResults.sort((a, b) => b.score - a.score);
+  153 | 
+  154 |     const topResults = scoredResults.slice(0, this.config.maxResults);
+  155 | 
+  156 |     const results = topResults.map(r => ({
+  157 |       entry: r.entry,
+  158 |       score: r.score,
+  159 |       matchType: r.matchType,
+  160 |       matchedTerms: r.matchedTerms,
+  161 |     }));
+  162 | 
+  163 |     const confidence = results.length > 0
+  164 |       ? results.reduce((sum, r) => sum + r.score, 0) / results.length
+  165 |       : 0;
+  166 | 
+  167 |     // Cache results
+  168 |     this.setCache(query, {
+  169 |       queryHash: this.generateCacheKey(query),
+  170 |       results,
+  171 |       confidence,
+  172 |       timestamp: Date.now(),
+  173 |     });
+  174 | 
+  175 |     return { results, confidence };
+  176 |   }
+  177 | 
+  178 |   private scoreEntry(query: string, entry: any): { score: number; matchType: string; matchedTerms: string[] } {
+  179 |     const queryLower = query.toLowerCase();
+  180 |     const entryText = `${entry.question} ${entry.answer} ${entry.keywords?.join(' ') || ''}`.toLowerCase();
+  181 |     const entryKeywords = entry.keywords?.map((k: string) => k.toLowerCase()) || [];
+  182 | 
+  183 |     const matchedTerms: string[] = [];
+  184 |     let maxScore = 0;
+  185 |     let bestMatchType = 'tfidf';
+  186 | 
+  187 |     // Tier 1: Exact keyword/acronym matching
+  188 |     let exactMatches = 0;
+  189 |     for (const keyword of entry.keywords || []) {
+  190 |       if (query.toLowerCase().includes(keyword.toLowerCase())) {
+  191 |         maxScore = Math.max(maxScore, 1.0);
+  192 |         matchedTerms.push(keyword);
+  193 |       }
+  194 |     }
+  195 | 
+  196 |     // Check for exact question match
+  197 |     if (entry.question.toLowerCase().includes(query.toLowerCase()) ||
+  198 |         query.toLowerCase().includes(entry.question.toLowerCase())) {
+  199 |       maxScore = Math.max(maxScore, 1.0);
+  200 |       matchedTerms.push('exact_question');
+  201 |     }
+  202 | 
+  203 |     // Check for acronyms in query
+  204 |     const acronymMatches = this.findAcronymMatches(query, entry);
+  205 |     if (acronymMatches.length > 0) {
+  206 |       maxScore = Math.max(maxScore, 1.0);
+  207 |       matchedTerms.push(...acronymMatches);
+  208 |     }
+  209 | 
+  210 |     if (maxScore >= 1.0) {
+  211 |       return { score: 1.0, matchType: 'exact', matchedTerms };
+  212 |     }
+  213 | 
+  214 |     // Tier 2: TF-IDF / Cosine Similarity
+  215 |     const tfidfScore = this.calculateTFIDFSimilarity(query, entry);
+  216 |     if (tfidfScore > maxScore) {
+  217 |       maxScore = tfidfScore;
+  218 |       bestMatchType = 'tfidf';
+  219 |       // Note: matched terms would need more detailed tracking
+  220 |     }
+  221 | 
+  222 |     // Tier 3: Keyword overlap
+  223 |     const keywordScore = this.calculateKeywordOverlap(query, entry);
+  224 |     if (keywordScore > maxScore) {
+  225 |       maxScore = keywordScore;
+  226 |       bestMatchType = 'keyword';
+  227 |     }
+  228 | 
+  229 |     // Tier 4: Levenshtein distance for typo tolerance
+  230 |     const levenshteinScore = this.calculateLevenshteinSimilarity(query, entry);
+  231 |     if (levenshteinScore > maxScore) {
+  232 |       maxScore = levenshteinScore;
+  233 |       bestMatchType = 'levenshtein';
+  234 |     }
+  235 | 
+  236 |     // Weighted combination
+  237 |     let finalScore = 0;
+  238 |     matchedTerms.length = 0;
+  239 | 
+  240 |     // Exact match bonus
+  241 |     if (maxScore >= 0.95) {
+  242 |       finalScore = 1.0;
+  243 |     } else {
+  244 |       // Weighted combination
+  245 |       finalScore = Math.max(
+  246 |         maxScore * 0.4 + 0.3, // Base
+  247 |         this.calculateTFIDFSimilarity(query, entry) * this.config.tfidfWeight +
+  248 |         this.calculateKeywordOverlap(query, entry) * this.config.keywordWeight +
+  249 |         this.calculateLevenshteinSimilarity(query, entry) * this.config.levenshteinWeight
+  250 |       );
+  251 |     }
+  252 | 
+  253 |     // Boost for exact keyword matches
+  254 |     const exactKeywordMatches = this.findExactKeywordMatches(query, entry);
+  255 |     if (exactKeywordMatches.length > 0) {
+  256 |       finalScore = Math.min(1.0, finalScore + exactKeywordMatches.length * 0.1);
+  257 |       matchedTerms.push(...exactKeywordMatches);
+  258 |     }
+  259 | 
+  260 |     return { score: Math.min(1.0, finalScore), matchType: 'combined', matchedTerms };
+  261 |   }
+  262 | 
+  263 |   private calculateTFIDFSimilarity(query: string, entry: any): number {
+  264 |     const queryTokens = this.tokenize(query);
+  265 |     if (queryTokens.length === 0) return 0;
+  266 | 
+  267 |     const entryText = `${entry.question} ${entry.answer} ${entry.keywords?.join(' ') || ''}`.toLowerCase();
+  268 |     const entryTokens = this.tokenize(entryText);
+  269 | 
+  270 |     if (entryTokens.length === 0) return 0;
+  271 | 
+  272 |     let score = 0;
+  273 |     let maxPossible = 0;
+  274 | 
+  275 |     for (const token of queryTokens) {
+  276 |       const tf = entryText.split(token.toLowerCase()).length - 1;
+  277 |       if (tf > 0) {
+  278 |         const idf = Math.log(this.totalDocuments / (this.documentFrequencies.get(token) || 1));
+  279 |         score += tf * idf;
+  280 |       }
+  281 |       maxPossible += Math.log(this.totalDocuments);
+  282 |     }
+  283 | 
+  284 |     return maxPossible > 0 ? score / maxPossible : 0;
+  285 |   }
+  286 | 
+  287 |   private calculateKeywordOverlap(query: string, entry: any): number {
+  288 |     const queryTokens = new Set(this.tokenize(query));
+  289 |     const entryText = `${entry.question} ${entry.answer} ${entry.keywords?.join(' ') || ''}`.toLowerCase();
+  290 |     const entryTokens = new Set(this.tokenize(entryText));
+  291 | 
+  292 |     if (queryTokens.size === 0 || entryTokens.size === 0) return 0;
+  293 | 
+  294 |     let intersection = 0;
+  295 |     for (const token of queryTokens) {
+  296 |       if (entryTokens.has(token)) intersection++;
+  297 |     }
+  298 | 
+  299 |     return intersection / Math.max(queryTokens.size, 1);
+  300 |   }
+  301 | private levenshteinDistance(a: string, b: string): number {
+  302 |   const an = a ? a.length : 0;
+  303 |   const bn = b ? b.length : 0;
+  304 |   if (an === 0) return bn;
+  305 |   if (bn === 0) return an;
+  306 |   const matrix = Array.from({ length: bn + 1 }, () => new Array(an + 1).fill(0));
+  307 |   for (let i = 0; i <= an; ++i) matrix[0][i] = i;
+  308 |   for (let i = 0; i <= bn; ++i) matrix[i][0] = i;
+  309 |   for (let i = 1; i <= bn; ++i) {
+  310 |     for (let j = 1; j <= an; ++j) {
+  311 |       if (b.charAt(i - 1) === a.charAt(j - 1)) {
+  312 |         matrix[i][j] = matrix[i - 1][j - 1];
+  313 |       } else {
+  314 |         matrix[i][j] = Math.min(
+  315 |           matrix[i - 1][j - 1] + 1,
+  316 |           Math.min(matrix[i][j - 1] + 1, matrix[i - 1][j] + 1)
+  317 |         );
+  318 |       }
+  319 |     }
+  320 |   }
+  321 |   return matrix[bn][an];
+  322 | }
+  323 |   private calculateLevenshteinSimilarity(query: string, entry: any): number {
+  324 |     const queryLower = query.toLowerCase();
+  325 |     let bestScore = 0;
+  326 | 
+  327 |     // Check against question
+  328 |     const questionDist = this.levenshteinDistance(queryLower, entry.question.toLowerCase());
+  329 |     const maxLen = Math.max(queryLower.length, entry.question.length);
+  330 |     if (maxLen > 0) {
+  331 |       bestScore = Math.max(bestScore, 1 - questionDist / maxLen);
+  332 |     }
+  333 | 
+  334 |     // Check against keywords
+  335 |     for (const keyword of entry.keywords || []) {
+  336 |       const dist = this.levenshteinDistance(queryLower, keyword.toLowerCase());
+  337 |       const maxLen = Math.max(queryLower.length, keyword.length);
+  338 |       if (maxLen > 0) {
+  339 |         bestScore = Math.max(bestScore, 1 - dist / maxLen);
+  340 |       }
+  341 |     }
+  342 | 
+  343 |     return bestScore > 0.7 ? bestScore * 0.5 : 0; // Downweight levenshtein
+  344 |   }
+  345 | 
+  346 |   private findAcronymMatches(query: string, entry: any): string[] {
+  347 |     const matches: string[] = [];
+  348 |     const queryUpper = query.toUpperCase();
+  349 | 
+  350 |     // Check if query contains known acronyms from entry
+  351 |     const acronyms = this.extractAcronyms(entry.question + ' ' + entry.answer);
+  352 |     for (const acronym of acronyms) {
+  353 |       if (queryUpper.includes(acronym.toUpperCase())) {
+  354 |         matches.push(acronym);
+  355 |       }
+  356 |     }
+  357 | 
+  358 |     // Check if query itself is an acronym
+  359 |     if (query.length <= 10 && /^[A-Z0-9]+$/.test(query.toUpperCase())) {
+  360 |       if (entry.question.toUpperCase().includes(queryUpper) ||
+  361 |           entry.answer.toUpperCase().includes(queryUpper)) {
+  362 |         matches.push(query.toUpperCase());
+  363 |       }
+  364 |     }
+  365 | 
+  366 |     return matches;
+  367 |   }
+  368 | 
+  369 |   private findExactKeywordMatches(query: string, entry: any): string[] {
+  370 |     const matches: string[] = [];
+  371 |     const queryLower = query.toLowerCase();
+  372 | 
+  373 |     for (const keyword of entry.keywords || []) {
+  374 |       if (queryLower.includes(keyword.toLowerCase())) {
+  375 |         matches.push(keyword);
+  376 |       }
+  377 |     }
+  378 | 
+  379 |     return matches;
+  380 |   }
+  381 | 
+  382 |   private extractAcronyms(text: string): string[] {
+  383 |     const acronymRegex = /\b[A-Z]{2,}\b/g;
+  384 |     const matches = text.match(acronymRegex) || [];
+  385 |     return [...new Set(matches)];
+  386 |   }
+  387 | 
+  388 |   private tokenize(text: string): string[] {
+  389 |     return text
+  390 |       .toLowerCase()
+  391 |       .replace(/[^\w\s]/g, ' ')
+  392 |       .split(/\s+/)
+  393 |       .filter(token => token.length > 1 && !this.config.stopWords.has(token));
+  394 |   }
+  395 | 
+  396 |   private getNGrams(tokens: string[], n: number): string[] {
+  397 |     const ngrams: string[] = [];
+  398 |     for (let i = 0; i <= tokens.length - n; i++) {
+  399 |       ngrams.push(tokens.slice(i, i + n).join(' '));
+  400 |     }
+  401 |     return ngrams;
+  402 |   }
+  403 | 
+  404 |   private generateCacheKey(query: string): string {
+  405 |     const crypto = require('crypto');
+  406 |     return crypto.createHash('md5').update(query.toLowerCase().trim()).digest('hex');
+  407 |   }
+  408 | 
+  409 |   private getCache(key: string): any | null {
+  410 |     const entry = this.cache.get(key);
+  411 |     if (!entry) return null;
+  412 | 
+  413 |     if (Date.now() - entry.timestamp > this.config.cacheTTL) {
+  414 |       this.cache.delete(key);
+  415 |       const idx = this.lruKeys.indexOf(key);
+  416 |       if (idx > -1) this.lruKeys.splice(idx, 1);
+  417 |       return null;
+  418 |     }
+  419 | 
+  420 |     return entry.results;
+  421 |   }
+  422 | 
+  423 |   private setCache(query: string, result: any): void {
+  424 |     if (this.cache.size >= this.config.maxCacheSize) {
+  425 |       const oldestKey = this.lruKeys.shift();
+  426 |       if (oldestKey) this.cache.delete(oldestKey);
+  427 |     }
+  428 | 
+  429 |     const key = this.generateCacheKey(query);
+  430 |     this.cache.set(key, {
+  431 |       queryHash: key,
+  432 |       results: result.results,
+  433 |       confidence: result.confidence,
+  434 |       timestamp: Date.now(),
+  435 |     });
+  436 |     this.lruKeys.push(key);
+  437 |   }
+  438 | 
+  439 |   clearCache(): void {
+  440 |     this.cache.clear();
+  441 |     this.lruKeys = [];
+  442 |   }
+  443 | 
+  444 |   getCacheStats() {
+  445 |     return {
+  446 |       size: this.cache.size,
+  447 |       maxSize: this.config.maxCacheSize,
+  448 |       keys: this.lruKeys.length,
+  449 |     };
+  450 |   }
+  451 | }
+  452 | 
+  453 | export function createNLPMatcher(config?: any): NLPMatcher {
+  454 |   return new NLPMatcher(config);
+  455 | }
+

@@ -1,0 +1,1744 @@
+===== FILE: src/components/UpdateModal.tsx | total lines: 375 =====
+    1 | import React from 'react';
+    2 | import { motion, AnimatePresence } from 'framer-motion';
+    3 | 
+    4 | interface ReleaseNoteSection {
+    5 |     title: string;
+    6 |     items: string[];
+    7 | }
+    8 | 
+    9 | interface ParsedReleaseNotes {
+   10 |     version: string;
+   11 |     summary: string;
+   12 |     sections: ReleaseNoteSection[];
+   13 |     fullBody?: string;
+   14 |     url?: string;
+   15 | }
+   16 | 
+   17 | interface UpdateModalProps {
+   18 |     isOpen: boolean;
+   19 |     updateInfo: any;
+   20 |     parsedNotes: ParsedReleaseNotes | null;
+   21 |     onDismiss: () => void;
+   22 |     onInstall: () => void;
+   23 |     downloadProgress: number;
+   24 |     status: 'idle' | 'downloading' | 'ready' | 'error' | 'instructions';
+   25 |     errorMessage?: string | null;
+   26 |     instructionsArch?: 'arm64' | 'x64' | null;
+   27 | }
+   28 | 
+   29 | const CopyBlock = ({ command }: { command: string }) => {
+   30 |     const [copied, setCopied] = React.useState(false);
+   31 |     const handleCopy = () => {
+   32 |         navigator.clipboard.writeText(command);
+   33 |         setCopied(true);
+   34 |         setTimeout(() => setCopied(false), 2000);
+   35 |     };
+   36 |     return (
+   37 |         <div className="flex items-center justify-between bg-black/20 rounded-lg pl-3 pr-1.5 py-1.5 border border-white/[0.03] group hover:border-white/10 transition-colors mt-1.5 mb-2.5 w-full">
+   38 |             <code className="text-[10px] font-mono text-blue-400 truncate mr-2 select-all overflow-hidden whitespace-nowrap">
+   39 |                 {command}
+   40 |             </code>
+   41 |             <button
+   42 |                 onClick={handleCopy}
+   43 |                 className="h-6 px-2.5 rounded-md bg-white/5 hover:bg-white/10 active:bg-white/15 flex items-center justify-center transition-colors border border-white/5 flex-shrink-0"
+   44 |                 title="Copy to clipboard"
+   45 |             >
+   46 |                 {copied ? (
+   47 |                     <span className="text-[10px] font-semibold text-green-400">Copied</span>
+   48 |                 ) : (
+   49 |                     <span className="text-[10px] font-medium text-white/50 group-hover:text-white/80">Copy</span>
+   50 |                 )}
+   51 |             </button>
+   52 |         </div>
+   53 |     );
+   54 | };
+   55 | 
+   56 | const UpdateModal: React.FC<UpdateModalProps> = ({
+   57 |     isOpen,
+   58 |     updateInfo,
+   59 |     parsedNotes,
+   60 |     onDismiss,
+   61 |     onInstall,
+   62 |     downloadProgress,
+   63 |     status,
+   64 |     errorMessage,
+   65 |     instructionsArch
+   66 | }) => {
+   67 |     // Helper to format version string
+   68 |     const formatVersion = (v: string) => {
+   69 |         if (!v) return 'Unknown';
+   70 |         if (v === 'latest') return 'Latest';
+   71 |         if (v === 'vlatest') return 'Latest';
+   72 |         return v.startsWith('v') ? v : `v${v}`;
+   73 |     };
+   74 | 
+   75 |     const displayVersion = formatVersion(updateInfo?.version);
+   76 | 
+   77 |     const showFallback = !parsedNotes || (!parsedNotes.summary && (!parsedNotes.sections || parsedNotes.sections.length === 0));
+   78 | 
+   79 |     const [copied, setCopied] = React.useState(false);
+   80 | 
+   81 |     // Auto-switch to progress view if status changes to downloading AND it was user-initiated
+   82 |     const handleUpdateClick = () => {
+   83 |         onInstall();
+   84 |     };
+   85 | 
+   86 |     const handleCopyCommand = () => {
+   87 |         navigator.clipboard.writeText('xattr -cr /Applications/Natively.app');
+   88 |         setCopied(true);
+   89 |         setTimeout(() => setCopied(false), 2000);
+   90 |     };
+   91 | 
+   92 |     // Auto-scroll logic
+   93 |     const scrollContainerRef = React.useRef<HTMLDivElement>(null);
+   94 |     const isUserInteractionRef = React.useRef(false);
+   95 |     const animationFrameRef = React.useRef<number>(null!);
+   96 | 
+   97 |     React.useEffect(() => {
+   98 |         // Only run if not downloading/error and we have notes
+   99 |         if (status === 'downloading' || status === 'error' || showFallback || !isOpen) return;
+  100 | 
+  101 |         const scroll = () => {
+  102 |             if (isUserInteractionRef.current || !scrollContainerRef.current) return;
+  103 | 
+  104 |             const el = scrollContainerRef.current;
+  105 |             // Smooth scroll speed
+  106 |             el.scrollTop += 0.5;
+  107 | 
+  108 |             // Check if reached bottom (with small buffer)
+  109 |             if (el.scrollTop + el.clientHeight >= el.scrollHeight - 1) {
+  110 |                 el.scrollTop = 0; // Cycle to top
+  111 |             }
+  112 | 
+  113 |             animationFrameRef.current = requestAnimationFrame(scroll);
+  114 |         };
+  115 | 
+  116 |         // Start scrolling after a small delay to let render finish
+  117 |         const timeoutId = setTimeout(() => {
+  118 |             animationFrameRef.current = requestAnimationFrame(scroll);
+  119 |         }, 1000);
+  120 | 
+  121 |         return () => {
+  122 |             clearTimeout(timeoutId);
+  123 |             if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
+  124 |         };
+  125 |     }, [status, showFallback, isOpen]);
+  126 | 
+  127 |     const handleUserScrollInteraction = () => {
+  128 |         isUserInteractionRef.current = true;
+  129 |         if (animationFrameRef.current) cancelAnimationFrame(animationFrameRef.current);
+  130 |     };
+  131 | 
+  132 |     return (
+  133 |         <AnimatePresence>
+  134 |             {isOpen && (
+  135 |                 <div className="fixed inset-0 z-[9999] flex items-center justify-center font-sans antialiased">
+  136 |                     {/* Backdrop */}
+  137 |                     <motion.div
+  138 |                         initial={{ opacity: 0 }}
+  139 |                         animate={{ opacity: 1 }}
+  140 |                         exit={{ opacity: 0 }}
+  141 |                         transition={{ duration: 0.3 }}
+  142 |                         className="absolute inset-0 bg-black/40 backdrop-blur-sm"
+  143 |                         onClick={onDismiss}
+  144 |                     />
+  145 | 
+  146 |                     {/* Modal - Apple Style: Premium, Deep Shadow, Subtle Border */}
+  147 |                     <motion.div
+  148 |                         initial={{ opacity: 0, scale: 0.96, y: 8 }}
+  149 |                         animate={{ opacity: 1, scale: 1, y: 0 }}
+  150 |                         exit={{ opacity: 0, scale: 0.96, y: 8 }}
+  151 |                         transition={{
+  152 |                             type: "spring",
+  153 |                             stiffness: 350,
+  154 |                             damping: 30
+  155 |                         }}
+  156 |                         className="relative w-[510px] h-[380px] bg-[#1E1E1E]/90 backdrop-blur-2xl rounded-xl shadow-[0_50px_100px_-20px_rgba(0,0,0,0.5)] border border-white/[0.08] overflow-hidden flex flex-col"
+  157 |                     >
+  158 |                         {/* Content Container */}
+  159 |                         {status === 'error' ? (
+  160 |                             <div className="p-8 flex flex-col items-center justify-center h-full text-center">
+  161 |                                 <div className="space-y-2 mb-6">
+  162 |                                     <h2 className="text-[17px] font-semibold text-white tracking-tight">
+  163 |                                         Update Failed
+  164 |                                     </h2>
+  165 |                                     {errorMessage && (
+  166 |                                         <p className="text-[13px] text-red-400 font-medium">
+  167 |                                             {errorMessage}
+  168 |                                         </p>
+  169 |                                     )}
+  170 |                                     <p className="text-[13px] text-white/40">
+  171 |                                         Check your internet connection or download the update manually from GitHub.
+  172 |                                     </p>
+  173 |                                 </div>
+  174 |                                 <button
+  175 |                                     onClick={onDismiss}
+  176 |                                     className="px-5 py-[6px] bg-white/10 hover:bg-white/20 text-white text-[13px] font-medium rounded-lg transition-colors"
+  177 |                                 >
+  178 |                                     Close
+  179 |                                 </button>
+  180 |                             </div>
+  181 |                         ) : status === 'instructions' ? (
+  182 |                             <div className="p-8 flex flex-col h-full relative text-left w-full max-w-full">
+  183 |                                 <div className="space-y-1.5 mb-5 text-center mt-2">
+  184 |                                     <h2 className="text-[17px] font-semibold text-white tracking-tight">
+  185 |                                         Manual Update Required
+  186 |                                     </h2>
+  187 |                                     <p className="text-[13px] text-white/40 font-medium leading-relaxed">
+  188 |                                         The download has started in your browser. Follow these steps to install the update:
+  189 |                                     </p>
+  190 |                                 </div>
+  191 |                                 <div className="flex-1 overflow-y-auto custom-scrollbar pr-2 mb-4 space-y-2 w-full">
+  192 |                                     <div className="space-y-1 w-full">
+  193 |                                         <p className="text-[12px] font-medium text-white/80">1. Clear quarantine on the downloaded file:</p>
+  194 |                                         <CopyBlock command={`xattr -cr ~/Downloads/Natively-${displayVersion.replace('v', '')}-${instructionsArch || 'arm64'}.dmg`} />
+  195 |                                     </div>
+  196 |                                     <div className="space-y-1 mt-1 pl-0.5">
+  197 |                                         <p className="text-[12px] font-medium text-white/80">2. Open the file and install Natively.</p>
+  198 |                                     </div>
+  199 |                                     <div className="space-y-1 mt-3 w-full">
+  200 |                                         <p className="text-[12px] font-medium text-white/80">3. Clear quarantine on the installed app:</p>
+  201 |                                         <CopyBlock command="xattr -cr /Applications/Natively.app" />
+  202 |                                     </div>
+  203 |                                 </div>
+  204 |                                 <div className="flex items-center justify-center mt-auto w-full">
+  205 |                                     <button
+  206 |                                         onClick={onDismiss}
+  207 |                                         className="px-6 py-[6px] bg-white/10 hover:bg-white/20 text-white text-[13px] font-medium rounded-lg transition-colors w-[200px]"
+  208 |                                     >
+  209 |                                         Done
+  210 |                                     </button>
+  211 |                                 </div>
+  212 |                             </div>
+  213 |                         ) : status === 'downloading' ? (
+  214 |                             <div className="p-8 flex flex-col items-center justify-center h-full text-center relative">
+  215 | 
+  216 |                                 {/* 1. Header Text */}
+  217 |                                 <div className="space-y-1.5 mb-8">
+  218 |                                     <h2 className="text-[17px] font-semibold text-white tracking-tight">
+  219 |                                         Downloading Update...
+  220 |                                     </h2>
+  221 |                                     <p className="text-[13px] text-white/40 font-medium">
+  222 |                                         {downloadProgress < 100 ? 'Please wait while we prepare the update.' : 'Finalizing package...'}
+  223 |                                     </p>
+  224 |                                 </div>
+  225 | 
+  226 |                                 {/* 2. Premium Troubleshooting Card */}
+  227 |                                 <div
+  228 |                                     tabIndex={-1}
+  229 |                                     className="w-full max-w-[360px] bg-white/[0.03] rounded-xl border border-white/[0.06] p-3.5 flex flex-col gap-2.5 text-left mb-8 outline-none focus:outline-none focus:ring-0"
+  230 |                                 >
+  231 |                                     <div className="flex items-start gap-2.5">
+  232 |                                         <div className="w-5 h-5 rounded-full bg-amber-500/10 flex items-center justify-center flex-shrink-0 mt-0.5">
+  233 |                                             <span className="text-[10px] text-amber-500">!</span>
+  234 |                                         </div>
+  235 |                                         <div className="space-y-0.5">
+  236 |                                             <p className="text-[12px] font-medium text-white/80 leading-tight">
+  237 |                                                 If macOS says "App is damaged"
+  238 |                                             </p>
+  239 |                                             <p className="text-[11px] text-white/40 leading-snug">
+  240 |                                                 Move app to Applications folder, then run:
+  241 |                                             </p>
+  242 |                                         </div>
+  243 |                                     </div>
+  244 | 
+  245 |                                     {/* Code Block with Copy */}
+  246 |                                     <div className="flex items-center justify-between bg-black/20 rounded-lg pl-3 pr-1.5 py-1.5 border border-white/[0.03] group hover:border-white/10 transition-colors">
+  247 |                                         <code className="text-[10px] font-mono text-blue-400 truncate mr-2 select-all">
+  248 |                                             xattr -cr /Applications/Natively.app
+  249 |                                         </code>
+  250 |                                         <button
+  251 |                                             onClick={handleCopyCommand}
+  252 |                                             className="h-6 px-2.5 rounded-md bg-white/5 hover:bg-white/10 active:bg-white/15 flex items-center justify-center transition-colors border border-white/5"
+  253 |                                             title="Copy to clipboard"
+  254 |                                         >
+  255 |                                             {copied ? (
+  256 |                                                 <span className="text-[10px] font-semibold text-green-400">Copied</span>
+  257 |                                             ) : (
+  258 |                                                 <span className="text-[10px] font-medium text-white/50 group-hover:text-white/80">Copy</span>
+  259 |                                             )}
+  260 |                                         </button>
+  261 |                                     </div>
+  262 |                                 </div>
+  263 | 
+  264 |                                 {/* 3. Progress Bar */}
+  265 |                                 <div className="w-full max-w-[260px] space-y-2.5 mb-2">
+  266 |                                     <div className="h-[5px] w-full bg-white/10 rounded-full overflow-hidden">
+  267 |                                         <motion.div
+  268 |                                             initial={{ width: 0 }}
+  269 |                                             animate={{ width: `${downloadProgress}%` }}
+  270 |                                             transition={{ ease: "linear", duration: 0.2 }}
+  271 |                                             className="h-full bg-[#007AFF] rounded-full shadow-[0_0_10px_rgba(0,122,255,0.5)]"
+  272 |                                         />
+  273 |                                     </div>
+  274 |                                     <p className="text-[11px] font-medium text-white/30 tabular-nums">
+  275 |                                         {Math.round(downloadProgress)}% Complete
+  276 |                                     </p>
+  277 |                                 </div>
+  278 | 
+  279 |                                 <button
+  280 |                                     onClick={onDismiss}
+  281 |                                     className="text-[13px] font-medium text-white/30 hover:text-white/60 transition-colors mt-auto mb-1"
+  282 |                                 >
+  283 |                                     Hide
+  284 |                                 </button>
+  285 |                             </div>
+  286 |                         ) : (
+  287 |                             <div className="p-7 pb-4 flex flex-col gap-2 h-full min-h-0">
+  288 |                                 {/* Header Group */}
+  289 |                                 <div className="flex flex-col gap-0.5 text-center relative flex-shrink-0 pt-1">
+  290 |                                     <h2 className="text-[19px] font-semibold text-white tracking-tight">
+  291 |                                         Update Available
+  292 |                                     </h2>
+  293 |                                     <p className="text-[13px] text-white/50 font-medium tracking-wide">
+  294 |                                         Version {displayVersion} is ready to install.
+  295 |                                     </p>
+  296 |                                 </div>
+  297 | 
+  298 |                                 {/* Minimal List - Scrollable area */}
+  299 |                                 <div
+  300 |                                     ref={scrollContainerRef}
+  301 |                                     onWheel={handleUserScrollInteraction}
+  302 |                                     onTouchMove={handleUserScrollInteraction}
+  303 |                                     onMouseDown={handleUserScrollInteraction}
+  304 |                                     className="py-2 flex-1 overflow-y-auto custom-scrollbar min-h-[120px] pr-2 -mr-2"
+  305 |                                 >
+  306 |                                     {showFallback ? (
+  307 |                                         <p className="text-[13px] text-white/60 text-center leading-relaxed mt-8">
+  308 |                                             Includes performance improvements and bug fixes.
+  309 |                                         </p>
+  310 |                                     ) : (
+  311 |                                         <div className="space-y-5 px-1">
+  312 |                                             {parsedNotes?.sections?.map((section, idx) => {
+  313 |                                                 if (section.items.length === 0) return null;
+  314 |                                                 if (section.title === 'Summary') return null;
+  315 | 
+  316 |                                                 return (
+  317 |                                                     <div key={idx} className="space-y-2.5">
+  318 |                                                         {/* Section Header: Refined, Medium Weight */}
+  319 |                                                         <h3 className="text-[13px] font-medium text-white/90 pl-1">
+  320 |                                                             {section.title}
+  321 |                                                         </h3>
+  322 |                                                         <ul className="space-y-2">
+  323 |                                                             {section.items.map((item, i) => (
+  324 |                                                                 <li key={i} className="text-[13px] text-white/70 leading-[1.5] flex items-start gap-3 pl-1">
+  325 |                                                                     <span className="text-white/30 mt-[6px] text-[10px] transform scale-75 flex-shrink-0">
+  326 |                                                                         —
+  327 |                                                                     </span>
+  328 |                                                                     <span>{item}</span>
+  329 |                                                                 </li>
+  330 |                                                             ))}
+  331 |                                                         </ul>
+  332 |                                                     </div>
+  333 |                                                 );
+  334 |                                             })}
+  335 |                                         </div>
+  336 |                                     )}
+  337 |                                 </div>
+  338 | 
+  339 |                                 {/* Footer Actions */}
+  340 |                                 <div className="flex items-center justify-between flex-shrink-0">
+  341 |                                     {/* Secondary Action - Left Aligned, Plain Text */}
+  342 |                                     <button
+  343 |                                         onClick={onDismiss}
+  344 |                                         className="text-[13px] font-medium text-white/40 hover:text-white/70 transition-colors"
+  345 |                                     >
+  346 |                                         Not Now
+  347 |                                     </button>
+  348 | 
+  349 |                                     {/* Primary Action - Right Aligned, System Blue */}
+  350 |                                     {status === 'ready' ? (
+  351 |                                         <button
+  352 |                                             onClick={() => window.electronAPI.restartAndInstall()}
+  353 |                                             className="px-5 py-[6px] bg-[#007AFF] hover:bg-[#0062CC] text-white text-[13px] font-medium rounded-lg shadow-sm transition-colors"
+  354 |                                         >
+  355 |                                             Restart & Install
+  356 |                                         </button>
+  357 |                                     ) : (
+  358 |                                         <button
+  359 |                                             onClick={handleUpdateClick}
+  360 |                                             className="px-5 py-[6px] bg-[#007AFF] hover:bg-[#0062CC] text-white text-[13px] font-medium rounded-lg shadow-sm transition-colors"
+  361 |                                         >
+  362 |                                             Update Now
+  363 |                                         </button>
+  364 |                                     )}
+  365 |                                 </div>
+  366 |                             </div>
+  367 |                         )}
+  368 |                     </motion.div>
+  369 |                 </div>
+  370 |             )}
+  371 |         </AnimatePresence>
+  372 |     );
+  373 | };
+  374 | 
+  375 | export default UpdateModal;
+
+===== FILE: src/components/WindowControls.tsx | total lines: 77 =====
+    1 | import React, { useState, useEffect } from 'react';
+    2 | import { Minus, X } from 'lucide-react';
+    3 | import { isMac } from '../utils/platformUtils';
+    4 | 
+    5 | /**
+    6 |  * WindowControls — Custom minimize / maximize / close buttons.
+    7 |  * Returns null immediately on macOS (native traffic lights are used there).
+    8 |  * The null-return is at the TOP, before any hooks, satisfying React's rules.
+    9 |  */
+   10 | const WindowControls: React.FC = () => {
+   11 |   // Return null early if on macOS — BEFORE any hooks would be called.
+   12 |   // NOTE: isMac is a module-level constant evaluated once at module load, so it
+   13 |   // is safe to use as an early-return guard (same value every render, no hook).
+   14 |   if (isMac) return null;
+   15 | 
+   16 |   // Hooks — only reachable on Windows / Linux
+   17 |   const [isMaximized, setIsMaximized] = useState(false);
+   18 | 
+   19 |   useEffect(() => {
+   20 |     let active = true;
+   21 | 
+   22 |     // Query initial maximized state (e.g. app reopened while maximized)
+   23 |     window.electronAPI?.windowIsMaximized().then((maximized: boolean) => {
+   24 |       if (active) setIsMaximized(maximized);
+   25 |     }).catch(() => {});
+   26 | 
+   27 |     const unsubscribe = window.electronAPI?.onWindowMaximizedChanged((maximized: boolean) => {
+   28 |       setIsMaximized(maximized);
+   29 |     });
+   30 | 
+   31 |     return () => {
+   32 |       active = false;
+   33 |       unsubscribe?.();
+   34 |     };
+   35 |   }, []);
+   36 | 
+   37 |   const handleMinimize = () => window.electronAPI?.windowMinimize();
+   38 |   const handleMaximize = () => window.electronAPI?.windowMaximize();
+   39 |   const handleClose = () => window.electronAPI?.windowClose();
+   40 | 
+   41 |   return (
+   42 |     <div className="flex h-[40px]">
+   43 |       <button
+   44 |         onClick={handleMinimize}
+   45 |         className="flex items-center justify-center w-[46px] h-full border-0 bg-transparent text-text-secondary hover:text-text-primary hover:bg-white/10 transition-colors duration-100"
+   46 |         title="Minimize"
+   47 |       >
+   48 |         <Minus size={16} strokeWidth={1.5} />
+   49 |       </button>
+   50 |       <button
+   51 |         onClick={handleMaximize}
+   52 |         className="flex items-center justify-center w-[46px] h-full border-0 bg-transparent text-text-secondary hover:text-text-primary hover:bg-white/10 transition-colors duration-100"
+   53 |         title={isMaximized ? 'Restore' : 'Maximize'}
+   54 |       >
+   55 |         {isMaximized ? (
+   56 |           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+   57 |             <rect x="5" y="3" width="8" height="8" rx="0.5" />
+   58 |             <path d="M3 5V11C3 11.5523 3.44772 12 4 12H10" />
+   59 |           </svg>
+   60 |         ) : (
+   61 |           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5">
+   62 |             <rect x="3.5" y="3.5" width="9" height="9" rx="0.5" />
+   63 |           </svg>
+   64 |         )}
+   65 |       </button>
+   66 |       <button
+   67 |         onClick={handleClose}
+   68 |         className="flex items-center justify-center w-[46px] h-full border-0 bg-transparent text-text-secondary hover:text-white hover:bg-red-500 transition-colors duration-100"
+   69 |         title="Close"
+   70 |       >
+   71 |         <X size={16} strokeWidth={1.5} />
+   72 |       </button>
+   73 |     </div>
+   74 |   );
+   75 | };
+   76 | 
+   77 | export default WindowControls;
+
+===== FILE: src/components/Queue/QueueCommands.tsx | total lines: 347 =====
+    1 | import React, { useState, useEffect, useRef } from "react"
+    2 | import { IoLogOutOutline } from "react-icons/io5"
+    3 | import { Dialog, DialogContent, DialogClose } from "../ui/dialog"
+    4 | 
+    5 | interface QueueCommandsProps {
+    6 |   onTooltipVisibilityChange: (visible: boolean, height: number) => void
+    7 |   screenshots: Array<{ path: string; preview: string }>
+    8 |   onChatToggle: () => void
+    9 |   onSettingsToggle: () => void
+   10 |   onCodeHint?: () => void
+   11 |   onBrainstorm?: () => void
+   12 | }
+   13 | 
+   14 | interface Transcript {
+   15 |   speaker: string
+   16 |   text: string
+   17 |   final: boolean
+   18 | }
+   19 | 
+   20 | const QueueCommands: React.FC<QueueCommandsProps> = ({
+   21 |   onTooltipVisibilityChange,
+   22 |   screenshots,
+   23 |   onChatToggle,
+   24 |   onSettingsToggle,
+   25 |   onCodeHint,
+   26 |   onBrainstorm
+   27 | }) => {
+   28 |   const [isTooltipVisible, setIsTooltipVisible] = useState(false)
+   29 |   const tooltipRef = useRef<HTMLDivElement>(null)
+   30 |   const [isRecording, setIsRecording] = useState(false)
+   31 |   const [mediaRecorder, setMediaRecorder] = useState<MediaRecorder | null>(null)
+   32 |   const [audioResult, setAudioResult] = useState<string | null>(null)
+   33 |   const chunks = useRef<Blob[]>([])
+   34 | 
+   35 |   // Native audio service state
+   36 |   const [isNativeAudioConnected, setIsNativeAudioConnected] = useState(false)
+   37 |   const [transcripts, setTranscripts] = useState<Transcript[]>([])
+   38 |   const [latestSuggestion, setLatestSuggestion] = useState<string | null>(null)
+   39 |   const [isSuggestionLoading, setIsSuggestionLoading] = useState(false)
+   40 | 
+   41 |   // Subscribe to native audio events
+   42 |   useEffect(() => {
+   43 |     const cleanupFns: (() => void)[] = []
+   44 | 
+   45 |     // Check initial status
+   46 |     window.electronAPI.getNativeAudioStatus().then((status) => {
+   47 |       console.log('[QueueCommands] Initial audio status:', status)
+   48 |       setIsNativeAudioConnected(status.connected)
+   49 |       if (status.connected) {
+   50 |         setAudioResult('🎤 Connected to native audio service')
+   51 |       }
+   52 |     }).catch(err => console.error('Failed to get audio status:', err))
+   53 | 
+   54 |     // Connection status
+   55 |     cleanupFns.push(window.electronAPI.onNativeAudioConnected(() => {
+   56 |       console.log('[QueueCommands] Native audio connected')
+   57 |       setIsNativeAudioConnected(true)
+   58 |       setAudioResult('🎤 Connected to native audio service')
+   59 |     }))
+   60 | 
+   61 |     cleanupFns.push(window.electronAPI.onNativeAudioDisconnected(() => {
+   62 |       console.log('[QueueCommands] Native audio disconnected')
+   63 |       setIsNativeAudioConnected(false)
+   64 |       setAudioResult('⚠️ Disconnected from native audio service')
+   65 |     }))
+   66 | 
+   67 |     // Transcript updates
+   68 |     cleanupFns.push(window.electronAPI.onNativeAudioTranscript((transcript) => {
+   69 |       console.log('[QueueCommands] Transcript:', transcript)
+   70 |       setTranscripts(prev => [...prev.slice(-10), transcript]) // Keep last 10
+   71 |       setAudioResult(`[${transcript.speaker}] ${transcript.text}`)
+   72 |     }))
+   73 | 
+   74 |     // Suggestion events
+   75 |     cleanupFns.push(window.electronAPI.onSuggestionProcessingStart(() => {
+   76 |       console.log('[QueueCommands] Generating suggestion...')
+   77 |       setIsSuggestionLoading(true)
+   78 |     }))
+   79 | 
+   80 |     cleanupFns.push(window.electronAPI.onSuggestionGenerated((data) => {
+   81 |       console.log('[QueueCommands] Suggestion received:', data)
+   82 |       setIsSuggestionLoading(false)
+   83 |       setLatestSuggestion(data.suggestion)
+   84 |     }))
+   85 | 
+   86 |     cleanupFns.push(window.electronAPI.onSuggestionError((error) => {
+   87 |       console.error('[QueueCommands] Suggestion error:', error)
+   88 |       setIsSuggestionLoading(false)
+   89 |       setLatestSuggestion(`Error: ${error.error}`)
+   90 |     }))
+   91 | 
+   92 |     return () => cleanupFns.forEach(fn => fn())
+   93 |   }, [])
+   94 | 
+   95 |   useEffect(() => {
+   96 |     let tooltipHeight = 0
+   97 |     if (tooltipRef.current && isTooltipVisible) {
+   98 |       tooltipHeight = tooltipRef.current.offsetHeight + 10
+   99 |     }
+  100 |     onTooltipVisibilityChange(isTooltipVisible, tooltipHeight)
+  101 |   }, [isTooltipVisible])
+  102 | 
+  103 |   const handleMouseEnter = () => {
+  104 |     setIsTooltipVisible(true)
+  105 |   }
+  106 | 
+  107 |   const handleMouseLeave = () => {
+  108 |     setIsTooltipVisible(false)
+  109 |   }
+  110 | 
+  111 |   // Status button shows native audio connection state
+  112 |   const handleRecordClick = async () => {
+  113 |     // Toggle visibility of transcript display
+  114 |     if (audioResult) {
+  115 |       setAudioResult(null)
+  116 |       setLatestSuggestion(null)
+  117 |     } else {
+  118 |       setAudioResult(isNativeAudioConnected
+  119 |         ? '🎤 Listening... speak into your microphone'
+  120 |         : '⚠️ Native audio service not connected')
+  121 |     }
+  122 |   }
+  123 | 
+  124 |   // Remove handleChatSend function
+  125 | 
+  126 |   return (
+  127 |     <div className="w-fit">
+  128 |       <div className="text-xs text-white/90 liquid-glass-bar py-1 px-4 flex items-center justify-center gap-4 header-draggable-area">
+  129 |         {/* Show/Hide */}
+  130 |         <div className="flex items-center gap-2">
+  131 |           <span className="text-[11px] leading-none">Show/Hide</span>
+  132 |           <div className="flex gap-1">
+  133 |             <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  134 |               ⌘
+  135 |             </button>
+  136 |             <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  137 |               B
+  138 |             </button>
+  139 |           </div>
+  140 |         </div>
+  141 | 
+  142 |         {/* Screenshot */}
+  143 |         {/* Removed screenshot button from main bar for seamless screenshot-to-LLM UX */}
+  144 | 
+  145 |         {/* Solve Command */}
+  146 |         {screenshots.length > 0 && (
+  147 |           <div className="flex items-center gap-2">
+  148 |             <span className="text-[11px] leading-none">Solve</span>
+  149 |             <div className="flex gap-1">
+  150 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  151 |                 ⌘
+  152 |               </button>
+  153 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  154 |                 ↵
+  155 |               </button>
+  156 |             </div>
+  157 |           </div>
+  158 |         )}
+  159 | 
+  160 |         {/* Hint Command */}
+  161 |         {screenshots.length > 0 && (
+  162 |           <div className="flex items-center gap-2">
+  163 |             <button
+  164 |               className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-2 py-1 text-[11px] leading-none text-white/70 flex items-center gap-1"
+  165 |               onClick={onCodeHint}
+  166 |               type="button"
+  167 |               title="Get a hint on your partially written code (⌘6)"
+  168 |             >
+  169 |               💡 Hint
+  170 |             </button>
+  171 |             <div className="flex gap-1">
+  172 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  173 |                 ⌘
+  174 |               </button>
+  175 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  176 |                 6
+  177 |               </button>
+  178 |             </div>
+  179 |           </div>
+  180 |         )}
+  181 | 
+  182 |         {/* Brainstorm Command */}
+  183 |         <div className="flex items-center gap-2">
+  184 |           <button
+  185 |             className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-2 py-1 text-[11px] leading-none text-white/70 flex items-center gap-1"
+  186 |             onClick={onBrainstorm}
+  187 |             type="button"
+  188 |             title="Brainstorm 2-3 problem-solving approaches (⌘7)"
+  189 |           >
+  190 |             🧠 Brainstorm
+  191 |           </button>
+  192 |           <div className="flex gap-1">
+  193 |             <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  194 |               ⌘
+  195 |             </button>
+  196 |             <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  197 |               7
+  198 |             </button>
+  199 |           </div>
+  200 |         </div>
+  201 | 
+  202 |         {/* Voice Recording Button */}
+  203 |         <div className="flex items-center gap-2">
+  204 |           <button
+  205 |             className={`bg-white/10 hover:bg-white/20 transition-colors rounded-md px-2 py-1 text-[11px] leading-none text-white/70 flex items-center gap-1 ${isRecording ? 'bg-red-500/70 hover:bg-red-500/90' : ''}`}
+  206 |             onClick={handleRecordClick}
+  207 |             type="button"
+  208 |           >
+  209 |             {isRecording ? (
+  210 |               <span className="animate-pulse">● Stop Recording</span>
+  211 |             ) : (
+  212 |               <span>🎤 Record Voice</span>
+  213 |             )}
+  214 |           </button>
+  215 |         </div>
+  216 | 
+  217 |         {/* Chat Button */}
+  218 |         <div className="flex items-center gap-2">
+  219 |           <button
+  220 |             className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-2 py-1 text-[11px] leading-none text-white/70 flex items-center gap-1"
+  221 |             onClick={onChatToggle}
+  222 |             type="button"
+  223 |           >
+  224 |             💬 Chat
+  225 |           </button>
+  226 |         </div>
+  227 | 
+  228 |         {/* Settings Button */}
+  229 |         <div className="flex items-center gap-2">
+  230 |           <button
+  231 |             className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-2 py-1 text-[11px] leading-none text-white/70 flex items-center gap-1"
+  232 |             onClick={onSettingsToggle}
+  233 |             type="button"
+  234 |           >
+  235 |             ⚙️ Models
+  236 |           </button>
+  237 |         </div>
+  238 | 
+  239 |         {/* Add this button in the main button row, before the separator and sign out */}
+  240 |         {/* Remove the Chat button */}
+  241 | 
+  242 |         {/* Question mark with tooltip */}
+  243 |         <div
+  244 |           className="relative inline-block"
+  245 |           onMouseEnter={handleMouseEnter}
+  246 |           onMouseLeave={handleMouseLeave}
+  247 |         >
+  248 |           <div className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-sm transition-colors flex items-center justify-center cursor-help z-10">
+  249 |             <span className="text-xs text-white/70">?</span>
+  250 |           </div>
+  251 | 
+  252 |           {/* Tooltip Content */}
+  253 |           {isTooltipVisible && (
+  254 |             <div
+  255 |               ref={tooltipRef}
+  256 |               className="absolute top-full right-0 mt-2 w-80"
+  257 |             >
+  258 |               <div className="p-3 text-xs bg-black/80 backdrop-blur-md rounded-lg border border-white/10 text-white/90 shadow-lg">
+  259 |                 <div className="space-y-4">
+  260 |                   <h3 className="font-medium truncate">Keyboard Shortcuts</h3>
+  261 |                   <div className="space-y-3">
+  262 |                     {/* Toggle Command */}
+  263 |                     <div className="space-y-1">
+  264 |                       <div className="flex items-center justify-between">
+  265 |                         <span className="truncate">Toggle Window</span>
+  266 |                         <div className="flex gap-1 flex-shrink-0">
+  267 |                           <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  268 |                             ⌘
+  269 |                           </span>
+  270 |                           <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  271 |                             B
+  272 |                           </span>
+  273 |                         </div>
+  274 |                       </div>
+  275 |                       <p className="text-[10px] leading-relaxed text-white/70 truncate">
+  276 |                         Show or hide this window.
+  277 |                       </p>
+  278 |                     </div>
+  279 |                     {/* Screenshot Command */}
+  280 |                     <div className="space-y-1">
+  281 |                       <div className="flex items-center justify-between">
+  282 |                         <span className="truncate">Take Screenshot</span>
+  283 |                         <div className="flex gap-1 flex-shrink-0">
+  284 |                           <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  285 |                             ⌘
+  286 |                           </span>
+  287 |                           <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  288 |                             H
+  289 |                           </span>
+  290 |                         </div>
+  291 |                       </div>
+  292 |                       <p className="text-[10px] leading-relaxed text-white/70 truncate">
+  293 |                         Take a screenshot of the problem description. The tool
+  294 |                         will extract and analyze the problem. The 5 latest
+  295 |                         screenshots are saved.
+  296 |                       </p>
+  297 |                     </div>
+  298 | 
+  299 |                     {/* Solve Command */}
+  300 |                     <div className="space-y-1">
+  301 |                       <div className="flex items-center justify-between">
+  302 |                         <span className="truncate">Solve Problem</span>
+  303 |                         <div className="flex gap-1 flex-shrink-0">
+  304 |                           <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  305 |                             ⌘
+  306 |                           </span>
+  307 |                           <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  308 |                             ↵
+  309 |                           </span>
+  310 |                         </div>
+  311 |                       </div>
+  312 |                       <p className="text-[10px] leading-relaxed text-white/70 truncate">
+  313 |                         Generate a solution based on the current problem.
+  314 |                       </p>
+  315 |                     </div>
+  316 |                   </div>
+  317 |                 </div>
+  318 |               </div>
+  319 |             </div>
+  320 |           )}
+  321 |         </div>
+  322 | 
+  323 |         {/* Separator */}
+  324 |         <div className="mx-2 h-4 w-px bg-white/20" />
+  325 | 
+  326 |         {/* Sign Out Button - Moved to end */}
+  327 |         <button
+  328 |           className="text-red-500/70 hover:text-red-500/90 transition-colors"
+  329 |           title="Sign Out"
+  330 |           onClick={() => window.electronAPI.quitApp()}
+  331 |         >
+  332 |           <IoLogOutOutline className="w-4 h-4" />
+  333 |         </button>
+  334 |       </div>
+  335 |       {/* Audio Result Display */}
+  336 |       {audioResult && (
+  337 |         <div className="mt-2 p-2 bg-white/10 rounded text-white text-xs max-w-md">
+  338 |           <span className="font-semibold">Audio Result:</span> {audioResult}
+  339 |         </div>
+  340 |       )}
+  341 |       {/* Chat Dialog Overlay */}
+  342 |       {/* Remove the Dialog component */}
+  343 |     </div>
+  344 |   )
+  345 | }
+  346 | 
+  347 | export default QueueCommands
+
+===== FILE: src/components/Queue/ScreenshotItem.tsx | total lines: 65 =====
+    1 | // src/components/ScreenshotItem.tsx
+    2 | import React from "react"
+    3 | import { X } from "lucide-react"
+    4 | 
+    5 | interface Screenshot {
+    6 |   path: string
+    7 |   preview: string
+    8 | }
+    9 | 
+   10 | interface ScreenshotItemProps {
+   11 |   screenshot: Screenshot
+   12 |   onDelete: (index: number) => void
+   13 |   index: number
+   14 |   isLoading: boolean
+   15 | }
+   16 | 
+   17 | const ScreenshotItem: React.FC<ScreenshotItemProps> = ({
+   18 |   screenshot,
+   19 |   onDelete,
+   20 |   index,
+   21 |   isLoading
+   22 | }) => {
+   23 |   const handleDelete = async () => {
+   24 |     await onDelete(index)
+   25 |   }
+   26 | 
+   27 |   return (
+   28 |     <>
+   29 |       <div
+   30 |         className={`border border-white relative ${isLoading ? "" : "group"}`}
+   31 |       >
+   32 |         <div className="w-full h-full relative">
+   33 |           {isLoading && (
+   34 |             <div className="absolute inset-0 bg-black bg-opacity-50 z-10 flex items-center justify-center">
+   35 |               <div className="w-6 h-6 border-2 border-white border-t-transparent rounded-full animate-spin" />
+   36 |             </div>
+   37 |           )}
+   38 |           <img
+   39 |             src={screenshot.preview}
+   40 |             alt="Screenshot"
+   41 |             className={`w-full h-full object-cover transition-transform duration-300 ${
+   42 |               isLoading
+   43 |                 ? "opacity-50"
+   44 |                 : "group-hover:scale-105 group-hover:brightness-75"
+   45 |             }`}
+   46 |           />
+   47 |         </div>
+   48 |         {!isLoading && (
+   49 |           <button
+   50 |             onClick={(e) => {
+   51 |               e.stopPropagation()
+   52 |               handleDelete()
+   53 |             }}
+   54 |             className="absolute top-2 left-2 p-1 rounded-full bg-black bg-opacity-50 text-white opacity-0 group-hover:opacity-100 transition-opacity duration-300"
+   55 |             aria-label="Delete screenshot"
+   56 |           >
+   57 |             <X size={16} />
+   58 |           </button>
+   59 |         )}
+   60 |       </div>
+   61 |     </>
+   62 |   )
+   63 | }
+   64 | 
+   65 | export default ScreenshotItem
+
+===== FILE: src/components/Queue/ScreenshotQueue.tsx | total lines: 40 =====
+    1 | import React from "react"
+    2 | import ScreenshotItem from "./ScreenshotItem"
+    3 | 
+    4 | interface Screenshot {
+    5 |   path: string
+    6 |   preview: string
+    7 | }
+    8 | 
+    9 | interface ScreenshotQueueProps {
+   10 |   isLoading: boolean
+   11 |   screenshots: Screenshot[]
+   12 |   onDeleteScreenshot: (index: number) => void
+   13 | }
+   14 | const ScreenshotQueue: React.FC<ScreenshotQueueProps> = ({
+   15 |   isLoading,
+   16 |   screenshots,
+   17 |   onDeleteScreenshot
+   18 | }) => {
+   19 |   if (screenshots.length === 0) {
+   20 |     return <></>
+   21 |   }
+   22 | 
+   23 |   const displayScreenshots = screenshots.slice(0, 5)
+   24 | 
+   25 |   return (
+   26 |     <div className="grid grid-cols-5 gap-4">
+   27 |       {displayScreenshots.map((screenshot, index) => (
+   28 |         <ScreenshotItem
+   29 |           key={screenshot.path}
+   30 |           isLoading={isLoading}
+   31 |           screenshot={screenshot}
+   32 |           index={index}
+   33 |           onDelete={onDeleteScreenshot}
+   34 |         />
+   35 |       ))}
+   36 |     </div>
+   37 |   )
+   38 | }
+   39 | 
+   40 | export default ScreenshotQueue
+
+===== FILE: src/components/Solutions/SolutionCommands.tsx | total lines: 259 =====
+    1 | import React, { useState, useEffect, useRef } from "react"
+    2 | import { IoLogOutOutline } from "react-icons/io5"
+    3 | 
+    4 | interface SolutionCommandsProps {
+    5 |   extraScreenshots: any[]
+    6 |   onTooltipVisibilityChange?: (visible: boolean, height: number) => void
+    7 |   onCodeHint?: () => void
+    8 |   onBrainstorm?: () => void
+    9 | }
+   10 | 
+   11 | const SolutionCommands: React.FC<SolutionCommandsProps> = ({
+   12 |   extraScreenshots,
+   13 |   onTooltipVisibilityChange,
+   14 |   onCodeHint,
+   15 |   onBrainstorm
+   16 | }) => {
+   17 |   const [isTooltipVisible, setIsTooltipVisible] = useState(false)
+   18 |   const tooltipRef = useRef<HTMLDivElement>(null)
+   19 | 
+   20 |   useEffect(() => {
+   21 |     if (onTooltipVisibilityChange) {
+   22 |       let tooltipHeight = 0
+   23 |       if (tooltipRef.current && isTooltipVisible) {
+   24 |         tooltipHeight = tooltipRef.current.offsetHeight + 10 // Adjust if necessary
+   25 |       }
+   26 |       onTooltipVisibilityChange(isTooltipVisible, tooltipHeight)
+   27 |     }
+   28 |   }, [isTooltipVisible, onTooltipVisibilityChange])
+   29 | 
+   30 |   const handleMouseEnter = () => {
+   31 |     setIsTooltipVisible(true)
+   32 |   }
+   33 | 
+   34 |   const handleMouseLeave = () => {
+   35 |     setIsTooltipVisible(false)
+   36 |   }
+   37 | 
+   38 |   return (
+   39 |     <div>
+   40 |       <div className="pt-2 w-fit">
+   41 |         <div className="text-xs text-white/90 backdrop-blur-md bg-black/60 rounded-lg py-2 px-4 flex items-center justify-center gap-4">
+   42 |           {/* Show/Hide */}
+   43 |           <div className="flex items-center gap-2 whitespace-nowrap">
+   44 |             <span className="text-[11px] leading-none">Show/Hide</span>
+   45 |             <div className="flex gap-1">
+   46 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+   47 |                 ⌘
+   48 |               </button>
+   49 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+   50 |                 B
+   51 |               </button>
+   52 |             </div>
+   53 |           </div>
+   54 | 
+   55 |           {/* Screenshot */}
+   56 |           <div className="flex items-center gap-2 whitespace-nowrap">
+   57 |             <span className="text-[11px] leading-none truncate">
+   58 |               {extraScreenshots.length === 0
+   59 |                 ? "Screenshot your code"
+   60 |                 : "Screenshot"}
+   61 |             </span>
+   62 |             <div className="flex gap-1">
+   63 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+   64 |                 ⌘
+   65 |               </button>
+   66 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+   67 |                 H
+   68 |               </button>
+   69 |             </div>
+   70 |           </div>
+   71 |           {extraScreenshots.length > 0 && (
+   72 |             <div className="flex items-center gap-2 whitespace-nowrap">
+   73 |               <span className="text-[11px] leading-none">Debug</span>
+   74 |               <div className="flex gap-1">
+   75 |                 <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+   76 |                   ⌘
+   77 |                 </button>
+   78 |                 <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+   79 |                   ↵
+   80 |                 </button>
+   81 |               </div>
+   82 |             </div>
+   83 |           )}
+   84 | 
+   85 |           {/* Hint — always available in solutions view since code is always on screen */}
+   86 |           <div className="flex items-center gap-2 whitespace-nowrap">
+   87 |             <button
+   88 |               className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-2 py-1 text-[11px] leading-none text-white/70 flex items-center gap-1"
+   89 |               onClick={onCodeHint}
+   90 |               type="button"
+   91 |               title="Screenshot your code first (⌘H), then press ⌘6 to get a hint"
+   92 |             >
+   93 |               💡 Hint
+   94 |             </button>
+   95 |             <div className="flex gap-1">
+   96 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+   97 |                 ⌘
+   98 |               </button>
+   99 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  100 |                 6
+  101 |               </button>
+  102 |             </div>
+  103 |           </div>
+  104 | 
+  105 |           {/* Brainstorm */}
+  106 |           <div className="flex items-center gap-2 whitespace-nowrap">
+  107 |             <button
+  108 |               className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-2 py-1 text-[11px] leading-none text-white/70 flex items-center gap-1"
+  109 |               onClick={onBrainstorm}
+  110 |               type="button"
+  111 |               title="Brainstorm 2-3 problem-solving approaches"
+  112 |             >
+  113 |               🧠 Brainstorm
+  114 |             </button>
+  115 |             <div className="flex gap-1">
+  116 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  117 |                 ⌘
+  118 |               </button>
+  119 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  120 |                 7
+  121 |               </button>
+  122 |             </div>
+  123 |           </div>
+  124 | 
+  125 |           {/* Start Over */}
+  126 |           <div className="flex items-center gap-2 whitespace-nowrap">
+  127 |             <span className="text-[11px] leading-none">Start over</span>
+  128 |             <div className="flex gap-1">
+  129 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  130 |                 ⌘
+  131 |               </button>
+  132 |               <button className="bg-white/10 hover:bg-white/20 transition-colors rounded-md px-1.5 py-1 text-[11px] leading-none text-white/70">
+  133 |                 R
+  134 |               </button>
+  135 |             </div>
+  136 |           </div>
+  137 | 
+  138 |           {/* Question Mark with Tooltip */}
+  139 |           <div
+  140 |             className="relative inline-block"
+  141 |             onMouseEnter={handleMouseEnter}
+  142 |             onMouseLeave={handleMouseLeave}
+  143 |           >
+  144 |             {/* Question mark circle */}
+  145 |             <div className="w-6 h-6 rounded-full bg-white/10 hover:bg-white/20 backdrop-blur-sm transition-colors flex items-center justify-center cursor-help z-10">
+  146 |               <span className="text-xs text-white/70">?</span>
+  147 |             </div>
+  148 | 
+  149 |             {/* Tooltip Content */}
+  150 |             {isTooltipVisible && (
+  151 |               <div
+  152 |                 ref={tooltipRef}
+  153 |                 className="absolute top-full right-0 mt-2 w-80"
+  154 |                 style={{ zIndex: 100 }}
+  155 |               >
+  156 |                 <div className="p-3 text-xs bg-black/80 backdrop-blur-md rounded-lg border border-white/10 text-white/90 shadow-lg">
+  157 |                   {/* Tooltip content */}
+  158 |                   <div className="space-y-4">
+  159 |                     <h3 className="font-medium whitespace-nowrap">
+  160 |                       Keyboard Shortcuts
+  161 |                     </h3>
+  162 |                     <div className="space-y-3">
+  163 |                       {/* Toggle Command */}
+  164 |                       <div className="space-y-1">
+  165 |                         <div className="flex items-center justify-between">
+  166 |                           <span className="whitespace-nowrap">
+  167 |                             Toggle Window
+  168 |                           </span>
+  169 |                           <div className="flex gap-1">
+  170 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  171 |                               ⌘
+  172 |                             </span>
+  173 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  174 |                               B
+  175 |                             </span>
+  176 |                           </div>
+  177 |                         </div>
+  178 |                         <p className="text-[10px] leading-relaxed text-white/70 whitespace-nowrap truncate">
+  179 |                           Show or hide this window.
+  180 |                         </p>
+  181 |                       </div>
+  182 |                       {/* Screenshot Command */}
+  183 |                       <div className="space-y-1">
+  184 |                         <div className="flex items-center justify-between">
+  185 |                           <span className="whitespace-nowrap">
+  186 |                             Take Screenshot
+  187 |                           </span>
+  188 |                           <div className="flex gap-1">
+  189 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  190 |                               ⌘
+  191 |                             </span>
+  192 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  193 |                               H
+  194 |                             </span>
+  195 |                           </div>
+  196 |                         </div>
+  197 |                         <p className="text-[10px] leading-relaxed text-white/70 whitespace-nowrap truncate">
+  198 |                           Capture additional parts of the question or your
+  199 |                           solution for debugging help. Up to 5 extra screenshots
+  200 |                           are saved.
+  201 |                         </p>
+  202 |                       </div>
+  203 |                       {/* Debug Command */}
+  204 |                       <div className="space-y-1">
+  205 |                         <div className="flex items-center justify-between">
+  206 |                           <span className="whitespace-nowrap">Debug</span>
+  207 |                           <div className="flex gap-1">
+  208 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  209 |                               ⌘
+  210 |                             </span>
+  211 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  212 |                               ↵
+  213 |                             </span>
+  214 |                           </div>
+  215 |                         </div>
+  216 |                         <p className="text-[10px] leading-relaxed text-white/70 whitespace-nowrap truncate">
+  217 |                           Generate new solutions based on all previous and newly
+  218 |                           added screenshots.
+  219 |                         </p>
+  220 |                       </div>
+  221 |                       {/* Start Over Command */}
+  222 |                       <div className="space-y-1">
+  223 |                         <div className="flex items-center justify-between">
+  224 |                           <span className="whitespace-nowrap">Start Over</span>
+  225 |                           <div className="flex gap-1">
+  226 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  227 |                               ⌘
+  228 |                             </span>
+  229 |                             <span className="bg-white/10 px-1.5 py-0.5 rounded text-[10px] leading-none">
+  230 |                               R
+  231 |                             </span>
+  232 |                           </div>
+  233 |                         </div>
+  234 |                         <p className="text-[10px] leading-relaxed text-white/70 whitespace-nowrap truncate">
+  235 |                           Start fresh with a new question.
+  236 |                         </p>
+  237 |                       </div>
+  238 |                     </div>
+  239 |                   </div>
+  240 |                 </div>
+  241 |               </div>
+  242 |             )}
+  243 |           </div>
+  244 | 
+  245 |           {/* Sign Out Button */}
+  246 |           <button
+  247 |             className="text-red-500/70 hover:text-red-500/90 transition-colors"
+  248 |             title="Sign Out"
+  249 |             onClick={() => window.electronAPI.quitApp()}
+  250 |           >
+  251 |             <IoLogOutOutline className="w-4 h-4" />
+  252 |           </button>
+  253 |         </div>
+  254 |       </div>
+  255 |     </div>
+  256 |   )
+  257 | }
+  258 | 
+  259 | export default SolutionCommands
+
+===== FILE: src/components/dynamic-actions/DynamicActionBar.tsx | total lines: 115 =====
+    1 | import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+    2 | import { AnimatePresence } from 'framer-motion'
+    3 | import { DynamicActionCard } from './DynamicActionCard'
+    4 | import type { DynamicActionPayload } from '@/types/electron'
+    5 | 
+    6 | interface Props {
+    7 |   // Called when the user accepts (or hits Tab on the primary). Parent should
+    8 |   // kick off the live answer stream using action.promptInstruction.
+    9 |   onAcceptAction: (action: DynamicActionPayload) => void
+   10 |   // Optional: max actions to keep visible. Cluely-style cap at 3.
+   11 |   maxVisible?: number
+   12 |   // Optional: how long actions stay visible without user interaction (ms).
+   13 |   // Server side already expires; this is the renderer-side cap.
+   14 |   staleAfterMs?: number
+   15 | }
+   16 | 
+   17 | // DynamicActionBar — Cluely-style live action card row.
+   18 | // Subscribes to intelligence-dynamic-action events from the main process,
+   19 | // dedupes by id, expires stale cards, and renders up to maxVisible cards.
+   20 | // Tab keypress accepts the primary (highest-priority) card.
+   21 | export const DynamicActionBar: React.FC<Props> = ({
+   22 |   onAcceptAction,
+   23 |   maxVisible = 3,
+   24 |   staleAfterMs = 60_000,
+   25 | }) => {
+   26 |   const [actions, setActions] = useState<DynamicActionPayload[]>([])
+   27 |   const actionsRef = useRef(actions)
+   28 |   actionsRef.current = actions
+   29 | 
+   30 |   const handleIncoming = useCallback((action: DynamicActionPayload) => {
+   31 |     setActions((prev) => {
+   32 |       // Dedupe by id (engine has already deduped at backend, but renderer
+   33 |       // may receive late-arriving duplicates after a window restore).
+   34 |       if (prev.some((a) => a.id === action.id)) return prev
+   35 |       // Sort by priority desc, then createdAt desc (newer first when tied).
+   36 |       const next = [...prev, action]
+   37 |         .filter((a) => Date.now() - a.createdAt < staleAfterMs)
+   38 |         .sort((a, b) => (b.priority - a.priority) || (b.createdAt - a.createdAt))
+   39 |       return next.slice(0, maxVisible * 2) // keep a small buffer past the visible cap
+   40 |     })
+   41 |   }, [staleAfterMs, maxVisible])
+   42 | 
+   43 |   const dismiss = useCallback((id: string) => {
+   44 |     setActions((prev) => prev.filter((a) => a.id !== id))
+   45 |     window.electronAPI?.dismissDynamicAction?.(id).catch(() => { /* swallow */ })
+   46 |   }, [])
+   47 | 
+   48 |   const accept = useCallback(async (action: DynamicActionPayload) => {
+   49 |     // Optimistically remove from the bar so the user gets immediate feedback.
+   50 |     setActions((prev) => prev.filter((a) => a.id !== action.id))
+   51 |     try {
+   52 |       await window.electronAPI?.acceptDynamicAction?.(action.id)
+   53 |     } catch { /* swallow — the parent answer flow is the source of truth */ }
+   54 |     onAcceptAction(action)
+   55 |   }, [onAcceptAction])
+   56 | 
+   57 |   // Subscribe to push from main process
+   58 |   useEffect(() => {
+   59 |     const off = window.electronAPI?.onIntelligenceDynamicAction?.((data) => {
+   60 |       if (data?.action) handleIncoming(data.action)
+   61 |     })
+   62 |     return () => { try { off?.() } catch { /* ignore */ } }
+   63 |   }, [handleIncoming])
+   64 | 
+   65 |   // Keyboard: Tab accepts primary
+   66 |   useEffect(() => {
+   67 |     const onKey = (e: KeyboardEvent) => {
+   68 |       if (e.key !== 'Tab' || e.shiftKey || e.ctrlKey || e.metaKey || e.altKey) return
+   69 |       const visible = actionsRef.current.slice(0, maxVisible)
+   70 |       if (visible.length === 0) return
+   71 |       // Don't hijack Tab if focus is in an editable element — the user is typing.
+   72 |       const target = e.target as HTMLElement | null
+   73 |       if (target) {
+   74 |         const tag = target.tagName?.toLowerCase()
+   75 |         if (tag === 'input' || tag === 'textarea' || target.isContentEditable) return
+   76 |       }
+   77 |       e.preventDefault()
+   78 |       void accept(visible[0])
+   79 |     }
+   80 |     window.addEventListener('keydown', onKey)
+   81 |     return () => window.removeEventListener('keydown', onKey)
+   82 |   }, [accept, maxVisible])
+   83 | 
+   84 |   // Periodic stale prune (cheap)
+   85 |   useEffect(() => {
+   86 |     const t = setInterval(() => {
+   87 |       setActions((prev) => prev.filter((a) => Date.now() - a.createdAt < staleAfterMs))
+   88 |     }, 5_000)
+   89 |     return () => clearInterval(t)
+   90 |   }, [staleAfterMs])
+   91 | 
+   92 |   const visible = useMemo(() => actions.slice(0, maxVisible), [actions, maxVisible])
+   93 | 
+   94 |   if (visible.length === 0) return null
+   95 | 
+   96 |   return (
+   97 |     <div
+   98 |       className="flex flex-col gap-1.5 px-3 pt-1 pb-1 w-full"
+   99 |       data-testid="dynamic-action-bar"
+  100 |       aria-label="Suggested actions"
+  101 |     >
+  102 |       <AnimatePresence initial={false}>
+  103 |         {visible.map((a, i) => (
+  104 |           <DynamicActionCard
+  105 |             key={a.id}
+  106 |             action={a}
+  107 |             isPrimary={i === 0}
+  108 |             onAccept={accept}
+  109 |             onDismiss={dismiss}
+  110 |           />
+  111 |         ))}
+  112 |       </AnimatePresence>
+  113 |     </div>
+  114 |   )
+  115 | }
+
+===== FILE: src/components/dynamic-actions/DynamicActionCard.tsx | total lines: 93 =====
+    1 | import React, { useState } from 'react'
+    2 | import { motion } from 'framer-motion'
+    3 | import { X, Zap, ChevronRight } from 'lucide-react'
+    4 | import type { DynamicActionPayload } from '@/types/electron'
+    5 | 
+    6 | interface Props {
+    7 |   action: DynamicActionPayload
+    8 |   isPrimary: boolean
+    9 |   onAccept: (action: DynamicActionPayload) => void
+   10 |   onDismiss: (actionId: string) => void
+   11 | }
+   12 | 
+   13 | // Single dynamic action card. Compact, glass-styled, dismissible.
+   14 | // Primary card (highest priority) gets a subtle accent + shortcut hint.
+   15 | // Cards are intentionally lightweight — clicking accept fires the parent
+   16 | // callback which is responsible for kicking off the answer stream so the
+   17 | // card itself stays presentation-only.
+   18 | export const DynamicActionCard: React.FC<Props> = ({ action, isPrimary, onAccept, onDismiss }) => {
+   19 |   const [busy, setBusy] = useState(false)
+   20 |   const evidence = action.evidenceRefs?.[0]
+   21 |   const evidenceText = evidence?.text?.trim() ?? ''
+   22 |   const evidenceSnippet = evidenceText.length > 90
+   23 |     ? `${evidenceText.slice(0, 90).trimEnd()}…`
+   24 |     : evidenceText
+   25 | 
+   26 |   const confidencePct = Math.round((action.confidence ?? 0) * 100)
+   27 | 
+   28 |   return (
+   29 |     <motion.div
+   30 |       layout
+   31 |       initial={{ opacity: 0, y: -8, scale: 0.97 }}
+   32 |       animate={{ opacity: 1, y: 0, scale: 1 }}
+   33 |       exit={{ opacity: 0, y: -8, scale: 0.97 }}
+   34 |       transition={{ duration: 0.16, ease: 'easeOut' }}
+   35 |       className={[
+   36 |         'group relative flex items-stretch gap-2 px-2.5 py-2 rounded-[12px]',
+   37 |         'border backdrop-blur-md no-drag select-none',
+   38 |         isPrimary
+   39 |           ? 'border-blue-400/40 bg-blue-500/8 hover:bg-blue-500/12'
+   40 |           : 'border-white/10 bg-white/5 hover:bg-white/8',
+   41 |         'transition-colors duration-150 cursor-pointer',
+   42 |       ].join(' ')}
+   43 |       onClick={async () => {
+   44 |         if (busy) return
+   45 |         setBusy(true)
+   46 |         try {
+   47 |           await onAccept(action)
+   48 |         } finally {
+   49 |           setBusy(false)
+   50 |         }
+   51 |       }}
+   52 |       title={action.description ?? action.label}
+   53 |       data-testid={`dynamic-action-card-${action.id}`}
+   54 |     >
+   55 |       <div className="flex items-center justify-center w-7 h-7 rounded-full bg-white/8 shrink-0">
+   56 |         <Zap className={`w-3.5 h-3.5 ${isPrimary ? 'text-blue-300' : 'text-white/70'}`} />
+   57 |       </div>
+   58 | 
+   59 |       <div className="flex flex-col flex-1 min-w-0 leading-tight">
+   60 |         <div className="flex items-baseline gap-2">
+   61 |           <span className="text-[12px] font-semibold overlay-text-primary truncate">{action.label}</span>
+   62 |           {confidencePct > 0 && (
+   63 |             <span className="text-[10px] tabular-nums text-white/40 shrink-0">{confidencePct}%</span>
+   64 |           )}
+   65 |         </div>
+   66 |         {evidenceSnippet && (
+   67 |           <span className="text-[10.5px] text-white/55 truncate">"{evidenceSnippet}"</span>
+   68 |         )}
+   69 |       </div>
+   70 | 
+   71 |       <div className="flex items-center gap-1 shrink-0">
+   72 |         {isPrimary && (
+   73 |           <kbd className="hidden sm:inline-flex items-center px-1.5 py-0.5 rounded text-[9px] font-medium text-white/60 bg-white/8 border border-white/10">
+   74 |             Tab
+   75 |           </kbd>
+   76 |         )}
+   77 |         <ChevronRight className="w-3.5 h-3.5 text-white/40 group-hover:text-white/70 transition-colors" />
+   78 |         <button
+   79 |           type="button"
+   80 |           onClick={(e) => {
+   81 |             e.stopPropagation()
+   82 |             onDismiss(action.id)
+   83 |           }}
+   84 |           className="ml-0.5 p-1 rounded-full text-white/30 hover:text-white/70 hover:bg-white/10 transition-colors opacity-0 group-hover:opacity-100"
+   85 |           title="Dismiss"
+   86 |           aria-label={`Dismiss ${action.label}`}
+   87 |         >
+   88 |           <X className="w-3 h-3" />
+   89 |         </button>
+   90 |       </div>
+   91 |     </motion.div>
+   92 |   )
+   93 | }
+
+===== FILE: src/components/onboarding/PermissionsToaster.tsx | total lines: 355 =====
+    1 | // src/components/onboarding/PermissionsToaster.tsx
+    2 | //
+    3 | // Skills: ui-ux-pro-max · ui-design-system · canvas-designer · frontend-design
+    4 | //
+    5 | // Premium Apple-style permissions request card.
+    6 | // Shows once on first launch, after the launcher UI is visible.
+    7 | // macOS: requests mic via system dialog, opens System Preferences for screen recording.
+    8 | // Windows: shows a simple instruction notice (OS handles permissions at first use).
+    9 | 
+   10 | import React, { useState, useEffect, useCallback } from 'react';
+   11 | import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
+   12 | import { X, Monitor, Mic, CheckCircle, AlertCircle, ExternalLink, ArrowRight } from 'lucide-react';
+   13 | 
+   14 | const STORAGE_KEY  = 'natively_perms_shown_v1';
+   15 | const STARTUP_DELAY_MS = 1_400;
+   16 | 
+   17 | // ─── Design tokens ────────────────────────────────────────────
+   18 | const T = {
+   19 |   font:    '-apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif',
+   20 |   violet:  '#8B5CF6',
+   21 |   violetG: 'rgba(139,92,246,0.38)',
+   22 |   green:   '#34D399',
+   23 |   greenG:  'rgba(52,211,153,0.32)',
+   24 |   amber:   '#FBBF24',
+   25 |   red:     '#F87171',
+   26 |   t1: '#FFFFFF',
+   27 |   t2: 'rgba(255,255,255,0.72)',
+   28 |   t3: 'rgba(255,255,255,0.44)',
+   29 |   t4: 'rgba(255,255,255,0.26)',
+   30 |   glass:    'rgba(255,255,255,0.04)',
+   31 |   glassMid: 'rgba(255,255,255,0.07)',
+   32 |   rule:     'rgba(255,255,255,0.08)',
+   33 | };
+   34 | 
+   35 | const GT: React.CSSProperties = {
+   36 |   background: 'linear-gradient(140deg, #FFFFFF 25%, rgba(196,181,253,0.9) 100%)',
+   37 |   WebkitBackgroundClip: 'text',
+   38 |   WebkitTextFillColor: 'transparent',
+   39 |   backgroundClip: 'text',
+   40 | };
+   41 | 
+   42 | const STAGGER = { hidden: {}, show: { transition: { staggerChildren: 0.06, delayChildren: 0.1 } } };
+   43 | const ITEM    = {
+   44 |   hidden: { opacity: 0, y: 12, filter: 'blur(4px)' },
+   45 |   show:   { opacity: 1, y: 0,  filter: 'blur(0px)', transition: { duration: 0.46, ease: [0.22, 1, 0.36, 1] as any } },
+   46 | };
+   47 | 
+   48 | type PermStatus = 'granted' | 'denied' | 'not-determined' | 'restricted' | 'loading';
+   49 | 
+   50 | interface Props {
+   51 |   isOpen:    boolean;
+   52 |   onDismiss: () => void;
+   53 | }
+   54 | 
+   55 | export const PermissionsToaster: React.FC<Props> = ({ isOpen, onDismiss }) => {
+   56 |   const [visible,    setVisible]    = useState(false);
+   57 |   const [platform,   setPlatform]   = useState<string>('darwin');
+   58 |   const [micStatus,  setMicStatus]  = useState<PermStatus>('loading');
+   59 |   const [scrStatus,  setScrStatus]  = useState<PermStatus>('loading');
+   60 |   const [requesting, setRequesting] = useState(false);
+   61 |   const reduced = useReducedMotion() ?? false;
+   62 | 
+   63 |   const refreshStatus = useCallback(async () => {
+   64 |     try {
+   65 |       const p = await window.electronAPI?.checkPermissions?.();
+   66 |       if (!p) return;
+   67 |       setPlatform(p.platform);
+   68 |       setMicStatus(p.microphone as PermStatus);
+   69 |       setScrStatus(p.screen     as PermStatus);
+   70 |     } catch {
+   71 |       setMicStatus('not-determined');
+   72 |       setScrStatus('not-determined');
+   73 |     }
+   74 |   }, []);
+   75 | 
+   76 |   useEffect(() => {
+   77 |     if (!isOpen) { setVisible(false); return; }
+   78 |     const t = setTimeout(async () => {
+   79 |       await refreshStatus();
+   80 |       setVisible(true);
+   81 |     }, STARTUP_DELAY_MS);
+   82 |     return () => clearTimeout(t);
+   83 |   }, [isOpen, refreshStatus]);
+   84 | 
+   85 |   // Re-check permissions when window regains focus (user returned from System Preferences)
+   86 |   useEffect(() => {
+   87 |     if (!visible) return;
+   88 |     const onFocus = () => refreshStatus();
+   89 |     window.addEventListener('focus', onFocus);
+   90 |     return () => window.removeEventListener('focus', onFocus);
+   91 |   }, [visible, refreshStatus]);
+   92 | 
+   93 |   const handleMicRequest = async () => {
+   94 |     setRequesting(true);
+   95 |     await window.electronAPI?.requestMicPermission?.();
+   96 |     await refreshStatus();
+   97 |     setRequesting(false);
+   98 |   };
+   99 | 
+  100 |   const openScreenSettings = () => {
+  101 |     window.electronAPI?.openExternal?.('x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture');
+  102 |   };
+  103 | 
+  104 |   const handleDismiss = () => {
+  105 |     localStorage.setItem(STORAGE_KEY, '1');
+  106 |     onDismiss();
+  107 |   };
+  108 | 
+  109 |   if (!visible) return null;
+  110 | 
+  111 |   const allGranted = micStatus === 'granted' && scrStatus === 'granted';
+  112 | 
+  113 |   return (
+  114 |     <AnimatePresence>
+  115 |       <style>{`
+  116 |         @keyframes perm-border-flow {
+  117 |           0%, 100% { background-position: 0% 50%; }
+  118 |           50%       { background-position: 100% 50%; }
+  119 |         }
+  120 |         .perm-border {
+  121 |           background: linear-gradient(145deg,
+  122 |             rgba(139,92,246,0.75),
+  123 |             rgba(59,130,246,0.55),
+  124 |             rgba(139,92,246,0.7),
+  125 |             rgba(52,211,153,0.5)
+  126 |           );
+  127 |           background-size: 300% 300%;
+  128 |           animation: perm-border-flow 6s ease infinite;
+  129 |         }
+  130 |         .perm-border-reduced {
+  131 |           background: linear-gradient(145deg, rgba(139,92,246,0.55), rgba(59,130,246,0.4), rgba(52,211,153,0.38));
+  132 |         }
+  133 |       `}</style>
+  134 | 
+  135 |       {/* Backdrop */}
+  136 |       <motion.div
+  137 |         key="perm-backdrop"
+  138 |         initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+  139 |         transition={{ duration: 0.22 }}
+  140 |         style={{
+  141 |           position: 'fixed', inset: 0, zIndex: 9998,
+  142 |           display: 'flex', alignItems: 'center', justifyContent: 'center',
+  143 |           background: 'radial-gradient(ellipse 80% 70% at 50% 50%, rgba(139,92,246,0.06) 0%, rgba(0,0,0,0.84) 100%)',
+  144 |           backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
+  145 |         } as React.CSSProperties}
+  146 |         onClick={e => { if (e.target === e.currentTarget) handleDismiss(); }}
+  147 |       >
+  148 |         {/* Gradient border wrapper */}
+  149 |         <motion.div
+  150 |           key="perm-card"
+  151 |           initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.93, y: 20, filter: 'blur(10px)' }}
+  152 |           animate={reduced ? { opacity: 1 } : { opacity: 1, scale: 1,    y: 0,  filter: 'blur(0px)' }}
+  153 |           exit={   reduced ? { opacity: 0 } : { opacity: 0, scale: 0.95, y: 14, filter: 'blur(4px)' }}
+  154 |           transition={{ type: 'spring', stiffness: 290, damping: 25, mass: 0.82 }}
+  155 |           className={reduced ? 'perm-border-reduced' : 'perm-border'}
+  156 |           style={{ padding: '1.5px', borderRadius: '23px', boxShadow: '0 48px 120px -20px rgba(0,0,0,0.95), 0 0 80px rgba(139,92,246,0.06)' }}
+  157 |         >
+  158 |           <div style={{
+  159 |             position: 'relative', width: '430px', borderRadius: '22px', overflow: 'hidden',
+  160 |             background: 'linear-gradient(150deg, rgba(10,10,18,0.99) 0%, rgba(6,6,11,1) 100%)',
+  161 |             fontFamily: T.font,
+  162 |           }}>
+  163 |             {/* Catch-light */}
+  164 |             <div aria-hidden style={{ position: 'absolute', top: 0, left: 0, right: 0, height: '1px', background: 'rgba(255,255,255,0.14)', pointerEvents: 'none', zIndex: 5 }} />
+  165 | 
+  166 |             {/* Aurora glow */}
+  167 |             {!reduced && (
+  168 |               <motion.div aria-hidden
+  169 |                 animate={{ opacity: [0.07, 0.15, 0.07] }}
+  170 |                 transition={{ duration: 7, repeat: Infinity, ease: 'easeInOut' }}
+  171 |                 style={{ position: 'absolute', top: '-80px', left: '50%', transform: 'translateX(-50%)', width: '400px', height: '280px', background: 'radial-gradient(ellipse, rgba(139,92,246,0.28) 0%, transparent 65%)', pointerEvents: 'none', zIndex: 1 }}
+  172 |               />
+  173 |             )}
+  174 | 
+  175 |             {/* Grain texture */}
+  176 |             <div aria-hidden style={{
+  177 |               position: 'absolute', inset: 0, borderRadius: '22px', pointerEvents: 'none', zIndex: 4, opacity: 0.028, mixBlendMode: 'overlay',
+  178 |               backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='300' height='300' filter='url(%23n)'/%3E%3C/svg%3E")`,
+  179 |               backgroundSize: '180px 180px',
+  180 |             }} />
+  181 | 
+  182 |             <div style={{ padding: '26px 28px 28px', position: 'relative', zIndex: 6 }}>
+  183 |               {/* Header */}
+  184 |               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '22px', paddingBottom: '16px', borderBottom: `1px solid ${T.rule}` }}>
+  185 |                 <span style={{ fontSize: '10.5px', fontWeight: 660, letterSpacing: '0.14em', textTransform: 'uppercase', color: T.t2 }}>
+  186 |                   Natively · Permissions
+  187 |                 </span>
+  188 |                 <button onClick={handleDismiss} aria-label="Dismiss"
+  189 |                   style={{ background: 'none', border: 'none', cursor: 'pointer', width: '28px', height: '28px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '50%', opacity: 0.35, padding: 0, transition: 'opacity 150ms, background 150ms' }}
+  190 |                   onMouseEnter={e => { e.currentTarget.style.opacity = '0.8'; e.currentTarget.style.background = 'rgba(255,255,255,0.1)'; }}
+  191 |                   onMouseLeave={e => { e.currentTarget.style.opacity = '0.35'; e.currentTarget.style.background = 'transparent'; }}>
+  192 |                   <X size={13} strokeWidth={2.3} color="#fff" />
+  193 |                 </button>
+  194 |               </div>
+  195 | 
+  196 |               <motion.div variants={STAGGER} initial="hidden" animate="show" style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+  197 |                 {/* Headline */}
+  198 |                 <motion.div variants={ITEM}>
+  199 |                   <h2 style={{ ...GT, fontSize: '22px', fontWeight: 720, letterSpacing: '-0.03em', lineHeight: 1.2, margin: '0 0 8px' }}>
+  200 |                     Before we start
+  201 |                   </h2>
+  202 |                   <p style={{ fontSize: '13px', lineHeight: 1.64, color: T.t3, margin: 0, maxWidth: '340px' }}>
+  203 |                     {platform === 'darwin'
+  204 |                       ? 'Natively needs access to your screen and microphone to capture meetings and transcribe speech.'
+  205 |                       : 'Click "Allow" if Windows asks for microphone or screen access when you start a meeting.'}
+  206 |                   </p>
+  207 |                 </motion.div>
+  208 | 
+  209 |                 {/* Permission rows — macOS only shows real status */}
+  210 |                 <motion.div variants={ITEM} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+  211 |                   <PermRow
+  212 |                     icon={Monitor}
+  213 |                     label="Screen Recording"
+  214 |                     description={platform === 'darwin' ? 'Required to capture meeting content' : 'Required to capture meeting content'}
+  215 |                     status={scrStatus}
+  216 |                     platform={platform}
+  217 |                     actionLabel="Open Settings"
+  218 |                     actionIcon={ExternalLink}
+  219 |                     onAction={platform === 'darwin' ? openScreenSettings : undefined}
+  220 |                     reduced={reduced}
+  221 |                   />
+  222 |                   <PermRow
+  223 |                     icon={Mic}
+  224 |                     label="Microphone"
+  225 |                     description="Required for speech transcription"
+  226 |                     status={micStatus}
+  227 |                     platform={platform}
+  228 |                     actionLabel={requesting ? 'Requesting…' : 'Request Access'}
+  229 |                     onAction={micStatus !== 'granted' && !requesting ? handleMicRequest : undefined}
+  230 |                     reduced={reduced}
+  231 |                   />
+  232 |                 </motion.div>
+  233 | 
+  234 |                 {/* CTA */}
+  235 |                 <motion.div variants={ITEM}>
+  236 |                   <button
+  237 |                     onClick={handleDismiss}
+  238 |                     style={{
+  239 |                       width: '100%', height: '50px', display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+  240 |                       padding: '0 20px', borderRadius: '13px', border: 'none', cursor: 'pointer',
+  241 |                       background: allGranted
+  242 |                         ? 'linear-gradient(135deg, #7C3AED 0%, #6D28D9 50%, #5B21B6 100%)'
+  243 |                         : 'rgba(255,255,255,0.07)',
+  244 |                       boxShadow: allGranted ? `0 0 0 1px rgba(109,40,217,0.5), 0 8px 28px rgba(139,92,246,0.35), inset 0 1px 0 rgba(255,255,255,0.18)` : `0 0 0 1px ${T.rule}`,
+  245 |                       transition: 'background 0.3s, box-shadow 0.3s',
+  246 |                       fontFamily: T.font,
+  247 |                     }}
+  248 |                     onMouseEnter={e => { if (!allGranted) e.currentTarget.style.background = 'rgba(255,255,255,0.1)'; }}
+  249 |                     onMouseLeave={e => { if (!allGranted) e.currentTarget.style.background = 'rgba(255,255,255,0.07)'; }}
+  250 |                   >
+  251 |                     <span style={{ fontSize: '14px', fontWeight: 640, color: allGranted ? '#fff' : T.t2, letterSpacing: '-0.01em' }}>
+  252 |                       {allGranted ? 'All set — continue' : 'Continue'}
+  253 |                     </span>
+  254 |                     <ArrowRight size={15} strokeWidth={2.2} color={allGranted ? '#fff' : T.t3} />
+  255 |                   </button>
+  256 |                   {!allGranted && (
+  257 |                     <p style={{ fontSize: '11px', color: T.t4, textAlign: 'center', marginTop: '10px', fontFamily: T.font }}>
+  258 |                       You can grant permissions later in System Preferences.
+  259 |                     </p>
+  260 |                   )}
+  261 |                 </motion.div>
+  262 |               </motion.div>
+  263 |             </div>
+  264 |           </div>
+  265 |         </motion.div>
+  266 |       </motion.div>
+  267 |     </AnimatePresence>
+  268 |   );
+  269 | };
+  270 | 
+  271 | // ─── Single permission row ─────────────────────────────────────
+  272 | function PermRow({
+  273 |   icon: Icon, label, description, status, platform,
+  274 |   actionLabel, actionIcon: ActionIcon, onAction, reduced,
+  275 | }: {
+  276 |   icon:         React.ElementType;
+  277 |   label:        string;
+  278 |   description:  string;
+  279 |   status:       PermStatus;
+  280 |   platform:     string;
+  281 |   actionLabel:  string;
+  282 |   actionIcon?:  React.ElementType;
+  283 |   onAction?:    () => void;
+  284 |   reduced:      boolean;
+  285 | }) {
+  286 |   const isGranted  = status === 'granted';
+  287 |   const isDenied   = status === 'denied' || status === 'restricted';
+  288 |   const isPending  = status === 'loading' || status === 'not-determined';
+  289 | 
+  290 |   const statusColor = isGranted ? T.green : isDenied ? T.red : T.amber;
+  291 |   const statusLabel = platform !== 'darwin' ? 'System handles this'
+  292 |     : isGranted ? 'Granted' : isDenied ? 'Denied — re-enable in Settings' : 'Not yet granted';
+  293 | 
+  294 |   return (
+  295 |     <div style={{
+  296 |       display: 'flex', alignItems: 'center', gap: '14px',
+  297 |       padding: '14px 16px', borderRadius: '13px',
+  298 |       background: T.glass, border: `1px solid ${T.rule}`,
+  299 |       transition: 'border-color 0.3s',
+  300 |       ...(isGranted ? { borderColor: 'rgba(52,211,153,0.2)' } : {}),
+  301 |     }}>
+  302 |       {/* Icon well */}
+  303 |       <div style={{
+  304 |         width: '36px', height: '36px', borderRadius: '10px', flexShrink: 0,
+  305 |         display: 'flex', alignItems: 'center', justifyContent: 'center',
+  306 |         background: isGranted ? 'rgba(52,211,153,0.12)' : isDenied ? 'rgba(248,113,113,0.1)' : 'rgba(139,92,246,0.12)',
+  307 |         border: `1px solid ${isGranted ? 'rgba(52,211,153,0.22)' : isDenied ? 'rgba(248,113,113,0.18)' : 'rgba(139,92,246,0.2)'}`,
+  308 |       }}>
+  309 |         <Icon size={16} strokeWidth={1.75} color={isGranted ? T.green : isDenied ? T.red : T.violet} />
+  310 |       </div>
+  311 | 
+  312 |       {/* Text */}
+  313 |       <div style={{ flex: 1, minWidth: 0 }}>
+  314 |         <div style={{ fontSize: '13px', fontWeight: 580, color: T.t1, letterSpacing: '-0.01em', fontFamily: T.font }}>{label}</div>
+  315 |         <div style={{ fontSize: '11.5px', color: T.t3, marginTop: '2px', fontFamily: T.font }}>
+  316 |           {isPending || platform !== 'darwin' ? description : statusLabel}
+  317 |         </div>
+  318 |       </div>
+  319 | 
+  320 |       {/* Status badge + action */}
+  321 |       <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexShrink: 0 }}>
+  322 |         {/* Dot indicator */}
+  323 |         {platform === 'darwin' && !isPending && (
+  324 |           <motion.div
+  325 |             initial={{ scale: 0 }} animate={{ scale: 1 }}
+  326 |             transition={reduced ? { duration: 0 } : { type: 'spring', stiffness: 400, damping: 20 }}
+  327 |             style={{ width: '6px', height: '6px', borderRadius: '50%', background: statusColor, boxShadow: `0 0 8px ${isGranted ? T.greenG : 'rgba(248,113,113,0.5)'}` }}
+  328 |           />
+  329 |         )}
+  330 | 
+  331 |         {/* Action button (only when not granted) */}
+  332 |         {onAction && !isGranted && (
+  333 |           <button
+  334 |             onClick={onAction}
+  335 |             style={{
+  336 |               display: 'flex', alignItems: 'center', gap: '5px',
+  337 |               padding: '6px 12px', borderRadius: '8px', border: 'none', cursor: 'pointer',
+  338 |               background: 'rgba(139,92,246,0.18)', fontSize: '11.5px', fontWeight: 600,
+  339 |               color: 'rgba(196,181,253,0.9)', fontFamily: T.font, transition: 'background 150ms',
+  340 |             }}
+  341 |             onMouseEnter={e => e.currentTarget.style.background = 'rgba(139,92,246,0.28)'}
+  342 |             onMouseLeave={e => e.currentTarget.style.background = 'rgba(139,92,246,0.18)'}
+  343 |           >
+  344 |             {ActionIcon && <ActionIcon size={11} strokeWidth={2} />}
+  345 |             {actionLabel}
+  346 |           </button>
+  347 |         )}
+  348 | 
+  349 |         {/* Granted checkmark */}
+  350 |         {isGranted && <CheckCircle size={16} strokeWidth={1.75} color={T.green} />}
+  351 |         {isDenied && platform === 'darwin' && <AlertCircle size={16} strokeWidth={1.75} color={T.red} />}
+  352 |       </div>
+  353 |     </div>
+  354 |   );
+  355 | }
+

@@ -1,0 +1,1373 @@
+===== FILE: src/components/settings/AIProvidersSettings.tsx | total lines: 1047 =====
+    1 | import React, { useState, useEffect } from 'react';
+    2 | import { Plus, Trash2, Edit2, AlertCircle, CheckCircle, Save, ChevronDown, Check, RefreshCw, ExternalLink, Loader2 } from 'lucide-react';
+    3 | import { CODEX_CLI_MODEL, CODEX_CLI_MODEL_PRESETS, codexCliSelectorId, STANDARD_CLOUD_MODELS, prettifyModelId } from '../../utils/modelUtils';
+    4 | import { validateCurl } from '../../lib/curl-validator';
+    5 | import { ProviderCard } from './ProviderCard';
+    6 | 
+    7 | interface CustomProvider {
+    8 |     id: string;
+    9 |     name: string;
+   10 |     curlCommand: string;
+   11 |     responsePath: string;
+   12 | }
+   13 | 
+   14 | interface ModelOption {
+   15 |     id: string;
+   16 |     name: string;
+   17 | }
+   18 | 
+   19 | interface ModelSelectProps {
+   20 |     value: string;
+   21 |     options: ModelOption[];
+   22 |     onChange: (value: string) => void;
+   23 |     placeholder?: string;
+   24 | }
+   25 | 
+   26 | const ModelSelect: React.FC<ModelSelectProps> = ({ value, options, onChange, placeholder = "Select model" }) => {
+   27 |     const [isOpen, setIsOpen] = useState(false);
+   28 |     const containerRef = React.useRef<HTMLDivElement>(null);
+   29 | 
+   30 |     useEffect(() => {
+   31 |         const handleClickOutside = (event: MouseEvent) => {
+   32 |             if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+   33 |                 setIsOpen(false);
+   34 |             }
+   35 |         };
+   36 |         document.addEventListener('mousedown', handleClickOutside);
+   37 |         return () => document.removeEventListener('mousedown', handleClickOutside);
+   38 |     }, []);
+   39 | 
+   40 |     const selectedOption = options.find(o => o.id === value);
+   41 | 
+   42 |     return (
+   43 |         <div className="relative" ref={containerRef}>
+   44 |             <button
+   45 |                 onClick={() => setIsOpen(!isOpen)}
+   46 |                 className="w-40 bg-bg-input border border-border-subtle rounded-lg px-3 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary flex items-center justify-between hover:bg-bg-elevated transition-colors"
+   47 |                 type="button"
+   48 |             >
+   49 |                 <span className="truncate pr-2">{selectedOption ? selectedOption.name : placeholder}</span>
+   50 |                 <ChevronDown size={14} className={`text-text-secondary transition-transform ${isOpen ? 'rotate-180' : ''}`} />
+   51 |             </button>
+   52 | 
+   53 |             {isOpen && (
+   54 |                 <div className="absolute top-full right-0 mt-1 w-full bg-bg-elevated border border-border-subtle rounded-lg shadow-xl z-50 max-h-60 overflow-y-auto animated fadeIn">
+   55 |                     <div className="p-1 space-y-0.5">
+   56 |                         {options.map((option) => (
+   57 |                             <button
+   58 |                                 key={option.id}
+   59 |                                 onClick={() => {
+   60 |                                     onChange(option.id);
+   61 |                                     setIsOpen(false);
+   62 |                                 }}
+   63 |                                 className={`w-full text-left px-3 py-2 text-xs rounded-md flex items-center justify-between group transition-colors ${value === option.id ? 'bg-bg-input hover:bg-bg-elevated text-text-primary' : 'text-text-secondary hover:bg-bg-input hover:text-text-primary'}`}
+   64 |                                 type="button"
+   65 |                             >
+   66 |                                 <span className="truncate">{option.name}</span>
+   67 |                                 {value === option.id && <Check size={14} className="text-accent-primary shrink-0 ml-2" />}
+   68 |                             </button>
+   69 |                         ))}
+   70 |                         {options.length === 0 && (
+   71 |                             <div className="px-3 py-2 text-xs text-gray-500 italic">No models available</div>
+   72 |                         )}
+   73 |                     </div>
+   74 |                 </div>
+   75 |             )}
+   76 |         </div>
+   77 |     );
+   78 | };
+   79 | 
+   80 | const CodexCliModelField: React.FC<{
+   81 |     label: string;
+   82 |     value: string;
+   83 |     placeholder: string;
+   84 |     onChange: (value: string) => void;
+   85 |     onSelect: (value: string) => void;
+   86 |     onSave: () => void;
+   87 | }> = ({ label, value, placeholder, onChange, onSelect, onSave }) => (
+   88 |     <label className="space-y-1">
+   89 |         <span className="text-[10px] font-medium text-text-secondary uppercase tracking-wide">{label}</span>
+   90 |         <div className="flex gap-2">
+   91 |             <input
+   92 |                 value={value}
+   93 |                 onChange={e => onChange(e.target.value)}
+   94 |                 onBlur={onSave}
+   95 |                 className="min-w-0 flex-1 bg-bg-input border border-border-subtle rounded-lg px-3 py-2 text-xs text-text-primary font-mono focus:outline-none focus:border-accent-primary"
+   96 |                 placeholder={placeholder}
+   97 |             />
+   98 |             <ModelSelect
+   99 |                 value={value}
+  100 |                 options={value && !CODEX_CLI_MODEL_PRESETS.some(option => option.id === value)
+  101 |                     ? [{ id: value, name: prettifyModelId(value) }, ...CODEX_CLI_MODEL_PRESETS]
+  102 |                     : CODEX_CLI_MODEL_PRESETS}
+  103 |                 onChange={(modelId) => {
+  104 |                     onChange(modelId);
+  105 |                     onSelect(modelId);
+  106 |                 }}
+  107 |                 placeholder="Preset"
+  108 |             />
+  109 |         </div>
+  110 |     </label>
+  111 | );
+  112 | 
+  113 | export const AIProvidersSettings: React.FC = () => {
+  114 |     // --- Standard Providers ---
+  115 |     const [apiKey, setApiKey] = useState('');
+  116 |     const [groqApiKey, setGroqApiKey] = useState('');
+  117 |     const [openaiApiKey, setOpenaiApiKey] = useState('');
+  118 |     const [claudeApiKey, setClaudeApiKey] = useState('');
+  119 | 
+  120 |     // Status
+  121 |     const [savedStatus, setSavedStatus] = useState<Record<string, boolean>>({});
+  122 |     const [savingStatus, setSavingStatus] = useState<Record<string, boolean>>({});
+  123 |     const [hasStoredKey, setHasStoredKey] = useState<Record<string, boolean>>({});
+  124 |     const [testStatus, setTestStatus] = useState<Record<string, 'idle' | 'testing' | 'success' | 'error'>>({});
+  125 |     const [testError, setTestError] = useState<Record<string, string>>({});
+  126 | 
+  127 |     // --- Custom Providers ---
+  128 |     const [customProviders, setCustomProviders] = useState<CustomProvider[]>([]);
+  129 |     const [isEditingCustom, setIsEditingCustom] = useState(false);
+  130 |     const [editingProvider, setEditingProvider] = useState<CustomProvider | null>(null);
+  131 |     const [customName, setCustomName] = useState('');
+  132 |     const [customCurl, setCustomCurl] = useState('');
+  133 |     const [customResponsePath, setCustomResponsePath] = useState('');
+  134 |     const [curlError, setCurlError] = useState<string | null>(null);
+  135 | 
+  136 |     // --- Local (Ollama) ---
+  137 |     const [ollamaModels, setOllamaModels] = useState<string[]>([]);
+  138 |     const [ollamaStatus, setOllamaStatus] = useState<'checking' | 'detected' | 'not-found' | 'fixing'>('checking');
+  139 |     const [ollamaRestarted, setOllamaRestarted] = useState(false);
+  140 |     const [isRefreshingOllama, setIsRefreshingOllama] = useState(false);
+  141 | 
+  142 |     // --- Local (Codex CLI) ---
+  143 |     const [codexCliConfig, setCodexCliConfig] = useState({ enabled: false, path: 'codex', model: 'gpt-5.4', fastModel: 'gpt-5.3-codex-spark', timeoutMs: 60000 });
+  144 |     const [codexCliStatus, setCodexCliStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
+  145 |     const [codexCliError, setCodexCliError] = useState('');
+  146 | 
+  147 |     // --- Default Model ---
+  148 |     const [defaultModel, setDefaultModel] = useState<string>('gemini-3.1-flash-lite-preview');
+  149 |     const [fastResponseMode, setFastResponseMode] = useState(false);
+  150 |     const [credentialsLoaded, setCredentialsLoaded] = useState(false);
+  151 |     const canUseFastMode = !!(hasStoredKey.groq || hasStoredKey.natively || codexCliConfig.enabled);
+  152 | 
+  153 |     // --- Dynamic Model Discovery ---
+  154 |     const [preferredModels, setPreferredModels] = useState<Record<string, string>>({});
+  155 | 
+  156 |     // Load Initial Data
+  157 |     useEffect(() => {
+  158 |         const loadCredentials = async () => {
+  159 |             try {
+  160 |                 // Load credentials FIRST so canUseFastMode is correct before we set fastResponseMode.
+  161 |                 // If we set fastResponseMode before hasStoredKey is populated, the enforcement
+  162 |                 // effect below fires with canUseFastMode=false and immediately resets fast mode
+  163 |                 // to false — writing that reset back to SettingsManager on every startup.
+  164 |                 // @ts-ignore
+  165 |                 const creds = await window.electronAPI?.getStoredCredentials?.();
+  166 |                 if (creds) {
+  167 |                     setHasStoredKey({
+  168 |                         gemini: creds.hasGeminiKey,
+  169 |                         groq: creds.hasGroqKey,
+  170 |                         openai: creds.hasOpenaiKey,
+  171 |                         claude: creds.hasClaudeKey,
+  172 |                         natively: creds.hasNativelyKey || false
+  173 |                     });
+  174 |                     // Load preferred models
+  175 |                     const pm: Record<string, string> = {};
+  176 |                     if (creds.geminiPreferredModel) pm.gemini = creds.geminiPreferredModel;
+  177 |                     if (creds.groqPreferredModel) pm.groq = creds.groqPreferredModel;
+  178 |                     if (creds.openaiPreferredModel) pm.openai = creds.openaiPreferredModel;
+  179 |                     if (creds.claudePreferredModel) pm.claude = creds.claudePreferredModel;
+  180 |                     setPreferredModels(pm);
+  181 |                 }
+  182 | 
+  183 |                 // Now it's safe to read fast mode — hasStoredKey is already set so
+  184 |                 // canUseFastMode will be correct when the enforcement effect runs.
+  185 |                 // @ts-ignore
+  186 |                 const cliConfig = await window.electronAPI?.getCodexCliConfig?.();
+  187 |                 if (cliConfig) setCodexCliConfig(cliConfig);
+  188 | 
+  189 |                 const fastMode = await window.electronAPI?.getGroqFastTextMode();
+  190 |                 if (fastMode) setFastResponseMode(fastMode.enabled);
+  191 | 
+  192 |                 // Mark credentials as fully loaded so the enforcement effect can fire
+  193 |                 setCredentialsLoaded(true);
+  194 | 
+  195 |                 // @ts-ignore
+  196 |                 const custom = await window.electronAPI?.getCustomProviders();
+  197 |                 if (custom) {
+  198 |                     setCustomProviders(custom);
+  199 |                 }
+  200 | 
+  201 |                 // Load persisted default model
+  202 |                 // @ts-ignore
+  203 |                 const result = await window.electronAPI?.getDefaultModel();
+  204 |                 if (result && result.model) {
+  205 |                     setDefaultModel(result.model);
+  206 |                 }
+  207 | 
+  208 |                 // Check Ollama
+  209 |                 checkOllama();
+  210 | 
+  211 |             } catch (e) {
+  212 |                 console.error("Failed to load settings:", e);
+  213 |                 setCredentialsLoaded(true); // Unblock even on error
+  214 |             }
+  215 |         };
+  216 |         loadCredentials();
+  217 | 
+  218 |         // Listen for changes from other windows (2-way sync)
+  219 |         if (window.electronAPI?.onGroqFastTextChanged) {
+  220 |             // @ts-ignore
+  221 |             const unsubscribe = window.electronAPI.onGroqFastTextChanged((enabled: boolean) => {
+  222 |                 setFastResponseMode(enabled);
+  223 |                 localStorage.setItem('natively_groq_fast_text', String(enabled));
+  224 |             });
+  225 |             return () => unsubscribe();
+  226 |         }
+  227 |     }, []);
+  228 | 
+  229 |     // Effect to enforce fast mode disabled if neither Groq key nor Natively API is configured.
+  230 |     // Guard with credentialsLoaded so this never fires during the initial async load phase
+  231 |     // (when hasStoredKey is still empty and canUseFastMode is incorrectly false).
+  232 |     useEffect(() => {
+  233 |         if (!credentialsLoaded) return;
+  234 |         if (!canUseFastMode && fastResponseMode) {
+  235 |             setFastResponseMode(false);
+  236 |             localStorage.setItem('natively_groq_fast_text', 'false');
+  237 |             // @ts-ignore
+  238 |             window.electronAPI?.setGroqFastTextMode(false);
+  239 |         }
+  240 |     }, [credentialsLoaded, canUseFastMode, fastResponseMode]);
+  241 | 
+  242 |     // Poll for Ollama status every 3 seconds requesting smart start on mount
+  243 |     useEffect(() => {
+  244 |         // Immediate "Smart Start" check
+  245 |         ensureOllamaStartup();
+  246 | 
+  247 |         // Background polling for maintenance
+  248 |         const interval = setInterval(() => {
+  249 |             checkOllama(false);
+  250 |         }, 3000);
+  251 |         return () => clearInterval(interval);
+  252 |     }, []);
+  253 | 
+  254 |     const ensureOllamaStartup = async () => {
+  255 |         setOllamaStatus('checking');
+  256 |         try {
+  257 |             // @ts-ignore
+  258 |             const result = await window.electronAPI?.ensureOllamaRunning?.();
+  259 |             if (result && result.success) {
+  260 |                 // It's running (or just started), now fetch models
+  261 |                 checkOllama(true);
+  262 |             } else {
+  263 |                 setOllamaStatus('not-found');
+  264 |             }
+  265 |         } catch (e) {
+  266 |             console.warn("Ollama ensure startup failed:", e);
+  267 |             setOllamaStatus('not-found');
+  268 |         }
+  269 |     };
+  270 | 
+  271 |     const checkOllama = async (_isInitial = true) => {
+  272 |         // Don't override 'checking' if we are already in smart-start mode
+  273 |         // if (isInitial) setOllamaStatus('checking'); 
+  274 | 
+  275 |         try {
+  276 |             // @ts-ignore
+  277 |             const models = await window.electronAPI?.getAvailableOllamaModels?.();
+  278 |             if (models && models.length > 0) {
+  279 |                 setOllamaModels(models);
+  280 |                 setOllamaStatus('detected');
+  281 |             } else {
+  282 |                 // Silent failure on background checks
+  283 |                 // Only set not-found if we haven't detected it yet
+  284 |                 if (ollamaStatus !== 'detected') {
+  285 |                     setOllamaStatus('not-found');
+  286 |                 }
+  287 |             }
+  288 |         } catch (e) {
+  289 |             // console.warn(`Ollama check failed:`, e);
+  290 |             if (ollamaStatus !== 'detected') {
+  291 |                 setOllamaStatus('not-found');
+  292 |             }
+  293 |         }
+  294 |     };
+  295 | 
+  296 |     const handleFixOllama = async () => {
+  297 |         setOllamaStatus('fixing');
+  298 |         try {
+  299 |             await window.electronAPI?.forceRestartOllama?.();
+  300 |             setOllamaRestarted(true);
+  301 |             // Wait for server to be ready
+  302 |             setTimeout(() => checkOllama(false), 2000);
+  303 |         } catch (e) {
+  304 |             console.error("Fix failed", e);
+  305 |             setOllamaStatus('not-found');
+  306 |         }
+  307 |     };
+  308 | 
+  309 |     const saveCodexCliConfig = async (next = codexCliConfig) => {
+  310 |         const normalized = { ...next, timeoutMs: Number(next.timeoutMs) || 60000 };
+  311 |         setCodexCliConfig(normalized);
+  312 |         const result = await window.electronAPI?.setCodexCliConfig?.(normalized);
+  313 |         if (result?.config) setCodexCliConfig(result.config);
+  314 |         return result;
+  315 |     };
+  316 | 
+  317 |     const handleTestCodexCli = async () => {
+  318 |         setCodexCliStatus('testing');
+  319 |         setCodexCliError('');
+  320 |         try {
+  321 |             const saveResult = await saveCodexCliConfig();
+  322 |             const configToTest = saveResult?.config || codexCliConfig;
+  323 |             const result = await window.electronAPI?.testCodexCli?.(configToTest);
+  324 |             if (result?.success) {
+  325 |                 // If the main process auto-detected an install, reflect the
+  326 |                 // resolved path in the form so the user sees what got picked.
+  327 |                 if (result.config) setCodexCliConfig(result.config);
+  328 |                 setCodexCliStatus('success');
+  329 |                 setTimeout(() => setCodexCliStatus('idle'), 3000);
+  330 |             } else {
+  331 |                 setCodexCliStatus('error');
+  332 |                 setCodexCliError(result?.error || 'Codex CLI test failed');
+  333 |             }
+  334 |         } catch (e: any) {
+  335 |             setCodexCliStatus('error');
+  336 |             setCodexCliError(e.message || 'Codex CLI test failed');
+  337 |         }
+  338 |     };
+  339 | 
+  340 |     const handleSaveKey = async (provider: string, key: string, setter: (val: string) => void) => {
+  341 |         if (!key.trim()) return;
+  342 |         setSavingStatus(prev => ({ ...prev, [provider]: true }));
+  343 |         try {
+  344 |             let result;
+  345 |             // @ts-ignore
+  346 |             if (provider === 'gemini') result = await window.electronAPI.setGeminiApiKey(key);
+  347 |             // @ts-ignore
+  348 |             if (provider === 'groq') result = await window.electronAPI.setGroqApiKey(key);
+  349 |             // @ts-ignore
+  350 |             if (provider === 'openai') result = await window.electronAPI.setOpenaiApiKey(key);
+  351 |             // @ts-ignore
+  352 |             if (provider === 'claude') result = await window.electronAPI.setClaudeApiKey(key);
+  353 | 
+  354 |             if (result && result.success) {
+  355 |                 setSavedStatus(prev => ({ ...prev, [provider]: true }));
+  356 |                 setHasStoredKey(prev => ({ ...prev, [provider]: true }));
+  357 |                 setter('');
+  358 |                 setTimeout(() => setSavedStatus(prev => ({ ...prev, [provider]: false })), 2000);
+  359 |             }
+  360 |         } catch (e) {
+  361 |             console.error(`Failed to save ${provider} key:`, e);
+  362 |         } finally {
+  363 |             setSavingStatus(prev => ({ ...prev, [provider]: false }));
+  364 |         }
+  365 |     };
+  366 | 
+  367 |     const handleRemoveKey = async (provider: string, setter: (val: string) => void) => {
+  368 |         if (!confirm(`Are you sure you want to remove the ${provider} API key?`)) return;
+  369 |         try {
+  370 |             let result;
+  371 |             // @ts-ignore
+  372 |             if (provider === 'gemini') result = await window.electronAPI.setGeminiApiKey('');
+  373 |             // @ts-ignore
+  374 |             if (provider === 'groq') result = await window.electronAPI.setGroqApiKey('');
+  375 |             // @ts-ignore
+  376 |             if (provider === 'openai') result = await window.electronAPI.setOpenaiApiKey('');
+  377 |             // @ts-ignore
+  378 |             if (provider === 'claude') result = await window.electronAPI.setClaudeApiKey('');
+  379 | 
+  380 |             if (result && result.success) {
+  381 |                 setHasStoredKey(prev => ({ ...prev, [provider]: false }));
+  382 |                 setter('');
+  383 |             }
+  384 |         } catch (e) {
+  385 |             console.error(`Failed to remove ${provider} key:`, e);
+  386 |         }
+  387 |     };
+  388 | 
+  389 |     const handleTestConnection = async (provider: string, key: string) => {
+  390 |         // Allow testing if key is provided OR if we have a stored key
+  391 |         if (!key.trim() && !hasStoredKey[provider]) {
+  392 |             return;
+  393 |         }
+  394 |         setTestStatus(prev => ({ ...prev, [provider]: 'testing' }));
+  395 |         setTestError(prev => ({ ...prev, [provider]: '' }));
+  396 | 
+  397 |         try {
+  398 |             // @ts-ignore
+  399 |             const result = await window.electronAPI.testLlmConnection(provider, key);
+  400 |             if (result.success) {
+  401 |                 setTestStatus(prev => ({ ...prev, [provider]: 'success' }));
+  402 |                 setTimeout(() => setTestStatus(prev => ({ ...prev, [provider]: 'idle' })), 3000);
+  403 |             } else {
+  404 |                 setTestStatus(prev => ({ ...prev, [provider]: 'error' }));
+  405 |                 setTestError(prev => ({ ...prev, [provider]: result.error || 'Connection failed' }));
+  406 |             }
+  407 |         } catch (e: any) {
+  408 |             setTestStatus(prev => ({ ...prev, [provider]: 'error' }));
+  409 |             setTestError(prev => ({ ...prev, [provider]: e.message || 'Connection failed' }));
+  410 |         }
+  411 |     };
+  412 | 
+  413 |     const openKeyUrl = (provider: string) => {
+  414 |         const urls: Record<string, string> = {
+  415 |             gemini: 'https://aistudio.google.com/app/apikey',
+  416 |             groq: 'https://console.groq.com/keys',
+  417 |             openai: 'https://platform.openai.com/api-keys',
+  418 |             claude: 'https://console.anthropic.com/settings/keys'
+  419 |         };
+  420 |         // @ts-ignore
+  421 |         window.electronAPI?.openExternal(urls[provider]);
+  422 |     };
+  423 | 
+  424 | 
+  425 |     // --- Custom Provider Handlers ---
+  426 | 
+  427 |     const handleEditProvider = (provider: CustomProvider) => {
+  428 |         setEditingProvider(provider);
+  429 |         setCustomName(provider.name);
+  430 |         setCustomCurl(provider.curlCommand);
+  431 |         setCustomResponsePath(provider.responsePath || '');
+  432 |         setIsEditingCustom(true);
+  433 |         setCurlError(null);
+  434 |     };
+  435 | 
+  436 |     const handleNewProvider = () => {
+  437 |         setEditingProvider(null);
+  438 |         setCustomName('');
+  439 |         setCustomCurl('');
+  440 |         setCustomResponsePath('');
+  441 |         setIsEditingCustom(true);
+  442 |         setCurlError(null);
+  443 |     };
+  444 | 
+  445 |     const handleSaveCustom = async () => {
+  446 |         setCurlError(null);
+  447 |         if (!customName.trim()) {
+  448 |             setCurlError("Provider Name is required.");
+  449 |             return;
+  450 |         }
+  451 | 
+  452 |         const validation = validateCurl(customCurl);
+  453 |         if (!validation.isValid) {
+  454 |             setCurlError(validation.message || "Invalid cURL command.");
+  455 |             return;
+  456 |         }
+  457 | 
+  458 |         const newProvider: CustomProvider = {
+  459 |             id: editingProvider ? editingProvider.id : crypto.randomUUID(),
+  460 |             name: customName,
+  461 |             curlCommand: customCurl,
+  462 |             responsePath: customResponsePath
+  463 |         };
+  464 | 
+  465 |         try {
+  466 |             // @ts-ignore
+  467 |             const result = await window.electronAPI.saveCustomProvider(newProvider);
+  468 |             if (result.success) {
+  469 |                 // Refresh list
+  470 |                 // @ts-ignore
+  471 |                 const updated = await window.electronAPI.getCustomProviders();
+  472 |                 setCustomProviders(updated);
+  473 |                 setIsEditingCustom(false);
+  474 |             } else {
+  475 |                 setCurlError(result.error ?? null);
+  476 |             }
+  477 |         } catch (e: any) {
+  478 |             setCurlError(e.message);
+  479 |         }
+  480 |     };
+  481 | 
+  482 |     const handleDeleteCustom = async (id: string) => {
+  483 |         if (!confirm("Are you sure you want to delete this provider?")) return;
+  484 |         try {
+  485 |             // @ts-ignore
+  486 |             const result = await window.electronAPI.deleteCustomProvider(id);
+  487 |             if (result.success) {
+  488 |                 // @ts-ignore
+  489 |                 const updated = await window.electronAPI.getCustomProviders();
+  490 |                 setCustomProviders(updated);
+  491 |             }
+  492 |         } catch (e) {
+  493 |             console.error("Failed to delete provider:", e);
+  494 |         }
+  495 |     };
+  496 | 
+  497 |     return (
+  498 |         <div className="space-y-5 animated fadeIn pb-10">
+  499 |             {/* Default Model for Chat */}
+  500 |             <div className="space-y-5">
+  501 |                 <div>
+  502 |                     <h3 className="text-sm font-bold text-text-primary mb-1">Default Model for Chat</h3>
+  503 |                     <p className="text-xs text-text-secondary mb-2">Primary model for new chats. Other configured models act as fallbacks.</p>
+  504 |                 </div>
+  505 | 
+  506 |                 <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle flex items-center justify-between">
+  507 |                     <div>
+  508 |                         <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-0">Active Model</label>
+  509 |                         <p className="text-[10px] text-text-secondary">Applies to new chats instantly.</p>
+  510 |                     </div>
+  511 |                     <ModelSelect
+  512 |                         value={defaultModel}
+  513 |                         options={(() => {
+  514 |                             const opts: { id: string; name: string }[] = [];
+  515 | 
+  516 |                             if (hasStoredKey.natively) {
+  517 |                                 opts.push({ id: 'natively', name: 'Natively API' });
+  518 |                             }
+  519 | 
+  520 |                             for (const [prov, cfg] of Object.entries(STANDARD_CLOUD_MODELS)) {
+  521 |                                 if (!hasStoredKey[prov as keyof typeof hasStoredKey]) continue;
+  522 |                                 cfg.ids.forEach((id, i) => opts.push({ id, name: cfg.names[i] }));
+  523 |                                 const pm = preferredModels[prov as keyof typeof preferredModels];
+  524 |                                 if (pm && !cfg.ids.includes(pm)) {
+  525 |                                     opts.push({ id: pm, name: prettifyModelId(pm) });
+  526 |                                 }
+  527 |                             }
+  528 |                             if (codexCliConfig.enabled) {
+  529 |                                 opts.push({ id: CODEX_CLI_MODEL.id, name: `${CODEX_CLI_MODEL.name} (${prettifyModelId(codexCliConfig.model)})` });
+  530 |                                 CODEX_CLI_MODEL_PRESETS.forEach(model => {
+  531 |                                     const id = codexCliSelectorId(model.id);
+  532 |                                     if (!opts.find(o => o.id === id)) {
+  533 |                                         opts.push({ id, name: `${CODEX_CLI_MODEL.name}: ${model.name}` });
+  534 |                                     }
+  535 |                                 });
+  536 |                             }
+  537 |                             customProviders.forEach(p => opts.push({ id: p.id, name: p.name }));
+  538 |                             ollamaModels.forEach(m => opts.push({ id: `ollama-${m}`, name: `${m} (Local)` }));
+  539 | 
+  540 |                             if (defaultModel && !opts.find(o => o.id === defaultModel)) {
+  541 |                                 opts.unshift({ id: defaultModel, name: prettifyModelId(defaultModel) });
+  542 |                             }
+  543 |                             return opts;
+  544 |                         })()}
+  545 |                         onChange={(val) => {
+  546 |                             setDefaultModel(val);
+  547 |                             // @ts-ignore - persist as default + update runtime + broadcast
+  548 |                             window.electronAPI?.setDefaultModel(val).catch(console.error);
+  549 |                         }}
+  550 |                     />
+  551 |                 </div>
+  552 | 
+  553 |                 {/* Fast Response Mode */}
+  554 |                 <div
+  555 |                     className={`bg-bg-item-surface rounded-xl p-5 border border-border-subtle flex items-center justify-between gap-4 ${!canUseFastMode ? 'opacity-50 grayscale' : ''}`}
+  556 |                     title={!canUseFastMode ? "Requires Groq, Natively API, or Codex CLI to be configured" : ""}
+  557 |                 >
+  558 |                     <div className="flex-1">
+  559 |                         <div className="flex items-center gap-2">
+  560 |                             <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-0">Fast Response Mode</label>
+  561 |                             <span className="bg-orange-500/10 text-orange-500 text-[9px] font-bold px-1.5 py-0.5 rounded border border-orange-500/20">NEW</span>
+  562 |                         </div>
+  563 |                         <p className="text-[10px] text-text-secondary mt-0.5">Super fast responses using the Codex CLI fast model, Groq, or Natively. Turn this off to use the selected normal model.</p>
+  564 |                         {!canUseFastMode && (
+  565 |                             <p className="text-[10px] text-orange-500 mt-0.5 font-medium">Requires Groq, Natively API, or Codex CLI to be configured.</p>
+  566 |                         )}
+  567 |                     </div>
+  568 |                     <div
+  569 |                         onClick={async () => {
+  570 |                             if (!canUseFastMode) {
+  571 |                                 alert("Please configure Groq, Natively API, or Codex CLI first to enable Fast Response Mode.");
+  572 |                                 return;
+  573 |                             }
+  574 |                             const newState = !fastResponseMode;
+  575 |                             setFastResponseMode(newState);
+  576 |                             localStorage.setItem('natively_groq_fast_text', String(newState));
+  577 |                             // @ts-ignore
+  578 |                             await window.electronAPI?.setGroqFastTextMode(newState);
+  579 |                         }}
+  580 |                         className={`shrink-0 w-11 h-6 rounded-full relative cursor-pointer transition-colors ${!canUseFastMode ? 'cursor-not-allowed bg-bg-toggle-switch' : fastResponseMode ? 'bg-orange-500' : 'bg-bg-toggle-switch border border-border-muted'}`}
+  581 |                     >
+  582 |                         <div className={`absolute top-1 left-1 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${fastResponseMode ? 'translate-x-5' : 'translate-x-0'}`} />
+  583 |                     </div>
+  584 |                 </div>
+  585 |             </div>
+  586 | 
+  587 |             {/* Cloud Providers */}
+  588 |             <div className="space-y-5">
+  589 |                 <div>
+  590 |                     <h3 className="text-sm font-bold text-text-primary mb-1">Cloud Providers</h3>
+  591 |                     <p className="text-xs text-text-secondary mb-2">Add API keys to unlock cloud AI models.</p>
+  592 |                 </div>
+  593 | 
+  594 |                 <div className="space-y-4">
+  595 | 
+  596 |                     {/* Gemini */}
+  597 |                     <ProviderCard
+  598 |                         providerId="gemini"
+  599 |                         providerName="Gemini"
+  600 |                         apiKey={apiKey}
+  601 |                         preferredModel={preferredModels.gemini}
+  602 |                         hasStoredKey={!!hasStoredKey.gemini}
+  603 |                         onKeyChange={setApiKey}
+  604 |                         onSaveKey={async () => { await handleSaveKey('gemini', apiKey, setApiKey); }}
+  605 |                         onRemoveKey={() => handleRemoveKey('gemini', setApiKey)}
+  606 |                         onTestConnection={() => handleTestConnection('gemini', apiKey)}
+  607 |                         testStatus={testStatus.gemini || 'idle'}
+  608 |                         testError={testError.gemini}
+  609 |                         savingStatus={!!savingStatus.gemini}
+  610 |                         savedStatus={!!savedStatus.gemini}
+  611 |                         keyPlaceholder="AIzaSy..."
+  612 |                         keyUrl="https://aistudio.google.com/app/apikey"
+  613 |                         onPreferredModelChange={(model) => setPreferredModels(prev => ({ ...prev, gemini: model }))}
+  614 |                     />
+  615 | 
+  616 |                     {/* Groq */}
+  617 |                     <ProviderCard
+  618 |                         providerId="groq"
+  619 |                         providerName="Groq"
+  620 |                         apiKey={groqApiKey}
+  621 |                         preferredModel={preferredModels.groq}
+  622 |                         hasStoredKey={!!hasStoredKey.groq}
+  623 |                         onKeyChange={setGroqApiKey}
+  624 |                         onSaveKey={async () => { await handleSaveKey('groq', groqApiKey, setGroqApiKey); }}
+  625 |                         onRemoveKey={() => handleRemoveKey('groq', setGroqApiKey)}
+  626 |                         onTestConnection={() => handleTestConnection('groq', groqApiKey)}
+  627 |                         testStatus={testStatus.groq || 'idle'}
+  628 |                         testError={testError.groq}
+  629 |                         savingStatus={!!savingStatus.groq}
+  630 |                         savedStatus={!!savedStatus.groq}
+  631 |                         keyPlaceholder="gsk_..."
+  632 |                         keyUrl="https://console.groq.com/keys"
+  633 |                         onPreferredModelChange={(model) => setPreferredModels(prev => ({ ...prev, groq: model }))}
+  634 |                     />
+  635 | 
+  636 |                     {/* OpenAI */}
+  637 |                     <ProviderCard
+  638 |                         providerId="openai"
+  639 |                         providerName="OpenAI"
+  640 |                         apiKey={openaiApiKey}
+  641 |                         preferredModel={preferredModels.openai}
+  642 |                         hasStoredKey={!!hasStoredKey.openai}
+  643 |                         onKeyChange={setOpenaiApiKey}
+  644 |                         onSaveKey={async () => { await handleSaveKey('openai', openaiApiKey, setOpenaiApiKey); }}
+  645 |                         onRemoveKey={() => handleRemoveKey('openai', setOpenaiApiKey)}
+  646 |                         onTestConnection={() => handleTestConnection('openai', openaiApiKey)}
+  647 |                         testStatus={testStatus.openai || 'idle'}
+  648 |                         testError={testError.openai}
+  649 |                         savingStatus={!!savingStatus.openai}
+  650 |                         savedStatus={!!savedStatus.openai}
+  651 |                         keyPlaceholder="sk-..."
+  652 |                         keyUrl="https://platform.openai.com/api-keys"
+  653 |                         onPreferredModelChange={(model) => setPreferredModels(prev => ({ ...prev, openai: model }))}
+  654 |                     />
+  655 | 
+  656 |                     {/* Claude */}
+  657 |                     <ProviderCard
+  658 |                         providerId="claude"
+  659 |                         providerName="Claude"
+  660 |                         apiKey={claudeApiKey}
+  661 |                         preferredModel={preferredModels.claude}
+  662 |                         hasStoredKey={!!hasStoredKey.claude}
+  663 |                         onKeyChange={setClaudeApiKey}
+  664 |                         onSaveKey={async () => { await handleSaveKey('claude', claudeApiKey, setClaudeApiKey); }}
+  665 |                         onRemoveKey={() => handleRemoveKey('claude', setClaudeApiKey)}
+  666 |                         onTestConnection={() => handleTestConnection('claude', claudeApiKey)}
+  667 |                         testStatus={testStatus.claude || 'idle'}
+  668 |                         testError={testError.claude}
+  669 |                         savingStatus={!!savingStatus.claude}
+  670 |                         savedStatus={!!savedStatus.claude}
+  671 |                         keyPlaceholder="sk-ant-..."
+  672 |                         keyUrl="https://console.anthropic.com/settings/keys"
+  673 |                         onPreferredModelChange={(model) => setPreferredModels(prev => ({ ...prev, claude: model }))}
+  674 |                     />
+  675 | 
+  676 |                 </div>
+  677 |             </div>
+  678 | 
+  679 |             {/* Local (Codex CLI) Provider */}
+  680 |             <div className="space-y-5">
+  681 |                 <div>
+  682 |                     <h3 className="text-sm font-bold text-text-primary mb-1">Local Provider (Codex CLI)</h3>
+  683 |                     <p className="text-xs text-text-secondary">Route text and screenshot responses through a locally authenticated Codex CLI.</p>
+  684 |                 </div>
+  685 | 
+  686 |                 <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle space-y-4">
+  687 |                     <div className="flex items-center justify-between">
+  688 |                         <div>
+  689 |                             <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-0">Enable Codex CLI</label>
+  690 |                             <p className="text-[10px] text-text-secondary">Adds Codex CLI as a selectable local backend and fallback.</p>
+  691 |                         </div>
+  692 |                         <button
+  693 |                             type="button"
+  694 |                             onClick={async () => {
+  695 |                                 const next = { ...codexCliConfig, enabled: !codexCliConfig.enabled };
+  696 |                                 await saveCodexCliConfig(next);
+  697 |                             }}
+  698 |                             className={`w-11 h-6 rounded-full relative transition-colors ${codexCliConfig.enabled ? 'bg-accent-primary' : 'bg-bg-toggle-switch border border-border-muted'}`}
+  699 |                         >
+  700 |                             <span className={`absolute top-1 left-1 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${codexCliConfig.enabled ? 'translate-x-5' : 'translate-x-0'}`} />
+  701 |                         </button>
+  702 |                     </div>
+  703 | 
+  704 |                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+  705 |                         <label className="space-y-1">
+  706 |                             <span className="text-[10px] font-medium text-text-secondary uppercase tracking-wide">Executable</span>
+  707 |                             <input
+  708 |                                 value={codexCliConfig.path}
+  709 |                                 onChange={e => setCodexCliConfig(prev => ({ ...prev, path: e.target.value }))}
+  710 |                                 onBlur={() => saveCodexCliConfig()}
+  711 |                                 className="w-full bg-bg-input border border-border-subtle rounded-lg px-3 py-2 text-xs text-text-primary font-mono focus:outline-none focus:border-accent-primary"
+  712 |                                 placeholder="codex"
+  713 |                             />
+  714 |                         </label>
+  715 |                         <label className="space-y-1">
+  716 |                             <span className="text-[10px] font-medium text-text-secondary uppercase tracking-wide">Timeout (ms)</span>
+  717 |                             <input
+  718 |                                 type="number"
+  719 |                                 value={codexCliConfig.timeoutMs}
+  720 |                                 onChange={e => setCodexCliConfig(prev => ({ ...prev, timeoutMs: Number(e.target.value) }))}
+  721 |                                 onBlur={() => saveCodexCliConfig()}
+  722 |                                 className="w-full bg-bg-input border border-border-subtle rounded-lg px-3 py-2 text-xs text-text-primary font-mono focus:outline-none focus:border-accent-primary"
+  723 |                                 min={1000}
+  724 |                             />
+  725 |                         </label>
+  726 |                         <CodexCliModelField
+  727 |                             label="Normal Model"
+  728 |                             value={codexCliConfig.model}
+  729 |                             placeholder="gpt-5.5"
+  730 |                             onChange={(model) => setCodexCliConfig(prev => ({ ...prev, model }))}
+  731 |                             onSelect={(model) => saveCodexCliConfig({ ...codexCliConfig, model })}
+  732 |                             onSave={() => saveCodexCliConfig()}
+  733 |                         />
+  734 |                         <CodexCliModelField
+  735 |                             label="Fast Model"
+  736 |                             value={codexCliConfig.fastModel}
+  737 |                             placeholder="gpt-5.3-codex-spark"
+  738 |                             onChange={(fastModel) => setCodexCliConfig(prev => ({ ...prev, fastModel }))}
+  739 |                             onSelect={(fastModel) => saveCodexCliConfig({ ...codexCliConfig, fastModel })}
+  740 |                             onSave={() => saveCodexCliConfig()}
+  741 |                         />
+  742 |                     </div>
+  743 | 
+  744 |                     <div className="flex items-center justify-between gap-3">
+  745 |                         <div className="min-h-5">
+  746 |                             {codexCliStatus === 'success' && (
+  747 |                                 <div className="flex items-center gap-2 text-xs text-green-400">
+  748 |                                     <CheckCircle size={14} />
+  749 |                                     <span>Codex CLI detected</span>
+  750 |                                 </div>
+  751 |                             )}
+  752 |                             {codexCliStatus === 'error' && (
+  753 |                                 <div className="flex items-center gap-2 text-xs text-red-400">
+  754 |                                     <AlertCircle size={14} />
+  755 |                                     <span>{codexCliError}</span>
+  756 |                                 </div>
+  757 |                             )}
+  758 |                         </div>
+  759 |                         <button
+  760 |                             type="button"
+  761 |                             onClick={handleTestCodexCli}
+  762 |                             disabled={codexCliStatus === 'testing'}
+  763 |                             className="flex items-center gap-2 px-3 py-1.5 bg-bg-input hover:bg-bg-elevated border border-border-subtle rounded-lg text-xs font-medium text-text-primary transition-colors disabled:opacity-60"
+  764 |                         >
+  765 |                             {codexCliStatus === 'testing' ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle size={14} />}
+  766 |                             Test CLI
+  767 |                         </button>
+  768 |                     </div>
+  769 |                 </div>
+  770 |             </div>
+  771 | 
+  772 |             {/* Local (Ollama) Providers */}
+  773 |             <div className="space-y-5">
+  774 |                 <div className="flex items-center justify-between mb-2">
+  775 |                     <div>
+  776 |                         <h3 className="text-sm font-bold text-text-primary mb-1">Local Models (Ollama)</h3>
+  777 |                         <p className="text-xs text-text-secondary">Run open-source models locally.</p>
+  778 |                     </div>
+  779 |                     <button
+  780 |                         onClick={async () => {
+  781 |                             setIsRefreshingOllama(true);
+  782 |                             await checkOllama(false);
+  783 |                             // Add a small delay for visual feedback if the check is too fast
+  784 |                             setTimeout(() => setIsRefreshingOllama(false), 500);
+  785 |                         }}
+  786 |                         className="p-2 rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-input transition-colors"
+  787 |                         title="Refresh Ollama"
+  788 |                         disabled={isRefreshingOllama}
+  789 |                     >
+  790 |                         <RefreshCw size={18} className={isRefreshingOllama ? "animate-spin" : ""} />
+  791 |                     </button>
+  792 |                 </div>
+  793 | 
+  794 |                 <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle">
+  795 |                     {ollamaStatus === 'checking' && (
+  796 |                         <div className="flex items-center gap-2 text-xs text-text-secondary">
+  797 |                             <span className="animate-spin">⏳</span> Checking for Ollama...
+  798 |                         </div>
+  799 |                     )}
+  800 | 
+  801 |                     {ollamaStatus === 'fixing' && (
+  802 |                         <div className="flex items-center gap-2 text-xs text-text-secondary">
+  803 |                             <span className="animate-spin">🔧</span> Attempting to auto-fix connection...
+  804 |                         </div>
+  805 |                     )}
+  806 | 
+  807 |                     {ollamaStatus === 'not-found' && (
+  808 |                         <div className="flex flex-col gap-2">
+  809 |                             <div className="flex items-center gap-2 text-xs text-red-400">
+  810 |                                 <AlertCircle size={14} />
+  811 |                                 <span>Ollama not detected</span>
+  812 |                             </div>
+  813 |                             <div className="flex items-center gap-2">
+  814 |                                 <p className="text-xs text-text-secondary">
+  815 |                                     Ensure Ollama is running (`ollama serve`).
+  816 |                                 </p>
+  817 |                                 <button
+  818 |                                     onClick={handleFixOllama}
+  819 |                                     className="text-[10px] bg-bg-elevated hover:bg-bg-input px-2 py-1 rounded border border-border-subtle"
+  820 |                                 >
+  821 |                                     Auto-Fix Connection
+  822 |                                 </button>
+  823 |                             </div>
+  824 |                         </div>
+  825 |                     )}
+  826 | 
+  827 |                     {ollamaStatus === 'detected' && ollamaModels.length > 0 && (
+  828 |                         <div className="space-y-3">
+  829 |                             <div className="flex items-center gap-2 text-xs text-green-400 mb-3">
+  830 |                                 <CheckCircle size={14} />
+  831 |                                 <span>Ollama connected</span>
+  832 |                             </div>
+  833 | 
+  834 |                             <div className="grid grid-cols-1 gap-2">
+  835 |                                 {ollamaModels.map(model => (
+  836 |                                     <div key={model} className="flex items-center justify-between p-2 bg-bg-input rounded-lg border border-border-subtle">
+  837 |                                         <span className="text-xs text-text-primary font-mono">{model}</span>
+  838 |                                         <span className="text-[10px] text-bg-elevated bg-text-secondary px-1.5 py-0.5 rounded-full font-bold">LOCAL</span>
+  839 |                                     </div>
+  840 |                                 ))}
+  841 |                             </div>
+  842 |                         </div>
+  843 |                     )}
+  844 |                     {ollamaStatus === 'detected' && ollamaModels.length === 0 && (
+  845 |                         <div className="text-xs text-text-secondary">
+  846 |                             Ollama is running but no models found. Run `ollama pull llama3` to get started.
+  847 |                         </div>
+  848 |                     )}
+  849 |                 </div>
+  850 |             </div>
+  851 | 
+  852 |             {/* Custom Providers */}
+  853 |             <div className="space-y-5">
+  854 |                 <div className="flex items-center justify-between mb-2">
+  855 |                     <div>
+  856 |                         <div className="flex items-center gap-2 mb-1">
+  857 |                             <h3 className="text-sm font-bold text-text-primary">Custom Providers</h3>
+  858 |                             <span className="px-1.5 py-0 rounded-full text-[7px] font-bold bg-yellow-500/10 text-yellow-500 uppercase tracking-widest border border-yellow-500/20 leading-loose mt-0.5">Experimental</span>
+  859 |                         </div>
+  860 |                         <p className="text-xs text-text-secondary">Add your own AI endpoints via cURL.</p>
+  861 |                     </div>
+  862 |                     {!isEditingCustom && (
+  863 |                         <button
+  864 |                             onClick={handleNewProvider}
+  865 |                             className="flex items-center gap-2 px-3 py-1.5 bg-bg-input hover:bg-bg-elevated border border-border-subtle rounded-lg text-xs font-medium text-text-primary transition-colors"
+  866 |                         >
+  867 |                             <Plus size={14} /> Add Provider
+  868 |                         </button>
+  869 |                     )}
+  870 |                 </div>
+  871 | 
+  872 |                 {isEditingCustom ? (
+  873 |                     <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle animated fadeIn">
+  874 |                         <h4 className="text-sm font-bold text-text-primary mb-4">{editingProvider ? 'Edit Provider' : 'New Provider'}</h4>
+  875 | 
+  876 |                         <div className="space-y-4">
+  877 |                             <div>
+  878 |                                 <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-1">Provider Name</label>
+  879 |                                 <input
+  880 |                                     type="text"
+  881 |                                     value={customName}
+  882 |                                     onChange={(e) => setCustomName(e.target.value)}
+  883 |                                     placeholder="My Custom LLM"
+  884 |                                     className="w-full bg-bg-input border border-border-subtle rounded-lg px-4 py-2.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary transition-colors"
+  885 |                                 />
+  886 |                             </div>
+  887 | 
+  888 |                             <div>
+  889 |                                 <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-1">cURL Command</label>
+  890 |                                 <div className="relative">
+  891 |                                     <textarea
+  892 |                                         value={customCurl}
+  893 |                                         onChange={(e) => setCustomCurl(e.target.value)}
+  894 |                                         placeholder={`curl https://api.openai.com/v1/chat/completions ... "content": "{{TEXT}}"`}
+  895 |                                         className="w-full h-32 bg-bg-input border border-border-subtle rounded-lg p-4 text-xs font-mono text-text-primary focus:outline-none focus:border-accent-primary transition-colors resize-none leading-relaxed"
+  896 |                                     />
+  897 |                                 </div>
+  898 |                             </div>
+  899 | 
+  900 |                             <div>
+  901 |                                 <label className="block text-xs font-medium text-text-primary uppercase tracking-wide mb-1">
+  902 |                                     Response JSON Path <span className="text-text-tertiary normal-case font-normal">(Optional)</span>
+  903 |                                 </label>
+  904 |                                 <input
+  905 |                                     type="text"
+  906 |                                     value={customResponsePath}
+  907 |                                     onChange={(e) => setCustomResponsePath(e.target.value)}
+  908 |                                     placeholder="e.g. choices[0].message.content"
+  909 |                                     className="w-full bg-bg-input border border-border-subtle rounded-lg px-4 py-2.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary transition-colors font-mono"
+  910 |                                 />
+  911 |                                 <p className="text-[10px] text-text-secondary mt-1">
+  912 |                                     Dot notation path to the answer text in the JSON response. If empty, the full JSON is returned.
+  913 |                                 </p>
+  914 |                             </div>
+  915 | 
+  916 |                             <div className="bg-bg-elevated/30 rounded-lg overflow-hidden border border-border-subtle mt-4">
+  917 |                                 <div className="px-4 py-3 bg-bg-elevated/50 border-b border-border-subtle flex items-center justify-between">
+  918 |                                     <h5 className="block text-xs font-medium text-text-primary uppercase tracking-wide">
+  919 |                                         Configuration Guide
+  920 |                                     </h5>
+  921 |                                 </div>
+  922 | 
+  923 |                                 <div className="p-4 space-y-4">
+  924 |                                     <div>
+  925 |                                         <p className="text-xs text-text-secondary mb-2 font-medium">Available Variables</p>
+  926 |                                         <div className="grid grid-cols-1 gap-2">
+  927 |                                             <div className="flex items-center gap-2 text-xs">
+  928 |                                                 <code className="bg-bg-input px-1.5 py-0.5 rounded text-text-primary font-mono border border-border-subtle">{"{{TEXT}}"}</code>
+  929 |                                                 <span className="text-text-tertiary">Combined System + Context + Message (Recommended)</span>
+  930 |                                             </div>
+  931 |                                             <div className="flex items-center gap-2 text-xs">
+  932 |                                                 <code className="bg-bg-input px-1.5 py-0.5 rounded text-text-primary font-mono border border-border-subtle">{"{{IMAGE_BASE64}}"}</code>
+  933 |                                                 <span className="text-text-tertiary">Screenshot data (if available)</span>
+  934 |                                             </div>
+  935 |                                         </div>
+  936 |                                     </div>
+  937 | 
+  938 |                                     <div>
+  939 |                                         <p className="text-xs text-text-secondary mb-2 font-medium">Examples</p>
+  940 |                                         <div className="space-y-3">
+  941 |                                             {/* Ollama Example */}
+  942 |                                             <div>
+  943 |                                                 <div className="text-[10px] uppercase tracking-wider text-text-tertiary mb-1.5">Local (Ollama)</div>
+  944 |                                                 <div className="bg-bg-input p-2.5 rounded-lg border border-border-subtle overflow-x-auto group relative">
+  945 |                                                     <code className="font-mono text-[10px] text-text-primary whitespace-pre block">
+  946 |                                                         curl http://localhost:11434/api/generate -d '{"{"}"model": "llama3", "prompt": "{`{{TEXT}}`}"{"}"}'
+  947 |                                                     </code>
+  948 |                                                 </div>
+  949 |                                             </div>
+  950 | 
+  951 |                                             {/* OpenAI Example */}
+  952 |                                             <div>
+  953 |                                                 <div className="text-[10px] uppercase tracking-wider text-text-tertiary mb-1.5">OpenAI Compatible</div>
+  954 |                                                 <div className="bg-bg-input p-2.5 rounded-lg border border-border-subtle overflow-x-auto">
+  955 |                                                     <code className="font-mono text-[10px] text-text-primary whitespace-pre block">
+  956 |                                                         {`curl https://api.openai.com/v1/chat/completions \\
+  957 |   -H "Content-Type: application/json" \\
+  958 |   -H "Authorization: Bearer YOUR_API_KEY" \\
+  959 |   -d '{
+  960 |     "model": "gpt-4o-mini",
+  961 |     "messages": [
+  962 |       {"role": "system", "content": "You are a helpful assistant."},
+  963 |       {"role": "user", "content": "{{TEXT}}"}
+  964 |     ],
+  965 |     "temperature": 0.7
+  966 |   }'`}
+  967 |                                                     </code>
+  968 |                                                 </div>
+  969 |                                             </div>
+  970 |                                         </div>
+  971 |                                     </div>
+  972 |                                 </div>
+  973 |                             </div>
+  974 | 
+  975 |                             {curlError && (
+  976 |                                 <div className="flex items-start gap-2 p-3 bg-red-500/10 border border-red-500/20 rounded-lg text-red-400 text-xs">
+  977 |                                     <AlertCircle size={14} className="shrink-0 mt-0.5" />
+  978 |                                     <span>{curlError}</span>
+  979 |                                 </div>
+  980 |                             )}
+  981 | 
+  982 |                             <div className="flex justify-end gap-3 pt-2">
+  983 |                                 <button
+  984 |                                     onClick={() => setIsEditingCustom(false)}
+  985 |                                     className="px-4 py-2 rounded-lg text-xs font-medium text-text-secondary hover:text-text-primary hover:bg-bg-input transition-colors"
+  986 |                                 >
+  987 |                                     Cancel
+  988 |                                 </button>
+  989 |                                 <button
+  990 |                                     onClick={handleSaveCustom}
+  991 |                                     className="px-4 py-2 rounded-lg text-xs font-medium bg-accent-primary text-white hover:bg-accent-secondary transition-colors flex items-center gap-2"
+  992 |                                 >
+  993 |                                     <Save size={14} /> Save Provider
+  994 |                                 </button>
+  995 |                             </div>
+  996 |                         </div>
+  997 |                     </div>
+  998 |                 ) : (
+  999 |                     <div className="space-y-3">
+ 1000 |                         {customProviders.length === 0 ? (
+ 1001 |                             <div className="text-center py-8 bg-bg-item-surface rounded-xl border border-border-subtle border-dashed">
+ 1002 |                                 <p className="text-xs text-text-tertiary">No custom providers added yet.</p>
+ 1003 |                             </div>
+ 1004 |                         ) : (
+ 1005 |                             customProviders.map((provider) => (
+ 1006 |                                 <div key={provider.id} className="bg-bg-item-surface rounded-xl p-4 border border-border-subtle flex items-center justify-between group">
+ 1007 |                                     <div className="flex items-center gap-3">
+ 1008 |                                         <div className="w-8 h-8 rounded-lg bg-bg-input flex items-center justify-center text-text-secondary font-mono text-xs font-bold">
+ 1009 |                                             {provider.name.substring(0, 2).toUpperCase()}
+ 1010 |                                         </div>
+ 1011 |                                         <div>
+ 1012 |                                             <h4 className="text-sm font-medium text-text-primary">{provider.name}</h4>
+ 1013 |                                             <p className="text-[10px] text-text-tertiary font-mono truncate max-w-[200px] opacity-60">
+ 1014 |                                                 {provider.curlCommand.substring(0, 30)}...
+ 1015 |                                             </p>
+ 1016 |                                             {provider.responsePath && (
+ 1017 |                                                 <p className="text-[9px] text-text-tertiary font-mono opacity-40 mt-0.5">
+ 1018 |                                                     path: {provider.responsePath}
+ 1019 |                                                 </p>
+ 1020 |                                             )}
+ 1021 |                                         </div>
+ 1022 |                                     </div>
+ 1023 |                                     <div className="flex items-center gap-2 opacity-0 group-hover:opacity-100 transition-opacity">
+ 1024 |                                         <button
+ 1025 |                                             onClick={() => handleEditProvider(provider)}
+ 1026 |                                             className="p-1.5 rounded-lg text-text-secondary hover:text-text-primary hover:bg-bg-elevated transition-colors"
+ 1027 |                                             title="Edit"
+ 1028 |                                         >
+ 1029 |                                             <Edit2 size={14} />
+ 1030 |                                         </button>
+ 1031 |                                         <button
+ 1032 |                                             onClick={() => handleDeleteCustom(provider.id)}
+ 1033 |                                             className="p-1.5 rounded-lg text-text-secondary hover:text-red-400 hover:bg-red-500/10 transition-colors"
+ 1034 |                                             title="Delete"
+ 1035 |                                         >
+ 1036 |                                             <Trash2 size={14} />
+ 1037 |                                         </button>
+ 1038 |                                     </div>
+ 1039 |                                 </div>
+ 1040 |                             ))
+ 1041 |                         )}
+ 1042 |                     </div>
+ 1043 |                 )}
+ 1044 |             </div>
+ 1045 |         </div>
+ 1046 |     );
+ 1047 | };
+
+===== FILE: src/components/settings/ExecutionEnginesSettings.tsx | total lines: 322 =====
+    1 | import React, { useState, useEffect } from 'react';
+    2 | import { Plus, X, Check, Loader2, Link, Terminal, Settings, Trash2 } from 'lucide-react';
+    3 | 
+    4 | interface CustomEngine {
+    5 |   name: string;
+    6 |   type: 'judge0' | 'custom';
+    7 |   baseUrl: string;
+    8 |   authToken?: string;
+    9 |   headers?: Record<string, string>;
+   10 |   languageMapping?: Record<string, string>;
+   11 |   enabled: boolean;
+   12 | }
+   13 | 
+   14 | interface EnginesConfig {
+   15 |   judge0: { baseUrl: string; authToken: string; enabled: boolean };
+   16 |   customEngines: CustomEngine[];
+   17 | }
+   18 | 
+   19 | export const ExecutionEnginesSettings: React.FC = () => {
+   20 |   const [config, setConfig] = useState<EnginesConfig>({
+   21 |     judge0: { baseUrl: 'http://localhost:2358', authToken: '', enabled: true },
+   22 |     customEngines: [],
+   23 |   });
+   24 |   const [judge0TestStatus, setJudge0TestStatus] = useState<'idle' | 'testing' | 'success' | 'error'>('idle');
+   25 |   const [judge0TestError, setJudge0TestError] = useState('');
+   26 |   const [showAddCustom, setShowAddCustom] = useState(false);
+   27 |   const [newEngine, setNewEngine] = useState<CustomEngine>({
+   28 |     name: '', type: 'custom', baseUrl: '', authToken: '', headers: {}, languageMapping: {}, enabled: true,
+   29 |   });
+   30 |   const [editingIndex, setEditingIndex] = useState<number | null>(null);
+   31 | 
+   32 |   useEffect(() => {
+   33 |     loadConfig();
+   34 |   }, []);
+   35 | 
+   36 |   const loadConfig = async () => {
+   37 |     try {
+   38 |       const result = await (window as any).electronAPI?.getExecutionEngines?.();
+   39 |       if (result) setConfig(result);
+   40 |     } catch {}
+   41 |   };
+   42 | 
+   43 |   const saveConfig = async (next: EnginesConfig) => {
+   44 |     setConfig(next);
+   45 |     try {
+   46 |       await (window as any).electronAPI?.setExecutionEngines?.(next);
+   47 |     } catch {}
+   48 |   };
+   49 | 
+   50 |   const handleJudge0Test = async () => {
+   51 |     setJudge0TestStatus('testing');
+   52 |     setJudge0TestError('');
+   53 |     try {
+   54 |       const result = await (window as any).electronAPI?.testExecutionEngine?.({
+   55 |         baseUrl: config.judge0.baseUrl,
+   56 |         authToken: config.judge0.authToken,
+   57 |       });
+   58 |       if (result?.ok) {
+   59 |         setJudge0TestStatus('success');
+   60 |         setTimeout(() => setJudge0TestStatus('idle'), 3000);
+   61 |       } else {
+   62 |         setJudge0TestStatus('error');
+   63 |         setJudge0TestError(result?.error || 'Connection failed');
+   64 |       }
+   65 |     } catch (e: any) {
+   66 |       setJudge0TestStatus('error');
+   67 |       setJudge0TestError(e.message);
+   68 |     }
+   69 |   };
+   70 | 
+   71 |   const addCustomEngine = () => {
+   72 |     if (!newEngine.name || !newEngine.baseUrl) return;
+   73 |     const next = { ...config };
+   74 |     next.customEngines = [...next.customEngines, { ...newEngine }];
+   75 |     saveConfig(next);
+   76 |     setNewEngine({ name: '', type: 'custom', baseUrl: '', authToken: '', headers: {}, languageMapping: {}, enabled: true });
+   77 |     setShowAddCustom(false);
+   78 |   };
+   79 | 
+   80 |   const removeCustomEngine = (index: number) => {
+   81 |     const next = { ...config };
+   82 |     next.customEngines = next.customEngines.filter((_, i) => i !== index);
+   83 |     saveConfig(next);
+   84 |   };
+   85 | 
+   86 |   const toggleCustomEngine = (index: number) => {
+   87 |     const next = { ...config };
+   88 |     next.customEngines = next.customEngines.map((e, i) => i === index ? { ...e, enabled: !e.enabled } : e);
+   89 |     saveConfig(next);
+   90 |   };
+   91 | 
+   92 |   return (
+   93 |     <div className="space-y-4">
+   94 |       <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle">
+   95 |         <h3 className="text-sm font-bold text-text-primary mb-4 flex items-center gap-2">
+   96 |           <Terminal className="w-4 h-4" />
+   97 |           Code Execution Engines
+   98 |         </h3>
+   99 |         <p className="text-xs text-text-secondary mb-4">
+  100 |           Configure code execution backends (Judge0, local Docker, or custom APIs) for the Code button and Live Interview code analysis.
+  101 |         </p>
+  102 | 
+  103 |         {/* Judge0 Configuration */}
+  104 |         <div className="mb-6 p-4 rounded-lg border border-border-subtle bg-bg-surface">
+  105 |           <div className="flex items-center justify-between mb-3">
+  106 |             <div className="flex items-center gap-2">
+  107 |               <div className={`w-2 h-2 rounded-full ${config.judge0.enabled ? 'bg-emerald-400' : 'bg-gray-400'}`} />
+  108 |               <span className="text-sm font-semibold text-text-primary">Judge0</span>
+  109 |             </div>
+  110 |             <button
+  111 |               onClick={() => saveConfig({ ...config, judge0: { ...config.judge0, enabled: !config.judge0.enabled } })}
+  112 |               className={`w-11 h-6 rounded-full relative transition-colors ${config.judge0.enabled ? 'bg-accent-primary' : 'bg-bg-toggle-switch border border-border-muted'}`}
+  113 |             >
+  114 |               <span className={`absolute top-1 left-1 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${config.judge0.enabled ? 'translate-x-5' : 'translate-x-0'}`} />
+  115 |             </button>
+  116 |           </div>
+  117 | 
+  118 |           <div className="space-y-3">
+  119 |             <div>
+  120 |               <label className="block text-xs font-medium text-text-primary mb-1">Base URL Endpoint</label>
+  121 |               <input
+  122 |                 type="text"
+  123 |                 value={config.judge0.baseUrl}
+  124 |                 onChange={e => setConfig({ ...config, judge0: { ...config.judge0, baseUrl: e.target.value } })}
+  125 |                 onBlur={() => saveConfig(config)}
+  126 |                 className="w-full px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface text-text-primary text-xs focus:outline-none focus:ring-1 focus:ring-accent-primary"
+  127 |                 placeholder="http://localhost:2358"
+  128 |               />
+  129 |             </div>
+  130 |             <div>
+  131 |               <label className="block text-xs font-medium text-text-primary mb-1">Authentication Token / API Key</label>
+  132 |               <input
+  133 |                 type="password"
+  134 |                 value={config.judge0.authToken}
+  135 |                 onChange={e => setConfig({ ...config, judge0: { ...config.judge0, authToken: e.target.value } })}
+  136 |                 onBlur={() => saveConfig(config)}
+  137 |                 className="w-full px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface text-text-primary text-xs focus:outline-none focus:ring-1 focus:ring-accent-primary"
+  138 |                 placeholder="Optional — X-Auth-Token header"
+  139 |               />
+  140 |             </div>
+  141 |             <button
+  142 |               onClick={handleJudge0Test}
+  143 |               disabled={judge0TestStatus === 'testing'}
+  144 |               className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-accent-primary/10 text-accent-primary text-xs font-medium hover:bg-accent-primary/20 transition-colors disabled:opacity-50"
+  145 |             >
+  146 |               {judge0TestStatus === 'testing' ? <Loader2 size={12} className="animate-spin" /> : <Link size={12} />}
+  147 |               {judge0TestStatus === 'testing' ? 'Testing...' : judge0TestStatus === 'success' ? 'Connected' : judge0TestStatus === 'error' ? 'Failed' : 'Test Connection'}
+  148 |             </button>
+  149 |             {judge0TestStatus === 'error' && (
+  150 |               <p className="text-xs text-red-400 mt-1">{judge0TestError}</p>
+  151 |             )}
+  152 |           </div>
+  153 |         </div>
+  154 | 
+  155 |         {/* Custom Engines */}
+  156 |         <div className="space-y-3">
+  157 |           <div className="flex items-center justify-between">
+  158 |             <span className="text-sm font-semibold text-text-primary">Custom Engines</span>
+  159 |             <button
+  160 |               onClick={() => setShowAddCustom(true)}
+  161 |               className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-accent-primary/10 text-accent-primary text-xs font-medium hover:bg-accent-primary/20 transition-colors"
+  162 |             >
+  163 |               <Plus size={12} />
+  164 |               Add Custom Engine
+  165 |             </button>
+  166 |           </div>
+  167 | 
+  168 |           {config.customEngines.length === 0 && !showAddCustom && (
+  169 |             <p className="text-xs text-text-secondary py-4 text-center">
+  170 |               No custom engines configured. Add a local Docker executor or other open-source execution tool.
+  171 |             </p>
+  172 |           )}
+  173 | 
+  174 |           {config.customEngines.map((engine, i) => (
+  175 |             <div key={i} className="p-3 rounded-lg border border-border-subtle bg-bg-surface">
+  176 |               <div className="flex items-center justify-between mb-2">
+  177 |                 <div className="flex items-center gap-2">
+  178 |                   <div className={`w-2 h-2 rounded-full ${engine.enabled ? 'bg-emerald-400' : 'bg-gray-400'}`} />
+  179 |                   <span className="text-sm font-medium text-text-primary">{engine.name}</span>
+  180 |                   <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-violet-500/15 text-violet-400 font-mono">{engine.type}</span>
+  181 |                 </div>
+  182 |                 <div className="flex items-center gap-1">
+  183 |                   <button
+  184 |                     onClick={() => toggleCustomEngine(i)}
+  185 |                     className={`w-9 h-5 rounded-full relative transition-colors ${engine.enabled ? 'bg-accent-primary' : 'bg-bg-toggle-switch border border-border-muted'}`}
+  186 |                   >
+  187 |                     <span className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${engine.enabled ? 'translate-x-4' : 'translate-x-0'}`} />
+  188 |                   </button>
+  189 |                   <button onClick={() => removeCustomEngine(i)} className="p-1 hover:bg-red-500/20 rounded transition-colors">
+  190 |                     <Trash2 size={12} className="text-red-400" />
+  191 |                   </button>
+  192 |                 </div>
+  193 |               </div>
+  194 |               <p className="text-xs text-text-secondary truncate">{engine.baseUrl}</p>
+  195 |               {engine.languageMapping && Object.keys(engine.languageMapping).length > 0 && (
+  196 |                 <div className="flex flex-wrap gap-1 mt-1.5">
+  197 |                   {Object.entries(engine.languageMapping).map(([lang, mapped]) => (
+  198 |                     <span key={lang} className="text-[10px] px-1.5 py-0.5 rounded-full bg-blue-500/10 text-blue-400 font-mono">
+  199 |                       {lang} → {mapped}
+  200 |                     </span>
+  201 |                   ))}
+  202 |                 </div>
+  203 |               )}
+  204 |             </div>
+  205 |           ))}
+  206 | 
+  207 |           {/* Add Custom Engine Form */}
+  208 |           {showAddCustom && (
+  209 |             <div className="p-4 rounded-lg border border-border-subtle bg-bg-surface space-y-3">
+  210 |               <div className="flex items-center justify-between">
+  211 |                 <span className="text-sm font-semibold text-text-primary">New Custom Engine</span>
+  212 |                 <button onClick={() => setShowAddCustom(false)} className="p-1 hover:bg-white/10 rounded">
+  213 |                   <X size={14} className="text-text-secondary" />
+  214 |                 </button>
+  215 |               </div>
+  216 |               <div className="grid grid-cols-2 gap-3">
+  217 |                 <div>
+  218 |                   <label className="block text-xs font-medium text-text-primary mb-1">Engine Name</label>
+  219 |                   <input
+  220 |                     type="text" value={newEngine.name}
+  221 |                     onChange={e => setNewEngine({ ...newEngine, name: e.target.value })}
+  222 |                     className="w-full px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface text-text-primary text-xs"
+  223 |                     placeholder="My Docker Executor"
+  224 |                   />
+  225 |                 </div>
+  226 |                 <div>
+  227 |                   <label className="block text-xs font-medium text-text-primary mb-1">Type</label>
+  228 |                   <select
+  229 |                     value={newEngine.type}
+  230 |                     onChange={e => setNewEngine({ ...newEngine, type: e.target.value as 'judge0' | 'custom' })}
+  231 |                     className="w-full px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface text-text-primary text-xs"
+  232 |                   >
+  233 |                     <option value="custom">Custom API</option>
+  234 |                     <option value="judge0">Judge0-compatible</option>
+  235 |                   </select>
+  236 |                 </div>
+  237 |               </div>
+  238 |               <div>
+  239 |                 <label className="block text-xs font-medium text-text-primary mb-1">API Endpoint URL</label>
+  240 |                 <input
+  241 |                   type="text" value={newEngine.baseUrl}
+  242 |                   onChange={e => setNewEngine({ ...newEngine, baseUrl: e.target.value })}
+  243 |                   className="w-full px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface text-text-primary text-xs"
+  244 |                   placeholder="http://localhost:8080/execute"
+  245 |                 />
+  246 |               </div>
+  247 |               <div>
+  248 |                 <label className="block text-xs font-medium text-text-primary mb-1">Authentication Token (optional)</label>
+  249 |                 <input
+  250 |                   type="password" value={newEngine.authToken || ''}
+  251 |                   onChange={e => setNewEngine({ ...newEngine, authToken: e.target.value })}
+  252 |                   className="w-full px-3 py-2 rounded-lg border border-border-subtle bg-bg-surface text-text-primary text-xs"
+  253 |                   placeholder="Bearer token or API key"
+  254 |                 />
+  255 |               </div>
+  256 |               <div>
+  257 |                 <label className="block text-xs font-medium text-text-primary mb-1">
+  258 |                   Language Mapping <span className="text-text-secondary font-normal">(e.g., python → py, java → java8)</span>
+  259 |                 </label>
+  260 |                 <div className="flex flex-wrap gap-2">
+  261 |                   {['python', 'javascript', 'java', 'cpp', 'go', 'rust', 'ruby', 'php'].map(lang => (
+  262 |                     <label key={lang} className="flex items-center gap-1 text-xs text-text-secondary cursor-pointer">
+  263 |                       <input
+  264 |                         type="checkbox"
+  265 |                         checked={!!newEngine.languageMapping?.[lang]}
+  266 |                         onChange={e => {
+  267 |                           const mapping = { ...(newEngine.languageMapping || {}) };
+  268 |                           if (e.target.checked) mapping[lang] = lang;
+  269 |                           else delete mapping[lang];
+  270 |                           setNewEngine({ ...newEngine, languageMapping: mapping });
+  271 |                         }}
+  272 |                         className="rounded border-border-subtle"
+  273 |                       />
+  274 |                       {lang}
+  275 |                     </label>
+  276 |                   ))}
+  277 |                 </div>
+  278 |               </div>
+  279 |               {newEngine.languageMapping && Object.keys(newEngine.languageMapping).length > 0 && (
+  280 |                 <div>
+  281 |                   <label className="block text-xs font-medium text-text-primary mb-1">Target mapping values</label>
+  282 |                   <div className="flex flex-wrap gap-2">
+  283 |                     {Object.entries(newEngine.languageMapping).map(([lang, mapped]) => (
+  284 |                       <div key={lang} className="flex items-center gap-1">
+  285 |                         <span className="text-xs text-text-secondary">{lang}:</span>
+  286 |                         <input
+  287 |                           type="text"
+  288 |                           value={mapped as string}
+  289 |                           onChange={e => {
+  290 |                             const mapping = { ...(newEngine.languageMapping || {}) };
+  291 |                             mapping[lang] = e.target.value;
+  292 |                             setNewEngine({ ...newEngine, languageMapping: mapping });
+  293 |                           }}
+  294 |                           className="w-20 px-2 py-1 rounded border border-border-subtle bg-bg-surface text-text-primary text-[10px]"
+  295 |                         />
+  296 |                       </div>
+  297 |                     ))}
+  298 |                   </div>
+  299 |                 </div>
+  300 |               )}
+  301 |               <div className="flex justify-end gap-2 pt-2">
+  302 |                 <button
+  303 |                   onClick={() => setShowAddCustom(false)}
+  304 |                   className="px-3 py-1.5 rounded-lg border border-border-subtle text-xs text-text-secondary hover:bg-white/5"
+  305 |                 >
+  306 |                   Cancel
+  307 |                 </button>
+  308 |                 <button
+  309 |                   onClick={addCustomEngine}
+  310 |                   disabled={!newEngine.name || !newEngine.baseUrl}
+  311 |                   className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-accent-primary text-white text-xs font-medium hover:bg-accent-primary/90 disabled:opacity-50"
+  312 |                 >
+  313 |                   <Check size={12} /> Add Engine
+  314 |                 </button>
+  315 |               </div>
+  316 |             </div>
+  317 |           )}
+  318 |         </div>
+  319 |       </div>
+  320 |     </div>
+  321 |   );
+  322 | };
+

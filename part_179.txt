@@ -1,0 +1,1781 @@
+===== FILE: src/components/settings/ProviderCard.tsx | total lines: 269 =====
+    1 | import React, { useState, useEffect, useRef } from 'react';
+    2 | import { Trash2, AlertCircle, CheckCircle, ExternalLink, Loader2, ChevronDown, Check, RefreshCw } from 'lucide-react';
+    3 | 
+    4 | interface FetchedModel {
+    5 |     id: string;
+    6 |     label: string;
+    7 | }
+    8 | 
+    9 | interface ProviderCardProps {
+   10 |     providerId: 'gemini' | 'groq' | 'openai' | 'claude';
+   11 |     providerName: string;
+   12 |     apiKey: string;
+   13 |     preferredModel?: string;
+   14 |     hasStoredKey: boolean;
+   15 |     onKeyChange: (key: string) => void;
+   16 |     onSaveKey: () => Promise<void>;
+   17 |     onRemoveKey: () => void;
+   18 |     onTestConnection: () => void;
+   19 |     testStatus: 'idle' | 'testing' | 'success' | 'error';
+   20 |     testError?: string;
+   21 |     savingStatus: boolean;
+   22 |     savedStatus: boolean;
+   23 |     keyPlaceholder: string;
+   24 |     keyUrl: string;
+   25 |     onPreferredModelChange?: (modelId: string) => void;
+   26 | }
+   27 | 
+   28 | export const ProviderCard: React.FC<ProviderCardProps> = ({
+   29 |     providerId,
+   30 |     providerName,
+   31 |     apiKey,
+   32 |     preferredModel,
+   33 |     hasStoredKey,
+   34 |     onKeyChange,
+   35 |     onSaveKey,
+   36 |     onRemoveKey,
+   37 |     onTestConnection,
+   38 |     testStatus,
+   39 |     testError,
+   40 |     savingStatus,
+   41 |     savedStatus,
+   42 |     keyPlaceholder,
+   43 |     keyUrl,
+   44 |     onPreferredModelChange,
+   45 | }) => {
+   46 |     const [fetchedModels, setFetchedModels] = useState<FetchedModel[]>([]);
+   47 |     const [isFetching, setIsFetching] = useState(false);
+   48 |     const [fetchError, setFetchError] = useState<string | null>(null);
+   49 |     const [selectedModel, setSelectedModel] = useState<string>(preferredModel || '');
+   50 |     const [isDropdownOpen, setIsDropdownOpen] = useState(false);
+   51 |     const dropdownRef = React.useRef<HTMLDivElement>(null);
+   52 | 
+   53 |     // Refs to avoid stale closures in the auto-save timer
+   54 |     const savedRef = useRef(savedStatus);
+   55 |     const savingRef = useRef(savingStatus);
+   56 |     savedRef.current = savedStatus;
+   57 |     savingRef.current = savingStatus;
+   58 | 
+   59 |     // Auto-save API key after 5 seconds of inactivity
+   60 |     useEffect(() => {
+   61 |         if (!apiKey.trim()) return;
+   62 |         const timer = setTimeout(() => {
+   63 |             if (!savedRef.current && !savingRef.current) {
+   64 |                 onSaveKey().catch(console.error);
+   65 |             }
+   66 |         }, 5000);
+   67 |         return () => clearTimeout(timer);
+   68 |     }, [apiKey]);
+   69 | 
+   70 |     // Sync preferredModel prop
+   71 |     useEffect(() => {
+   72 |         if (preferredModel) setSelectedModel(preferredModel);
+   73 |     }, [preferredModel]);
+   74 | 
+   75 |     // Close dropdown on outside click
+   76 |     useEffect(() => {
+   77 |         const handleClickOutside = (event: MouseEvent) => {
+   78 |             if (dropdownRef.current && !dropdownRef.current.contains(event.target as Node)) {
+   79 |                 setIsDropdownOpen(false);
+   80 |             }
+   81 |         };
+   82 |         document.addEventListener('mousedown', handleClickOutside);
+   83 |         return () => document.removeEventListener('mousedown', handleClickOutside);
+   84 |     }, []);
+   85 | 
+   86 |     const handleFetchModels = async () => {
+   87 |         setIsFetching(true);
+   88 |         setFetchError(null);
+   89 | 
+   90 |         try {
+   91 |             // If a new key is entered, save it first
+   92 |             if (apiKey.trim()) {
+   93 |                 await onSaveKey();
+   94 |             }
+   95 | 
+   96 |             // Fetch models using the key (or stored key)
+   97 |             const keyToUse = apiKey.trim() || '';
+   98 |             // @ts-ignore
+   99 |             const result = await window.electronAPI?.fetchProviderModels(providerId, keyToUse);
+  100 | 
+  101 |             if (result?.success && result.models) {
+  102 |                 setFetchedModels(result.models);
+  103 |                 // If we have a preferred model that exists in the list, keep it; otherwise auto-select first
+  104 |                 if (result.models.length > 0) {
+  105 |                     const existsInList = result.models.some((m: FetchedModel) => m.id === selectedModel);
+  106 |                     if (!existsInList) {
+  107 |                         const firstModel = result.models[0].id;
+  108 |                         setSelectedModel(firstModel);
+  109 |                         // @ts-ignore
+  110 |                         await window.electronAPI?.setProviderPreferredModel(providerId, firstModel);
+  111 |                         if (onPreferredModelChange) {
+  112 |                             onPreferredModelChange(firstModel);
+  113 |                         }
+  114 |                     }
+  115 |                 }
+  116 |             } else {
+  117 |                 setFetchError(result?.error || 'Failed to fetch models');
+  118 |             }
+  119 |         } catch (e: any) {
+  120 |             setFetchError(e.message || 'Failed to fetch models');
+  121 |         } finally {
+  122 |             setIsFetching(false);
+  123 |         }
+  124 |     };
+  125 | 
+  126 |     const handleSelectModel = async (modelId: string) => {
+  127 |         setSelectedModel(modelId);
+  128 |         setIsDropdownOpen(false);
+  129 |         try {
+  130 |             // @ts-ignore
+  131 |             await window.electronAPI?.setProviderPreferredModel(providerId, modelId);
+  132 |             if (onPreferredModelChange) {
+  133 |                 onPreferredModelChange(modelId);
+  134 |             }
+  135 |         } catch (e) {
+  136 |             console.error('Failed to save preferred model:', e);
+  137 |         }
+  138 |     };
+  139 | 
+  140 |     const selectedOption = fetchedModels.find(m => m.id === selectedModel);
+  141 | 
+  142 |     return (
+  143 |         <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle">
+  144 |             <div className="mb-2 flex items-center justify-between">
+  145 |                 <label className="flex items-center text-xs font-medium text-text-primary uppercase tracking-wide">
+  146 |                     {providerName} API Key
+  147 |                     {hasStoredKey && <span className="ml-2 text-green-500 normal-case">✓ Saved</span>}
+  148 |                 </label>
+  149 |                 <button
+  150 |                     onClick={() => {
+  151 |                         // @ts-ignore
+  152 |                         window.electronAPI?.openExternal(keyUrl);
+  153 |                     }}
+  154 |                     className="text-xs text-text-tertiary hover:text-text-primary flex items-center gap-1 transition-colors"
+  155 |                     title={`Get ${providerName} API Key`}
+  156 |                 >
+  157 |                     <span className="text-[10px] uppercase tracking-wide">Get Key</span>
+  158 |                     <ExternalLink size={12} />
+  159 |                 </button>
+  160 |             </div>
+  161 |             <div className="flex gap-2 mb-3">
+  162 |                 <input
+  163 |                     type="password"
+  164 |                     value={apiKey}
+  165 |                     onChange={(e) => onKeyChange(e.target.value)}
+  166 |                     placeholder={hasStoredKey ? "••••••••••••" : keyPlaceholder}
+  167 |                     className="flex-1 bg-bg-input border border-border-subtle rounded-lg px-4 py-2.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary transition-colors"
+  168 |                 />
+  169 |                 <button
+  170 |                     onClick={onSaveKey}
+  171 |                     disabled={savingStatus || !apiKey.trim()}
+  172 |                     className={`px-5 py-2.5 rounded-lg text-xs font-medium transition-colors ${savedStatus
+  173 |                         ? 'bg-green-500/20 text-green-400'
+  174 |                         : 'bg-bg-input hover:bg-bg-secondary border border-border-subtle text-text-primary disabled:opacity-50'
+  175 |                         }`}
+  176 |                 >
+  177 |                     {savingStatus ? 'Saving...' : savedStatus ? 'Saved!' : 'Save'}
+  178 |                 </button>
+  179 |                 {hasStoredKey && (
+  180 |                     <button
+  181 |                         onClick={onRemoveKey}
+  182 |                         className="px-2.5 py-2.5 rounded-lg text-xs font-medium text-text-tertiary hover:text-red-500 hover:bg-red-500/10 transition-all"
+  183 |                         title="Remove API Key"
+  184 |                     >
+  185 |                         <Trash2 size={16} strokeWidth={1.5} />
+  186 |                     </button>
+  187 |                 )}
+  188 |             </div>
+  189 | 
+  190 |             {/* Action Row: Test Connection + Conditional Dropdown + Fetch Models */}
+  191 |             <div className="flex items-center justify-between mb-3 w-full">
+  192 |                 <button
+  193 |                     onClick={onTestConnection}
+  194 |                     disabled={(!apiKey.trim() && !hasStoredKey) || testStatus === 'testing'}
+  195 |                     className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors border border-border-subtle flex items-center gap-2 shrink-0 ${testStatus === 'success' ? 'bg-green-500/10 text-green-500 border-green-500/20' :
+  196 |                         testStatus === 'error' ? 'bg-red-500/10 text-red-500 border-red-500/20' :
+  197 |                             'bg-bg-input hover:bg-bg-elevated text-text-primary'
+  198 |                         }`}
+  199 |                     title={testError || "Test Connection"}
+  200 |                 >
+  201 |                     {testStatus === 'testing' ? <><Loader2 size={12} className="animate-spin" /> Testing...</> :
+  202 |                         testStatus === 'success' ? <><CheckCircle size={12} /> Connected</> :
+  203 |                             testStatus === 'error' ? <><AlertCircle size={12} /> Error</> :
+  204 |                                 <>{/* No Icon */} Test Connection</>}
+  205 |                 </button>
+  206 | 
+  207 |                 {/* Inline Model Dropdown */}
+  208 |                 {fetchedModels.length > 0 || preferredModel ? (
+  209 |                     <div className="relative flex-1 max-w-[200px] mx-4" ref={dropdownRef}>
+  210 |                         <button
+  211 |                             onClick={() => fetchedModels.length > 0 && setIsDropdownOpen(!isDropdownOpen)}
+  212 |                             className={`w-full bg-bg-input border border-border-subtle rounded-md px-3 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary flex items-center justify-between transition-colors ${fetchedModels.length > 0 ? 'hover:bg-bg-elevated' : 'opacity-80 cursor-default'}`}
+  213 |                             type="button"
+  214 |                         >
+  215 |                             <span className="truncate pr-2">{selectedOption ? selectedOption.label : (preferredModel || 'Select model')}</span>
+  216 |                             <ChevronDown size={14} className={`text-text-secondary transition-transform ${isDropdownOpen ? 'rotate-180' : ''} ${fetchedModels.length === 0 ? 'opacity-50' : ''}`} />
+  217 |                         </button>
+  218 | 
+  219 |                         {isDropdownOpen && fetchedModels.length > 0 && (
+  220 |                             <div className="absolute top-full left-1/2 -translate-x-1/2 mt-1 w-full min-w-[200px] bg-bg-elevated border border-border-subtle rounded-lg shadow-xl z-50 max-h-60 overflow-y-auto animated fadeIn">
+  221 |                                 <div className="p-1 space-y-0.5">
+  222 |                                     {fetchedModels.map((model) => (
+  223 |                                         <button
+  224 |                                             key={model.id}
+  225 |                                             onClick={() => handleSelectModel(model.id)}
+  226 |                                             className={`w-full text-left px-3 py-2 text-xs rounded-md flex items-center justify-between group transition-colors ${selectedModel === model.id ? 'bg-bg-input hover:bg-bg-elevated text-text-primary' : 'text-text-secondary hover:bg-bg-input hover:text-text-primary'}`}
+  227 |                                             type="button"
+  228 |                                         >
+  229 |                                             <span className="truncate">{model.label}</span>
+  230 |                                             {selectedModel === model.id && <Check size={14} className="text-accent-primary shrink-0 ml-2" />}
+  231 |                                         </button>
+  232 |                                     ))}
+  233 |                                 </div>
+  234 |                             </div>
+  235 |                         )}
+  236 |                     </div>
+  237 |                 ) : (
+  238 |                     <div className="flex-1 mx-4" />
+  239 |                 )}
+  240 | 
+  241 |                 {hasStoredKey ? (
+  242 |                     <button
+  243 |                         onClick={handleFetchModels}
+  244 |                         disabled={isFetching}
+  245 |                         className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors border border-border-subtle flex items-center gap-2 shrink-0 ${isFetching
+  246 |                             ? 'bg-bg-input text-text-secondary'
+  247 |                             : 'bg-accent-primary/10 text-accent-primary border-accent-primary/20 hover:bg-accent-primary/20'
+  248 |                             }`}
+  249 |                     >
+  250 |                         {isFetching ? (
+  251 |                             <><Loader2 size={12} className="animate-spin" /> Fetching...</>
+  252 |                         ) : (
+  253 |                             <><RefreshCw size={12} /> Fetch Models</>
+  254 |                         )}
+  255 |                     </button>
+  256 |                 ) : (
+  257 |                     // Placeholder span to perfectly balance flex-between if button isn't shown
+  258 |                     <span className="w-[110px]" />
+  259 |                 )}
+  260 |             </div>
+  261 | 
+  262 |             {/* Error from test or fetch */}
+  263 |             {testError && <p className="text-[10px] text-red-400 mt-1.5 mb-2">{testError}</p>}
+  264 |             {fetchError && <p className="text-[10px] text-red-400 mt-1.5 mb-2">Model fetch error: {fetchError}</p>}
+  265 | 
+  266 | 
+  267 |         </div>
+  268 |     );
+  269 | };
+
+===== FILE: src/components/settings/Sidebar.tsx | total lines: 49 =====
+    1 | import React from 'react';
+    2 | import { Monitor, Cpu, Info } from 'lucide-react';
+    3 | import { NativelyLogoMark } from '../NativelyLogoMark';
+    4 | 
+    5 | interface SidebarProps {
+    6 |     activeTab: 'general' | 'natively-api' | 'ai-providers' | 'about';
+    7 |     setActiveTab: (tab: 'general' | 'natively-api' | 'ai-providers' | 'about') => void;
+    8 |     onClose: () => void;
+    9 | }
+   10 | 
+   11 | export const Sidebar: React.FC<SidebarProps> = ({ activeTab, setActiveTab, onClose }) => {
+   12 |     return (
+   13 |         <div className="w-64 bg-bg-sidebar flex flex-col border-r border-border-subtle h-full">
+   14 |             <div className="p-6">
+   15 |                 <h2 className="font-semibold text-gray-400 text-xs uppercase tracking-wider mb-4">Advanced Settings</h2>
+   16 |                 <nav className="space-y-1">
+   17 |                     <button
+   18 |                         onClick={() => setActiveTab('general')}
+   19 |                         className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-3 ${activeTab === 'general' ? 'bg-bg-item-active text-text-primary' : 'text-text-secondary hover:text-text-primary hover:bg-bg-item-active/50'}`}
+   20 |                     >
+   21 |                         <Monitor size={16} /> General
+   22 |                     </button>
+   23 |                     <button
+   24 |                         onClick={() => setActiveTab('natively-api')}
+   25 |                         className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-3 ${activeTab === 'natively-api' ? 'bg-bg-item-active text-text-primary' : 'text-text-secondary hover:text-text-primary hover:bg-bg-item-active/50'}`}
+   26 |                     >
+   27 |                         <NativelyLogoMark size={16} className="text-blue-500" /> Natively API
+   28 |                     </button>
+   29 |                     <button
+   30 |                         onClick={() => setActiveTab('ai-providers')}
+   31 |                         className={`w-full text-left px-3 py-2 rounded-lg text-sm font-medium transition-colors flex items-center gap-3 ${activeTab === 'ai-providers' ? 'bg-bg-item-active text-text-primary' : 'text-text-secondary hover:text-text-primary hover:bg-bg-item-active/50'}`}
+   32 |                     >
+   33 |                         <Cpu size={16} /> AI Providers
+   34 |                     </button>
+   35 |                     {/* Add more tabs as needed */}
+   36 |                 </nav>
+   37 |             </div>
+   38 | 
+   39 |             <div className="mt-auto p-6 border-t border-border-subtle">
+   40 |                 <button
+   41 |                     onClick={onClose}
+   42 |                     className="w-full text-left px-3 py-2 rounded-lg text-sm font-medium text-text-secondary hover:text-text-primary hover:bg-bg-item-active/50 transition-colors flex items-center gap-3"
+   43 |                 >
+   44 |                     Close
+   45 |                 </button>
+   46 |             </div>
+   47 |         </div>
+   48 |     );
+   49 | };
+
+===== FILE: src/components/settings/WhisperSettings.tsx | total lines: 270 =====
+    1 | import React, { useState, useEffect } from 'react';
+    2 | import { Mic, Save, RefreshCw, CheckCircle, AlertCircle, FolderOpen, Globe, Cpu } from 'lucide-react';
+    3 | 
+    4 | const WHISPER_MODEL_OPTIONS = [
+    5 |   { id: 'tiny', name: 'Tiny (75 MB, fastest)' },
+    6 |   { id: 'tiny.en', name: 'Tiny English (75 MB)' },
+    7 |   { id: 'base', name: 'Base (142 MB)' },
+    8 |   { id: 'base.en', name: 'Base English (142 MB, default)' },
+    9 |   { id: 'small', name: 'Small (466 MB)' },
+   10 |   { id: 'small.en', name: 'Small English (466 MB)' },
+   11 |   { id: 'medium', name: 'Medium (1.5 GB)' },
+   12 |   { id: 'medium.en', name: 'Medium English (1.5 GB)' },
+   13 |   { id: 'large', name: 'Large (2.9 GB, best accuracy)' },
+   14 | ];
+   15 | 
+   16 | interface WhisperConfig {
+   17 |   engineType: 'package' | 'manual';
+   18 |   selectedModel: string;
+   19 |   customModelPath: string;
+   20 |   endpointUrl: string;
+   21 | }
+   22 | 
+   23 | interface ModelSelectProps {
+   24 |   value: string;
+   25 |   options: { id: string; name: string }[];
+   26 |   onChange: (value: string) => void;
+   27 |   placeholder?: string;
+   28 | }
+   29 | 
+   30 | const ModelSelect: React.FC<ModelSelectProps> = ({ value, options, onChange, placeholder = 'Select model' }) => {
+   31 |   const [isOpen, setIsOpen] = useState(false);
+   32 |   const containerRef = React.useRef<HTMLDivElement>(null);
+   33 | 
+   34 |   useEffect(() => {
+   35 |     const handleClickOutside = (event: MouseEvent) => {
+   36 |       if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
+   37 |         setIsOpen(false);
+   38 |       }
+   39 |     };
+   40 |     document.addEventListener('mousedown', handleClickOutside);
+   41 |     return () => document.removeEventListener('mousedown', handleClickOutside);
+   42 |   }, []);
+   43 | 
+   44 |   const selectedOption = options.find(o => o.id === value);
+   45 | 
+   46 |   return (
+   47 |     <div className="relative" ref={containerRef}>
+   48 |       <button
+   49 |         onClick={() => setIsOpen(!isOpen)}
+   50 |         className="w-full bg-bg-input border border-border-subtle rounded-lg px-3 py-1.5 text-xs text-text-primary focus:outline-none focus:border-accent-primary flex items-center justify-between hover:bg-bg-elevated transition-colors"
+   51 |         type="button"
+   52 |       >
+   53 |         <span className="truncate pr-2">{selectedOption ? selectedOption.name : placeholder}</span>
+   54 |       </button>
+   55 | 
+   56 |       {isOpen && (
+   57 |         <div className="absolute top-full left-0 mt-1 w-full bg-bg-elevated border border-border-subtle rounded-lg shadow-xl z-50 max-h-60 overflow-y-auto animated fadeIn">
+   58 |           <div className="p-1 space-y-0.5">
+   59 |             {options.map((option) => (
+   60 |               <button
+   61 |                 key={option.id}
+   62 |                 onClick={() => { onChange(option.id); setIsOpen(false); }}
+   63 |                 className={`w-full text-left px-3 py-2 text-xs rounded-md flex items-center justify-between group transition-colors ${value === option.id ? 'bg-bg-input text-text-primary' : 'text-text-secondary hover:bg-bg-input hover:text-text-primary'}`}
+   64 |                 type="button"
+   65 |               >
+   66 |                 <span className="truncate">{option.name}</span>
+   67 |                 {value === option.id && <CheckCircle size={14} className="text-accent-primary shrink-0 ml-2" />}
+   68 |               </button>
+   69 |             ))}
+   70 |           </div>
+   71 |         </div>
+   72 |       )}
+   73 |     </div>
+   74 |   );
+   75 | };
+   76 | 
+   77 | export const WhisperSettings: React.FC = () => {
+   78 |   const [config, setConfig] = useState<WhisperConfig>({
+   79 |     engineType: 'package',
+   80 |     selectedModel: 'base.en',
+   81 |     customModelPath: '',
+   82 |     endpointUrl: '',
+   83 |   });
+   84 |   const [saved, setSaved] = useState(false);
+   85 |   const [downloadStatus, setDownloadStatus] = useState<'idle' | 'downloading' | 'done' | 'error'>('idle');
+   86 |   const [downloadError, setDownloadError] = useState('');
+   87 | 
+   88 |   useEffect(() => {
+   89 |     const stored = localStorage.getItem('natively_whisper_config');
+   90 |     if (stored) {
+   91 |       try {
+   92 |         const parsed = JSON.parse(stored) as WhisperConfig;
+   93 |         if (parsed.engineType) setConfig(parsed);
+   94 |       } catch {}
+   95 |     }
+   96 |   }, []);
+   97 | 
+   98 |   const persist = (next: WhisperConfig) => {
+   99 |     setConfig(next);
+  100 |     localStorage.setItem('natively_whisper_config', JSON.stringify(next));
+  101 |     setSaved(true);
+  102 |     setTimeout(() => setSaved(false), 2000);
+  103 |   };
+  104 | 
+  105 |   const handleDownloadModel = async () => {
+  106 |     setDownloadStatus('downloading');
+  107 |     setDownloadError('');
+  108 |     try {
+  109 |       const result = await window.electronAPI?.whisperDownloadModel?.(config.selectedModel);
+  110 |       if (result?.success) {
+  111 |         setDownloadStatus('done');
+  112 |         setTimeout(() => setDownloadStatus('idle'), 3000);
+  113 |       } else {
+  114 |         setDownloadStatus('error');
+  115 |         setDownloadError(result?.error || 'Download failed');
+  116 |       }
+  117 |     } catch (e: any) {
+  118 |       setDownloadStatus('error');
+  119 |       setDownloadError(e.message || 'Download failed');
+  120 |     }
+  121 |   };
+  122 | 
+  123 |   const handleTestEndpoint = async () => {
+  124 |     if (!config.endpointUrl) return;
+  125 |     try {
+  126 |       const res = await fetch(config.endpointUrl, { method: 'HEAD', signal: AbortSignal.timeout(5000) });
+  127 |       if (res.ok) {
+  128 |         setDownloadStatus('done');
+  129 |         setTimeout(() => setDownloadStatus('idle'), 3000);
+  130 |       } else {
+  131 |         setDownloadStatus('error');
+  132 |         setDownloadError(`Endpoint returned ${res.status}`);
+  133 |       }
+  134 |     } catch (e: any) {
+  135 |       setDownloadStatus('error');
+  136 |       setDownloadError(e.message || 'Endpoint unreachable');
+  137 |     }
+  138 |   };
+  139 | 
+  140 |   return (
+  141 |     <div className="space-y-5 animated fadeIn pb-10">
+  142 |       <div>
+  143 |         <h3 className="text-sm font-bold text-text-primary mb-1">Speech-to-Text (STT) Settings</h3>
+  144 |         <p className="text-xs text-text-secondary mb-2">
+  145 |           Configure local Whisper speech recognition for the Live Interview feature.
+  146 |         </p>
+  147 |       </div>
+  148 | 
+  149 |       <div className="bg-bg-item-surface rounded-xl p-5 border border-border-subtle space-y-4">
+  150 |         <div className="flex items-center justify-between">
+  151 |           <div className="flex items-center gap-2">
+  152 |             <Mic size={16} className="text-text-secondary" />
+  153 |             <label className="text-xs font-medium text-text-primary uppercase tracking-wide">Engine Mode</label>
+  154 |           </div>
+  155 |           <div className="flex items-center gap-1 bg-bg-input rounded-lg border border-border-subtle p-0.5">
+  156 |             <button
+  157 |               onClick={() => persist({ ...config, engineType: 'package' })}
+  158 |               className={`px-3 py-1 text-xs rounded-md transition-all ${config.engineType === 'package' ? 'bg-accent-primary text-white shadow-sm' : 'text-text-secondary hover:text-text-primary'}`}
+  159 |               type="button"
+  160 |             >
+  161 |               Whisper Presets
+  162 |             </button>
+  163 |             <button
+  164 |               onClick={() => persist({ ...config, engineType: 'manual' })}
+  165 |               className={`px-3 py-1 text-xs rounded-md transition-all ${config.engineType === 'manual' ? 'bg-accent-primary text-white shadow-sm' : 'text-text-secondary hover:text-text-primary'}`}
+  166 |               type="button"
+  167 |             >
+  168 |               Manual Config
+  169 |             </button>
+  170 |           </div>
+  171 |         </div>
+  172 | 
+  173 |         {config.engineType === 'package' && (
+  174 |           <div className="space-y-3">
+  175 |             <div className="grid grid-cols-1 gap-3">
+  176 |               <label className="space-y-1">
+  177 |                 <span className="text-[10px] font-medium text-text-secondary uppercase tracking-wide flex items-center gap-1.5">
+  178 |                   <Cpu size={12} /> Model Size
+  179 |                 </span>
+  180 |                 <ModelSelect
+  181 |                   value={config.selectedModel}
+  182 |                   options={WHISPER_MODEL_OPTIONS}
+  183 |                   onChange={(val) => persist({ ...config, selectedModel: val })}
+  184 |                   placeholder="Select model size"
+  185 |                 />
+  186 |               </label>
+  187 |             </div>
+  188 | 
+  189 |             <div className="flex items-center justify-between pt-1">
+  190 |               <div className="min-h-5">
+  191 |                 {downloadStatus === 'done' && (
+  192 |                   <div className="flex items-center gap-2 text-xs text-green-400">
+  193 |                     <CheckCircle size={14} /> Model ready
+  194 |                   </div>
+  195 |                 )}
+  196 |                 {downloadStatus === 'error' && (
+  197 |                   <div className="flex items-center gap-2 text-xs text-red-400">
+  198 |                     <AlertCircle size={14} /> {downloadError}
+  199 |                   </div>
+  200 |                 )}
+  201 |                 {downloadStatus === 'downloading' && (
+  202 |                   <div className="flex items-center gap-2 text-xs text-text-secondary">
+  203 |                     <RefreshCw size={14} className="animate-spin" /> Downloading...
+  204 |                   </div>
+  205 |                 )}
+  206 |               </div>
+  207 |               <button
+  208 |                 onClick={handleDownloadModel}
+  209 |                 disabled={downloadStatus === 'downloading'}
+  210 |                 className="flex items-center gap-2 px-3 py-1.5 bg-bg-input hover:bg-bg-elevated border border-border-subtle rounded-lg text-xs font-medium text-text-primary transition-colors disabled:opacity-60"
+  211 |                 type="button"
+  212 |               >
+  213 |                 <RefreshCw size={14} className={downloadStatus === 'downloading' ? 'animate-spin' : ''} />
+  214 |                 Download Model
+  215 |               </button>
+  216 |             </div>
+  217 |           </div>
+  218 |         )}
+  219 | 
+  220 |         {config.engineType === 'manual' && (
+  221 |           <div className="space-y-3">
+  222 |             <label className="space-y-1">
+  223 |               <span className="text-[10px] font-medium text-text-secondary uppercase tracking-wide flex items-center gap-1.5">
+  224 |                 <FolderOpen size={12} /> Custom Model Path
+  225 |               </span>
+  226 |               <input
+  227 |                 type="text"
+  228 |                 value={config.customModelPath}
+  229 |                 onChange={(e) => persist({ ...config, customModelPath: e.target.value })}
+  230 |                 placeholder="/absolute/path/to/model.bin"
+  231 |                 className="w-full bg-bg-input border border-border-subtle rounded-lg px-3 py-2 text-xs text-text-primary font-mono focus:outline-none focus:border-accent-primary"
+  232 |               />
+  233 |               <p className="text-[10px] text-text-secondary mt-0.5">Absolute path to a custom GGML .bin model file.</p>
+  234 |             </label>
+  235 | 
+  236 |             <label className="space-y-1">
+  237 |               <span className="text-[10px] font-medium text-text-secondary uppercase tracking-wide flex items-center gap-1.5">
+  238 |                 <Globe size={12} /> Endpoint URL
+  239 |               </span>
+  240 |               <div className="flex gap-2">
+  241 |                 <input
+  242 |                   type="url"
+  243 |                   value={config.endpointUrl}
+  244 |                   onChange={(e) => persist({ ...config, endpointUrl: e.target.value })}
+  245 |                   placeholder="http://localhost:8080/inference"
+  246 |                   className="min-w-0 flex-1 bg-bg-input border border-border-subtle rounded-lg px-3 py-2 text-xs text-text-primary font-mono focus:outline-none focus:border-accent-primary"
+  247 |                 />
+  248 |                 <button
+  249 |                   onClick={handleTestEndpoint}
+  250 |                   disabled={!config.endpointUrl}
+  251 |                   className="px-3 py-1.5 bg-bg-input hover:bg-bg-elevated border border-border-subtle rounded-lg text-xs font-medium text-text-primary transition-colors disabled:opacity-60 flex items-center gap-1.5"
+  252 |                   type="button"
+  253 |                 >
+  254 |                   Test
+  255 |                 </button>
+  256 |               </div>
+  257 |               <p className="text-[10px] text-text-secondary mt-0.5">Self-hosted Whisper API (whisper.cpp server, Docker).</p>
+  258 |             </label>
+  259 |           </div>
+  260 |         )}
+  261 | 
+  262 |         {saved && (
+  263 |           <div className="flex items-center gap-2 text-[10px] text-green-400 pt-1">
+  264 |             <CheckCircle size={12} /> Settings saved
+  265 |           </div>
+  266 |         )}
+  267 |       </div>
+  268 |     </div>
+  269 |   );
+  270 | };
+
+===== FILE: src/components/trial/FreeTrialBanner.tsx | total lines: 136 =====
+    1 | // src/components/trial/FreeTrialBanner.tsx
+    2 | // Persistent countdown banner shown during an active free trial.
+    3 | // Stays visible across the whole session; not dismissible while trial is running.
+    4 | 
+    5 | import React, { useEffect, useRef, useState } from 'react';
+    6 | import { motion, AnimatePresence } from 'framer-motion';
+    7 | import { Clock, Zap, Mic, Search, ArrowUpRight } from 'lucide-react';
+    8 | 
+    9 | const PLAN_PRO_URL = 'https://checkout.dodopayments.com/buy/pdt_0NcM6Aw0IWdspbsgUeCLA';
+   10 | 
+   11 | interface TrialBannerProps {
+   12 |     expiresAt:   string;            // ISO timestamp
+   13 |     usage:       { ai: number; stt_seconds: number; search: number };
+   14 |     onUpgrade:   () => void;        // opens FreeTrialModal
+   15 | }
+   16 | 
+   17 | function fmt(ms: number): string {
+   18 |     if (ms <= 0) return '0:00';
+   19 |     const totalSec = Math.ceil(ms / 1000);
+   20 |     const m = Math.floor(totalSec / 60);
+   21 |     const s = totalSec % 60;
+   22 |     return `${m}:${s.toString().padStart(2, '0')}`;
+   23 | }
+   24 | 
+   25 | export const FreeTrialBanner: React.FC<TrialBannerProps> = ({ expiresAt, usage, onUpgrade }) => {
+   26 |     const [remaining, setRemaining] = useState(() =>
+   27 |         Math.max(0, new Date(expiresAt).getTime() - Date.now())
+   28 |     );
+   29 |     const intervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+   30 | 
+   31 |     useEffect(() => {
+   32 |         const tick = () => {
+   33 |             const left = Math.max(0, new Date(expiresAt).getTime() - Date.now());
+   34 |             setRemaining(left);
+   35 |             if (left === 0 && intervalRef.current) {
+   36 |                 clearInterval(intervalRef.current);
+   37 |                 intervalRef.current = null;
+   38 |             }
+   39 |         };
+   40 |         intervalRef.current = setInterval(tick, 500);
+   41 |         tick();
+   42 |         return () => {
+   43 |             if (intervalRef.current) clearInterval(intervalRef.current);
+   44 |         };
+   45 |     }, [expiresAt]);
+   46 | 
+   47 |     const isWarning = remaining > 0 && remaining < 2 * 60 * 1000;
+   48 |     const expired   = remaining === 0;
+   49 | 
+   50 |     const aiPct     = Math.min(100, (usage.ai / 10) * 100);
+   51 |     const sttPct    = Math.min(100, ((usage.stt_seconds / 60) / 10) * 100);
+   52 |     const searchPct = Math.min(100, (usage.search / 2) * 100);
+   53 | 
+   54 |     return (
+   55 |         <AnimatePresence>
+   56 |             <motion.div
+   57 |                 initial={{ opacity: 0, y: -8 }}
+   58 |                 animate={{ opacity: 1, y: 0 }}
+   59 |                 exit={{ opacity: 0, y: -8 }}
+   60 |                 transition={{ duration: 0.25 }}
+   61 |                 className={`
+   62 |                     mx-3 mb-2 rounded-xl border px-3 py-2
+   63 |                     ${isWarning || expired
+   64 |                         ? 'bg-amber-500/10 border-amber-500/30'
+   65 |                         : 'bg-bg-item-surface border-border-subtle'}
+   66 |                 `}
+   67 |             >
+   68 |                 <div className="flex items-center justify-between gap-3">
+   69 |                     {/* Timer */}
+   70 |                     <div className="flex items-center gap-1.5 shrink-0">
+   71 |                         <Clock
+   72 |                             size={12}
+   73 |                             strokeWidth={2}
+   74 |                             className={isWarning || expired ? 'text-amber-400' : 'text-text-tertiary'}
+   75 |                         />
+   76 |                         <span
+   77 |                             className={`text-[12px] font-mono font-semibold tabular-nums ${
+   78 |                                 isWarning || expired ? 'text-amber-400' : 'text-text-secondary'
+   79 |                             }`}
+   80 |                         >
+   81 |                             {expired ? 'Trial ended' : fmt(remaining)}
+   82 |                         </span>
+   83 |                         <span className="text-[10px] text-text-tertiary/70 font-medium">
+   84 |                             free trial
+   85 |                         </span>
+   86 |                     </div>
+   87 | 
+   88 |                     {/* Usage mini-bars */}
+   89 |                     <div className="flex items-center gap-3 flex-1 min-w-0">
+   90 |                         <UsagePip icon={Zap}    pct={aiPct}     label={`${usage.ai}/10 AI`}          />
+   91 |                         <UsagePip icon={Mic}    pct={sttPct}    label={`${(usage.stt_seconds/60).toFixed(1)}/10m STT`} />
+   92 |                         <UsagePip icon={Search} pct={searchPct} label={`${usage.search}/2 search`}    />
+   93 |                     </div>
+   94 | 
+   95 |                     {/* Upgrade CTA */}
+   96 |                     <button
+   97 |                         onClick={onUpgrade}
+   98 |                         className="flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-violet-500/15 text-violet-400 hover:bg-violet-500/25 border border-violet-500/30 transition-colors shrink-0"
+   99 |                     >
+  100 |                         Upgrade
+  101 |                         <ArrowUpRight size={10} strokeWidth={2.5} />
+  102 |                     </button>
+  103 |                 </div>
+  104 |             </motion.div>
+  105 |         </AnimatePresence>
+  106 |     );
+  107 | };
+  108 | 
+  109 | function UsagePip({
+  110 |     icon: Icon,
+  111 |     pct,
+  112 |     label,
+  113 | }: {
+  114 |     icon:  React.ElementType;
+  115 |     pct:   number;
+  116 |     label: string;
+  117 | }) {
+  118 |     const isHigh = pct >= 80;
+  119 |     return (
+  120 |         <div className="flex items-center gap-1.5 min-w-0" title={label}>
+  121 |             <Icon
+  122 |                 size={10}
+  123 |                 strokeWidth={2}
+  124 |                 className={isHigh ? 'text-amber-400 shrink-0' : 'text-text-tertiary/60 shrink-0'}
+  125 |             />
+  126 |             <div className="h-[3px] w-12 bg-bg-input rounded-full overflow-hidden shrink-0">
+  127 |                 <div
+  128 |                     className={`h-full rounded-full transition-all duration-700 ${
+  129 |                         isHigh ? 'bg-amber-400' : 'bg-violet-500/60'
+  130 |                     }`}
+  131 |                     style={{ width: `${pct}%` }}
+  132 |                 />
+  133 |             </div>
+  134 |         </div>
+  135 |     );
+  136 | }
+
+===== FILE: src/components/trial/FreeTrialModal.tsx | total lines: 558 =====
+    1 | // src/components/trial/FreeTrialModal.tsx
+    2 | //
+    3 | // Skills: ui-ux-pro-max · canvas-designer · frontend-design · ui-design-system
+    4 | //
+    5 | // Post-trial upgrade panel — Apple-grade dark glass card language.
+    6 | // Plan cards follow Apple One / App Store subscription aesthetics:
+    7 | // card-level hover lift + accent glow, benefit-oriented copy, single
+    8 | // dominant CTA, trust footer — all tuned for maximum conversion.
+    9 | 
+   10 | import React, { useState } from 'react';
+   11 | import { motion, useReducedMotion } from 'framer-motion';
+   12 | import { Zap, Key, ArrowRight, Loader2, CheckCircle, Brain, Mic, Flame, ShieldCheck } from 'lucide-react';
+   13 | import { NativelyLogoMark } from '../NativelyLogoMark';
+   14 | 
+   15 | const PLAN_STANDARD_URL = 'https://checkout.dodopayments.com/buy/pdt_0NbFixGmD8CSeawb5qvVl';
+   16 | const PLAN_PRO_URL      = 'https://checkout.dodopayments.com/buy/pdt_0NcM6Aw0IWdspbsgUeCLA';
+   17 | const PLAN_MAX_URL      = 'https://checkout.dodopayments.com/buy/pdt_0NcM7JElX4Af6LNVFS1Yf';
+   18 | const PLAN_ULTRA_URL    = 'https://checkout.dodopayments.com/buy/pdt_0NcM7rC2kAb69TFKsZnUU';
+   19 | 
+   20 | const F = '-apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", system-ui, sans-serif';
+   21 | 
+   22 | // Apple easing curve
+   23 | const EASE = 'cubic-bezier(0.4,0,0.2,1)';
+   24 | 
+   25 | // 5 opacity stops — the only contrast control we touch
+   26 | const C = {
+   27 |   t1:  '#FFFFFF',
+   28 |   t2:  'rgba(255,255,255,0.76)',
+   29 |   t3:  'rgba(255,255,255,0.46)',
+   30 |   t4:  'rgba(255,255,255,0.28)',
+   31 |   t5:  'rgba(255,255,255,0.14)',
+   32 |   div: 'rgba(255,255,255,0.08)',
+   33 |   glass: 'rgba(255,255,255,0.04)',
+   34 | };
+   35 | 
+   36 | // Accent palettes — colour in icon + button + hairline border + hover glow
+   37 | const ACC = {
+   38 |   violet: {
+   39 |     iconColor:   '#A78BFA',
+   40 |     cardBorder:  'rgba(139,92,246,0.22)',
+   41 |     cardBg:      'rgba(139,92,246,0.055)',
+   42 |     cardGlow:    '0 0 32px rgba(139,92,246,0.09)',
+   43 |     hoverBorder: 'rgba(139,92,246,0.52)',
+   44 |     hoverGlow:   '0 0 52px rgba(139,92,246,0.22), 0 16px 40px rgba(0,0,0,0.55)',
+   45 |     btnBg:       'linear-gradient(135deg,#8B5CF6,#7C3AED,#6D28D9)',
+   46 |     btnShadow:   '0 0 0 1px rgba(109,40,217,0.4),0 6px 22px rgba(139,92,246,0.32),inset 0 1px 0 rgba(255,255,255,0.14)',
+   47 |     btnColor:    '#fff',
+   48 |     bandBg:      'rgba(139,92,246,0.2)',
+   49 |     bandText:    'rgba(196,181,253,0.92)',
+   50 |     dot:         '#A78BFA',
+   51 |   },
+   52 |   indigo: {
+   53 |     iconColor:   '#818CF8',
+   54 |     cardBorder:  'rgba(99,102,241,0.18)',
+   55 |     cardBg:      'rgba(99,102,241,0.045)',
+   56 |     cardGlow:    'none',
+   57 |     hoverBorder: 'rgba(99,102,241,0.42)',
+   58 |     hoverGlow:   '0 0 40px rgba(99,102,241,0.15), 0 12px 32px rgba(0,0,0,0.5)',
+   59 |     btnBg:       'rgba(99,102,241,0.75)',
+   60 |     btnShadow:   'inset 0 1px 0 rgba(255,255,255,0.1)',
+   61 |     btnColor:    '#fff',
+   62 |     bandBg:      '',
+   63 |     bandText:    '',
+   64 |     dot:         '#818CF8',
+   65 |   },
+   66 |   amber: {
+   67 |     iconColor:   '#FBBF24',
+   68 |     cardBorder:  'rgba(251,191,36,0.2)',
+   69 |     cardBg:      'rgba(251,191,36,0.045)',
+   70 |     cardGlow:    'none',
+   71 |     hoverBorder: 'rgba(251,191,36,0.45)',
+   72 |     hoverGlow:   '0 0 40px rgba(251,191,36,0.12), 0 12px 32px rgba(0,0,0,0.5)',
+   73 |     btnBg:       'rgba(217,119,6,0.82)',
+   74 |     btnShadow:   'inset 0 1px 0 rgba(255,255,255,0.1)',
+   75 |     btnColor:    '#fff',
+   76 |     bandBg:      '',
+   77 |     bandText:    '',
+   78 |     dot:         '#FBBF24',
+   79 |   },
+   80 |   slate: {
+   81 |     iconColor:   'rgba(148,163,184,0.85)',
+   82 |     cardBorder:  'rgba(148,163,184,0.15)',
+   83 |     cardBg:      'rgba(148,163,184,0.04)',
+   84 |     cardGlow:    'none',
+   85 |     hoverBorder: 'rgba(148,163,184,0.32)',
+   86 |     hoverGlow:   '0 0 24px rgba(148,163,184,0.07), 0 8px 24px rgba(0,0,0,0.4)',
+   87 |     btnBg:       'rgba(148,163,184,0.12)',
+   88 |     btnShadow:   '0 0 0 1px rgba(148,163,184,0.15)',
+   89 |     btnColor:    'rgba(203,213,225,0.85)',
+   90 |     bandBg:      '',
+   91 |     bandText:    '',
+   92 |     dot:         'rgba(148,163,184,0.6)',
+   93 |   },
+   94 | };
+   95 | 
+   96 | // ─────────────────────────────────────────────────────────────
+   97 | 
+   98 | interface TrialModalProps {
+   99 |   usage:      { ai: number; stt_seconds: number; search: number };
+  100 |   onByok:     () => Promise<void>;
+  101 |   onStandard?: () => Promise<void>;
+  102 |   onDone?:    () => void;
+  103 | }
+  104 | 
+  105 | type Step = 'choose' | 'wiping' | 'done';
+  106 | 
+  107 | export const FreeTrialModal: React.FC<TrialModalProps> = ({ usage, onByok, onStandard, onDone }) => {
+  108 |   const [step,  setStep]  = useState<Step>('choose');
+  109 |   const [error, setError] = useState<string | null>(null);
+  110 |   const reduced = useReducedMotion() ?? false;
+  111 | 
+  112 |   const openUrl = (url: string) => (window.electronAPI as any)?.openExternal?.(url);
+  113 | 
+  114 |   const handleByok = async () => {
+  115 |     setStep('wiping');
+  116 |     setError(null);
+  117 |     try   { await onByok(); setStep('done'); }
+  118 |     catch (e: any) { setError(e.message || 'Something went wrong. Restart the app.'); setStep('choose'); }
+  119 |   };
+  120 | 
+  121 |   return (
+  122 |     <>
+  123 |       <style>{`
+  124 |         @keyframes fm-border {
+  125 |           0%,100% { background-position:0% 50%; }
+  126 |           50%      { background-position:100% 50%; }
+  127 |         }
+  128 |         .fm-ring {
+  129 |           background: linear-gradient(145deg,rgba(139,92,246,.7),rgba(99,102,241,.52),rgba(139,92,246,.7));
+  130 |           background-size:300% 300%;
+  131 |           animation:fm-border 7s ease infinite;
+  132 |         }
+  133 |         .fm-ring-r { background:linear-gradient(145deg,rgba(139,92,246,.55),rgba(99,102,241,.4)); }
+  134 |       `}</style>
+  135 | 
+  136 |       {/* Backdrop */}
+  137 |       <div style={{
+  138 |         position:'fixed', inset:0, zIndex:9999,
+  139 |         display:'flex', alignItems:'center', justifyContent:'center',
+  140 |         background:'radial-gradient(ellipse 80% 70% at 50% 50%,rgba(139,92,246,.07) 0%,rgba(0,0,0,.9) 100%)',
+  141 |         backdropFilter:'blur(12px)', WebkitBackdropFilter:'blur(12px)',
+  142 |         fontFamily: F,
+  143 |       } as React.CSSProperties}>
+  144 | 
+  145 |         {/* Iridescent ring */}
+  146 |         <motion.div
+  147 |           initial={reduced ? {opacity:0} : {opacity:0,scale:.95,y:20,filter:'blur(8px)'}}
+  148 |           animate={reduced ? {opacity:1} : {opacity:1,scale:1,  y:0, filter:'blur(0px)'}}
+  149 |           transition={{type:'spring',stiffness:280,damping:24,mass:.85}}
+  150 |           className={reduced ? 'fm-ring-r' : 'fm-ring'}
+  151 |           style={{padding:'1.5px',borderRadius:'24px',boxShadow:'0 56px 130px -24px rgba(0,0,0,.98),0 0 80px rgba(139,92,246,.05)'}}
+  152 |         >
+  153 |           {/* Card shell */}
+  154 |           <div style={{
+  155 |             position:'relative', width:'468px',
+  156 |             borderRadius:'23px',
+  157 |             background:'linear-gradient(158deg,rgba(12,9,22,.99) 0%,rgba(7,5,13,1) 100%)',
+  158 |           }}>
+  159 |             {/* Catch-light */}
+  160 |             <div aria-hidden style={{position:'absolute',top:0,left:0,right:0,height:'1px',background:'rgba(255,255,255,.12)',pointerEvents:'none',zIndex:5}} />
+  161 |             {/* Aurora pulse */}
+  162 |             {!reduced && (
+  163 |               <motion.div aria-hidden
+  164 |                 animate={{opacity:[.07,.16,.07]}}
+  165 |                 transition={{duration:7,repeat:Infinity,ease:'easeInOut'}}
+  166 |                 style={{position:'absolute',top:'-80px',left:'50%',transform:'translateX(-50%)',width:'440px',height:'280px',background:'radial-gradient(ellipse,rgba(139,92,246,.28) 0%,transparent 65%)',pointerEvents:'none',zIndex:1}}
+  167 |               />
+  168 |             )}
+  169 |             {/* Grain */}
+  170 |             <div aria-hidden style={{
+  171 |               position:'absolute',inset:0,borderRadius:'23px',pointerEvents:'none',zIndex:4,
+  172 |               opacity:.026,mixBlendMode:'overlay',
+  173 |               backgroundImage:`url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='300' height='300' filter='url(%23n)'/%3E%3C/svg%3E")`,
+  174 |               backgroundSize:'180px',
+  175 |             }} />
+  176 | 
+  177 |             <div style={{padding:'22px 22px 24px',position:'relative',zIndex:6}}>
+  178 |               {step==='wiping' && <WipingState />}
+  179 |               {step==='done'   && <DoneState onDone={onDone} />}
+  180 |               {step==='choose' && (
+  181 |                 <ChooseState
+  182 |                   usage={usage} error={error} reduced={reduced}
+  183 |                   onPro={()=>{ window.electronAPI?.convertTrial?.('pro')?.catch(()=>{}); openUrl(PLAN_PRO_URL); }}
+  184 |                   onMax={()=>{ window.electronAPI?.convertTrial?.('max')?.catch(()=>{}); openUrl(PLAN_MAX_URL); }}
+  185 |                   onUltra={()=>{ window.electronAPI?.convertTrial?.('ultra')?.catch(()=>{}); openUrl(PLAN_ULTRA_URL); }}
+  186 |                   onStandard={()=>{
+  187 |                     window.electronAPI?.convertTrial?.('standard')?.catch(()=>{});
+  188 |                     if (onStandard) onStandard().catch(()=>{});
+  189 |                     openUrl(PLAN_STANDARD_URL);
+  190 |                   }}
+  191 |                   onByok={handleByok}
+  192 |                 />
+  193 |               )}
+  194 |             </div>
+  195 |           </div>
+  196 |         </motion.div>
+  197 |       </div>
+  198 |     </>
+  199 |   );
+  200 | };
+  201 | 
+  202 | // ─── Choose ──────────────────────────────────────────────────
+  203 | 
+  204 | function ChooseState({ usage, error, reduced, onPro, onMax, onUltra, onStandard, onByok }: {
+  205 |   usage: {ai:number;stt_seconds:number;search:number};
+  206 |   error: string|null; reduced:boolean;
+  207 |   onPro:()=>void; onMax:()=>void; onUltra:()=>void; onStandard:()=>void; onByok:()=>void;
+  208 | }) {
+  209 |   const sttMin = (usage.stt_seconds/60).toFixed(1);
+  210 |   return (
+  211 |     <div style={{display:'flex',flexDirection:'column',gap:'10px'}}>
+  212 | 
+  213 |       {/* ── Header ─── */}
+  214 |       <div style={{display:'flex',alignItems:'center',gap:'10px',paddingBottom:'12px',borderBottom:`1px solid ${C.div}`}}>
+  215 |         <div style={{width:'34px',height:'34px',borderRadius:'10px',background:'rgba(139,92,246,.13)',border:'1px solid rgba(139,92,246,.22)',display:'flex',alignItems:'center',justifyContent:'center',flexShrink:0}}>
+  216 |           <NativelyLogoMark size={16} className="text-violet-400" />
+  217 |         </div>
+  218 |         <div>
+  219 |           <div style={{fontSize:'14px',fontWeight:650,color:C.t1,letterSpacing:'-.02em',lineHeight:1.2}}>Keep the momentum going</div>
+  220 |           <div style={{fontSize:'11.5px',color:C.t4,marginTop:'2px'}}>
+  221 |             {usage.ai} AI · {sttMin} min · {usage.search} searches used in your trial
+  222 |           </div>
+  223 |         </div>
+  224 |       </div>
+  225 | 
+  226 |       {/* ── Plans ─── */}
+  227 |       <div style={{display:'flex',flexDirection:'column',gap:'6px'}}>
+  228 | 
+  229 |         <HeroCard
+  230 |           title="Natively Pro" price="$15" period="/mo" icon={Zap}
+  231 |           spec="1,000 AI answers · 500 min live STT · 100 searches · Pro App included"
+  232 |           accent="violet" reduced={reduced} onClick={onPro}
+  233 |         />
+  234 | 
+  235 |         <div style={{display:'grid',gridTemplateColumns:'1fr 1fr',gap:'6px'}}>
+  236 |           <TierCard title="Max"   price="$25" period="/mo" icon={Brain}
+  237 |             spec="2,000 AI · 1,000 min · 200 searches · Pro App included"
+  238 |             badge="Best value" accent="indigo" onClick={onMax} />
+  239 |           <TierCard title="Ultra" price="$35" period="/mo" icon={Flame}
+  240 |             spec="3,000 AI · 2,000 min · 300 searches · Pro App included"
+  241 |             badge="Power" accent="amber" onClick={onUltra} />
+  242 |         </div>
+  243 | 
+  244 |         <TierCard title="Standard" price="$8" period="/mo" icon={Mic}
+  245 |             spec="500 AI · 200 min · 20 searches"
+  246 |             badge="No Pro App" badgeWarn accent="slate" onClick={onStandard} />
+  247 |       </div>
+  248 | 
+  249 |       {/* ── BYOK + trust ─── */}
+  250 |       <ByokRow onClick={onByok} />
+  251 | 
+  252 |       <div style={{display:'flex',alignItems:'center',justifyContent:'center',gap:'4px',marginTop:'-2px'}}>
+  253 |         <ShieldCheck size={9.5} strokeWidth={2} color={C.t3} />
+  254 |         <span style={{fontSize:'10px',color:C.t3}}>Cancel anytime · Secure checkout via Dodo Payments</span>
+  255 |       </div>
+  256 | 
+  257 |       {error && <p style={{fontSize:'11px',color:'rgba(248,113,113,.85)',textAlign:'center',margin:0}}>{error}</p>}
+  258 |     </div>
+  259 |   );
+  260 | }
+  261 | 
+  262 | // ─── Hero card (Pro) ──────────────────────────────────────────
+  263 | // Tesla spec language: name + inline badge + price anchor + one spec line + CTA.
+  264 | // Hover: lift 2px + border brightens + violet glow expands.
+  265 | 
+  266 | function HeroCard({ title, price, period, icon: Icon, spec, accent, reduced, onClick }: {
+  267 |   title:string; price:string; period:string; icon:React.ElementType;
+  268 |   spec:string; accent:'violet'; reduced:boolean; onClick:()=>void;
+  269 | }) {
+  270 |   const a = ACC[accent];
+  271 |   const [hov, setHov] = useState(false);
+  272 | 
+  273 |   return (
+  274 |     <div
+  275 |       onMouseEnter={() => setHov(true)}
+  276 |       onMouseLeave={() => setHov(false)}
+  277 |       style={{
+  278 |         borderRadius:'14px', overflow:'hidden',
+  279 |         border:`1px solid ${hov ? a.hoverBorder : a.cardBorder}`,
+  280 |         background: hov ? 'rgba(139,92,246,0.08)' : a.cardBg,
+  281 |         boxShadow: hov ? a.hoverGlow : a.cardGlow,
+  282 |         transform: hov && !reduced ? 'translateY(-2px)' : 'translateY(0)',
+  283 |         transition:`transform 220ms ${EASE}, border-color 220ms ${EASE}, box-shadow 220ms ${EASE}, background 220ms ${EASE}`,
+  284 |         cursor:'pointer',
+  285 |       }}
+  286 |     >
+  287 |       <div style={{padding:'12px 14px 14px'}}>
+  288 |         {/* Name + badge + price — single row */}
+  289 |         <div style={{display:'flex',alignItems:'center',justifyContent:'space-between',marginBottom:'7px'}}>
+  290 |           <div style={{display:'flex',alignItems:'center',gap:'7px'}}>
+  291 |             <Icon size={13} strokeWidth={1.75} color={a.iconColor} />
+  292 |             <span style={{fontSize:'13.5px',fontWeight:650,color:C.t1,letterSpacing:'-.018em'}}>{title}</span>
+  293 |             <span style={{
+  294 |               fontSize:'7.5px',fontWeight:720,letterSpacing:'.12em',textTransform:'uppercase',
+  295 |               color:a.bandText, background:a.bandBg, padding:'2px 6px', borderRadius:'4px',
+  296 |             }}>Popular</span>
+  297 |           </div>
+  298 |           <div style={{display:'flex',alignItems:'baseline',gap:'2px'}}>
+  299 |             <span style={{fontSize:'22px',fontWeight:760,color:C.t1,letterSpacing:'-.05em',lineHeight:1}}>{price}</span>
+  300 |             <span style={{fontSize:'10px',color:C.t4,fontWeight:400}}>{period}</span>
+  301 |           </div>
+  302 |         </div>
+  303 | 
+  304 |         {/* One spec line — the Tesla number */}
+  305 |         <div style={{fontSize:'11px',color:C.t3,letterSpacing:'-.005em',marginBottom:'11px',lineHeight:1.45}}>
+  306 |           {spec}
+  307 |         </div>
+  308 | 
+  309 |         {/* CTA */}
+  310 |         <motion.button
+  311 |           onClick={onClick}
+  312 |           whileHover={reduced?{}:{scale:1.008,filter:'brightness(1.09)'}}
+  313 |           whileTap={{scale:.982}}
+  314 |           style={{
+  315 |             position:'relative', width:'100%', height:'36px', overflow:'hidden',
+  316 |             display:'flex', alignItems:'center', justifyContent:'space-between',
+  317 |             padding:'0 16px', borderRadius:'9px', border:'none', cursor:'pointer',
+  318 |             background:a.btnBg, boxShadow:a.btnShadow, outline:'none', fontFamily:F,
+  319 |           }}
+  320 |         >
+  321 |           {!reduced && (
+  322 |             <motion.div aria-hidden
+  323 |               style={{position:'absolute',inset:0,pointerEvents:'none',background:'linear-gradient(90deg,transparent,rgba(255,255,255,.1),transparent)',transform:'skewX(-14deg)'}}
+  324 |               animate={{x:['-130%','230%']}}
+  325 |               transition={{duration:1.8,ease:'easeInOut',repeat:Infinity,repeatDelay:5.5}}
+  326 |             />
+  327 |           )}
+  328 |           <span style={{position:'relative',zIndex:1,fontSize:'12.5px',fontWeight:650,color:a.btnColor,letterSpacing:'-.015em'}}>
+  329 |             Start {title}
+  330 |           </span>
+  331 |           <motion.span style={{position:'relative',zIndex:1,display:'flex',alignItems:'center'}}
+  332 |             animate={reduced?{}:{x:hov?3:0}} transition={{duration:.16}}>
+  333 |             <ArrowRight size={13} strokeWidth={2.3} color="rgba(255,255,255,.9)" />
+  334 |           </motion.span>
+  335 |         </motion.button>
+  336 |       </div>
+  337 |     </div>
+  338 |   );
+  339 | }
+  340 | 
+  341 | // ─── Tier card (Max / Ultra) ──────────────────────────────────
+  342 | // Same anatomy as HeroCard but compact — no band, smaller price.
+  343 | 
+  344 | function TierCard({ title, price, period, icon: Icon, spec, accent, badge, badgeWarn, onClick }: {
+  345 |   title:string; price:string; period:string; icon:React.ElementType;
+  346 |   spec:string; accent:'indigo'|'amber'|'slate'; badge:string|null; badgeWarn?:boolean; onClick:()=>void;
+  347 | }) {
+  348 |   const a = ACC[accent];
+  349 |   const [hov, setHov] = useState(false);
+  350 |   const reduced = useReducedMotion() ?? false;
+  351 | 
+  352 |   return (
+  353 |     <div
+  354 |       onMouseEnter={() => setHov(true)}
+  355 |       onMouseLeave={() => setHov(false)}
+  356 |       style={{
+  357 |         borderRadius:'13px', padding:'11px 13px 13px',
+  358 |         border:`1px solid ${hov ? a.hoverBorder : a.cardBorder}`,
+  359 |         background: hov
+  360 |           ? (accent==='indigo' ? 'rgba(99,102,241,0.08)' : accent==='amber' ? 'rgba(251,191,36,0.07)' : 'rgba(148,163,184,0.07)')
+  361 |           : a.cardBg,
+  362 |         boxShadow: hov ? a.hoverGlow : 'none',
+  363 |         transform: hov && !reduced ? 'translateY(-2px)' : 'translateY(0)',
+  364 |         transition:`transform 220ms ${EASE}, border-color 220ms ${EASE}, box-shadow 220ms ${EASE}, background 220ms ${EASE}`,
+  365 |         display:'flex', flexDirection:'column', gap:'8px', cursor:'pointer',
+  366 |       }}
+  367 |     >
+  368 |       {/* Name + badge + price */}
+  369 |       <div style={{display:'flex',alignItems:'center',justifyContent:'space-between'}}>
+  370 |         <div style={{display:'flex',alignItems:'center',gap:'6px'}}>
+  371 |           <Icon size={12} strokeWidth={1.75} color={a.iconColor} />
+  372 |           <span style={{fontSize:'13px',fontWeight:640,color:C.t1,letterSpacing:'-.015em'}}>{title}</span>
+  373 |           {badge && (
+  374 |             <span style={{
+  375 |               fontSize:'7.5px',fontWeight:720,letterSpacing:'.08em',textTransform:'uppercase',
+  376 |               color: badgeWarn
+  377 |                 ? 'rgba(148,163,184,0.7)'
+  378 |                 : accent==='indigo' ? '#818CF8' : a.iconColor,
+  379 |               background: badgeWarn
+  380 |                 ? 'rgba(148,163,184,0.06)'
+  381 |                 : accent==='indigo' ? 'rgba(99,102,241,0.12)' : 'rgba(251,191,36,.1)',
+  382 |               border: `1px solid ${badgeWarn ? 'rgba(148,163,184,0.15)' : accent==='indigo' ? 'rgba(99,102,241,0.25)' : 'rgba(251,191,36,.22)'}`,
+  383 |               padding:'1.5px 5px', borderRadius:'4px',
+  384 |             }}>{badge}</span>
+  385 |           )}
+  386 |         </div>
+  387 |         <div style={{display:'flex',alignItems:'baseline',gap:'2px'}}>
+  388 |           <span style={{fontSize:'18px',fontWeight:740,color:C.t1,letterSpacing:'-.04em',lineHeight:1}}>{price}</span>
+  389 |           <span style={{fontSize:'9.5px',color:C.t4}}>{period}</span>
+  390 |         </div>
+  391 |       </div>
+  392 | 
+  393 |       {/* Spec line */}
+  394 |       <div style={{fontSize:'10.5px',color:C.t3,letterSpacing:'-.005em',lineHeight:1.4}}>{spec}</div>
+  395 | 
+  396 |       {/* Button */}
+  397 |       <button
+  398 |         onClick={onClick}
+  399 |         style={{
+  400 |           width:'100%', height:'29px', display:'flex', alignItems:'center', justifyContent:'center', gap:'4px',
+  401 |           borderRadius:'7px', border:'none', cursor:'pointer', fontFamily:F,
+  402 |           background: hov
+  403 |             ? (accent==='indigo' ? 'rgba(99,102,241,0.9)' : accent==='amber' ? 'rgba(217,119,6,0.95)' : 'rgba(100,116,139,0.55)')
+  404 |             : a.btnBg,
+  405 |           boxShadow:a.btnShadow,
+  406 |           fontSize:'11.5px', fontWeight:640, color:a.btnColor,
+  407 |           transition:`background 180ms ${EASE}`,
+  408 |         }}
+  409 |       >
+  410 |         Start {title} <ArrowRight size={10} strokeWidth={2.3} />
+  411 |       </button>
+  412 |     </div>
+  413 |   );
+  414 | }
+  415 | 
+  416 | // ─── Slim card (Standard) ────────────────────────────────────
+  417 | // Single horizontal row — lift + border on hover.
+  418 | 
+  419 | function SlimCard({ title, price, icon: Icon, spec, accent, onClick }: {
+  420 |   title:string; price:string; icon:React.ElementType;
+  421 |   spec:string; accent:'slate'; onClick:()=>void;
+  422 | }) {
+  423 |   const a = ACC[accent];
+  424 |   const [hov, setHov] = useState(false);
+  425 |   const reduced = useReducedMotion() ?? false;
+  426 | 
+  427 |   return (
+  428 |     <div
+  429 |       onMouseEnter={() => setHov(true)}
+  430 |       onMouseLeave={() => setHov(false)}
+  431 |       style={{
+  432 |         borderRadius:'11px', padding:'10px 13px',
+  433 |         border:`1px solid ${hov ? a.hoverBorder : a.cardBorder}`,
+  434 |         background: hov ? 'rgba(148,163,184,0.07)' : a.cardBg,
+  435 |         boxShadow: hov ? a.hoverGlow : 'none',
+  436 |         transform: hov && !reduced ? 'translateY(-1px)' : 'translateY(0)',
+  437 |         transition:`transform 200ms ${EASE}, border-color 200ms ${EASE}, box-shadow 200ms ${EASE}, background 200ms ${EASE}`,
+  438 |         display:'flex', alignItems:'center', gap:'10px', cursor:'pointer',
+  439 |       }}
+  440 |     >
+  441 |       <Icon size={12} strokeWidth={1.75} color={hov ? 'rgba(148,163,184,1)' : a.iconColor} style={{flexShrink:0}} />
+  442 |       <div style={{flex:1,minWidth:0,display:'flex',alignItems:'baseline',gap:'8px'}}>
+  443 |         <span style={{fontSize:'12.5px',fontWeight:630,color:C.t1,letterSpacing:'-.015em',flexShrink:0}}>{title}</span>
+  444 |         <span style={{fontSize:'10px',color:C.t4,flexShrink:0}}>{price}</span>
+  445 |         <span style={{fontSize:'10px',color:C.t4,overflow:'hidden',textOverflow:'ellipsis',whiteSpace:'nowrap'}}>{spec}</span>
+  446 |       </div>
+  447 |       <button
+  448 |         onClick={onClick}
+  449 |         style={{
+  450 |           flexShrink:0, height:'28px', padding:'0 12px',
+  451 |           borderRadius:'7px', border:`1px solid ${hov ? a.hoverBorder : a.cardBorder}`,
+  452 |           cursor:'pointer', fontFamily:F,
+  453 |           background: hov ? 'rgba(148,163,184,0.16)' : a.btnBg,
+  454 |           fontSize:'11.5px', fontWeight:630,
+  455 |           color: hov ? 'rgba(226,232,240,0.95)' : a.btnColor,
+  456 |           transition:`background 200ms ${EASE}, border-color 200ms ${EASE}, color 200ms ${EASE}`,
+  457 |           display:'flex', alignItems:'center', gap:'4px',
+  458 |         }}
+  459 |       >
+  460 |         Start <ArrowRight size={9} strokeWidth={2.3} />
+  461 |       </button>
+  462 |     </div>
+  463 |   );
+  464 | }
+  465 | 
+  466 | // ─── BYOK row ─────────────────────────────────────────────────
+  467 | 
+  468 | function ByokRow({ onClick }: { onClick:()=>void }) {
+  469 |   const [hov, setHov] = useState(false);
+  470 |   const reduced = useReducedMotion() ?? false;
+  471 |   return (
+  472 |     <div style={{borderTop:`1px solid ${C.div}`,paddingTop:'8px'}}>
+  473 |       <button
+  474 |         onClick={onClick}
+  475 |         onMouseEnter={() => setHov(true)}
+  476 |         onMouseLeave={() => setHov(false)}
+  477 |         style={{
+  478 |           width:'100%', display:'flex', alignItems:'center', gap:'10px',
+  479 |           padding:'9px 12px', borderRadius:'10px',
+  480 |           border:`1px solid ${hov ? 'rgba(255,255,255,0.12)' : 'rgba(255,255,255,0.07)'}`,
+  481 |           cursor:'pointer',
+  482 |           background: hov ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.03)',
+  483 |           transform: hov && !reduced ? 'translateY(-1px)' : 'translateY(0)',
+  484 |           transition:`background 180ms ${EASE}, border-color 180ms ${EASE}, transform 180ms ${EASE}`,
+  485 |           textAlign:'left', fontFamily:F,
+  486 |         }}
+  487 |       >
+  488 |         <div style={{
+  489 |           width:'26px',height:'26px',borderRadius:'7px',flexShrink:0,
+  490 |           background: hov ? 'rgba(255,255,255,.1)' : 'rgba(255,255,255,.06)',
+  491 |           border:`1px solid ${hov ? 'rgba(255,255,255,0.15)' : C.div}`,
+  492 |           display:'flex',alignItems:'center',justifyContent:'center',
+  493 |           transition:`background 180ms ${EASE}, border-color 180ms ${EASE}`,
+  494 |         }}>
+  495 |           <Key size={11} strokeWidth={1.75} color={hov ? C.t2 : C.t3} />
+  496 |         </div>
+  497 |         <div style={{flex:1}}>
+  498 |           <div style={{display:'flex',alignItems:'center',gap:'7px'}}>
+  499 |             <span style={{fontSize:'12px',fontWeight:580,color:hov ? C.t1 : C.t2,transition:`color 180ms ${EASE}`}}>
+  500 |               Use my own API keys
+  501 |             </span>
+  502 |             <span style={{fontSize:'7.5px',fontWeight:700,letterSpacing:'.08em',textTransform:'uppercase',color:C.t4,border:`1px solid rgba(255,255,255,0.12)`,padding:'1.5px 4px',borderRadius:'3px'}}>free</span>
+  503 |           </div>
+  504 |           <div style={{fontSize:'10.5px',color:C.t4,marginTop:'1px'}}>
+  505 |             Natively API disabled · No Pro features
+  506 |           </div>
+  507 |         </div>
+  508 |         <ArrowRight size={11} strokeWidth={2} color={hov ? C.t2 : C.t3} style={{flexShrink:0,transition:`color 180ms ${EASE}`}} />
+  509 |       </button>
+  510 |     </div>
+  511 |   );
+  512 | }
+  513 | 
+  514 | // ─── Intermediate states ──────────────────────────────────────
+  515 | 
+  516 | function WipingState() {
+  517 |   return (
+  518 |     <div style={{padding:'52px 28px',display:'flex',flexDirection:'column',alignItems:'center',gap:'18px',textAlign:'center'}}>
+  519 |       <motion.div animate={{rotate:360}} transition={{duration:1,repeat:Infinity,ease:'linear'}}>
+  520 |         <Loader2 size={24} strokeWidth={1.5} color={C.t4} />
+  521 |       </motion.div>
+  522 |       <div>
+  523 |         <div style={{fontSize:'14px',fontWeight:560,color:C.t2,marginBottom:'6px',fontFamily:F}}>Cleaning up trial data…</div>
+  524 |         <div style={{fontSize:'12px',color:C.t4,lineHeight:1.6,fontFamily:F}}>Wiping cached company research and Pro data.</div>
+  525 |       </div>
+  526 |     </div>
+  527 |   );
+  528 | }
+  529 | 
+  530 | function DoneState({ onDone }: { onDone?:()=>void }) {
+  531 |   return (
+  532 |     <div style={{padding:'52px 28px',display:'flex',flexDirection:'column',alignItems:'center',gap:'18px',textAlign:'center'}}>
+  533 |       <div style={{width:'52px',height:'52px',borderRadius:'50%',background:'rgba(52,211,153,.1)',border:'1px solid rgba(52,211,153,.2)',display:'flex',alignItems:'center',justifyContent:'center'}}>
+  534 |         <CheckCircle size={22} strokeWidth={1.5} color="#34D399" />
+  535 |       </div>
+  536 |       <div>
+  537 |         <div style={{fontSize:'15px',fontWeight:600,color:C.t1,marginBottom:'6px',fontFamily:F}}>All set.</div>
+  538 |         <div style={{fontSize:'12.5px',color:C.t3,lineHeight:1.65,maxWidth:'240px',margin:'0 auto',fontFamily:F}}>
+  539 |           Trial data wiped. Add your API keys in Settings → AI Providers to get started.
+  540 |         </div>
+  541 |       </div>
+  542 |       {onDone && (
+  543 |         <button
+  544 |           onClick={onDone}
+  545 |           style={{
+  546 |             padding:'9px 24px', borderRadius:'10px', border:`1px solid ${C.div}`, cursor:'pointer',
+  547 |             background:'rgba(255,255,255,.06)', fontSize:'12.5px', fontWeight:560,
+  548 |             color:C.t3, fontFamily:F, transition:'background 150ms,color 150ms',
+  549 |           }}
+  550 |           onMouseEnter={e=>{e.currentTarget.style.background='rgba(255,255,255,.1)';e.currentTarget.style.color=C.t2;}}
+  551 |           onMouseLeave={e=>{e.currentTarget.style.background='rgba(255,255,255,.06)';e.currentTarget.style.color=C.t3;}}
+  552 |         >
+  553 |           Continue →
+  554 |         </button>
+  555 |       )}
+  556 |     </div>
+  557 |   );
+  558 | }
+
+===== FILE: src/components/trial/TrialPromoToaster.tsx | total lines: 334 =====
+    1 | // src/components/trial/TrialPromoToaster.tsx
+    2 | //
+    3 | // Skills: ui-ux-pro-max · ui-design-system · canvas-designer · frontend-design · ux-researcher-designer
+    4 | //
+    5 | // Premium Apple-inspired trial offer card.
+    6 | // Shows 5 seconds after launcher is visible on non-first launches,
+    7 | // when no Natively API key is stored and no trial is active.
+    8 | // Violet/purple accent — consistent with the trial brand throughout the app.
+    9 | 
+   10 | import React, { useState, useEffect } from 'react';
+   11 | import { motion, AnimatePresence, useReducedMotion } from 'framer-motion';
+   12 | import { X, ArrowRight, Zap, Mic, Search, Clock } from 'lucide-react';
+   13 | 
+   14 | const STORAGE_KEY      = 'natively_trial_promo_ts';
+   15 | const PERMS_KEY        = 'natively_perms_shown_v1';
+   16 | const STARTUP_DELAY_MS = 10_000;
+   17 | const COOLDOWN_DAYS    = 7;
+   18 | 
+   19 | // ─── Design tokens ────────────────────────────────────────────
+   20 | const T = {
+   21 |   font:    '-apple-system, BlinkMacSystemFont, "SF Pro Display", system-ui, sans-serif',
+   22 |   violet:  '#8B5CF6',
+   23 |   violetB: '#7C3AED',
+   24 |   violetD: '#5B21B6',
+   25 |   violetG: 'rgba(139,92,246,0.40)',
+   26 |   violet2: 'rgba(139,92,246,0.18)',
+   27 |   t1: '#FFFFFF',
+   28 |   t2: 'rgba(255,255,255,0.72)',
+   29 |   t3: 'rgba(255,255,255,0.44)',
+   30 |   t4: 'rgba(255,255,255,0.24)',
+   31 |   glass:  'rgba(255,255,255,0.04)',
+   32 |   rule:   'rgba(255,255,255,0.08)',
+   33 | };
+   34 | 
+   35 | const GT: React.CSSProperties = {
+   36 |   background: 'linear-gradient(140deg, #FFFFFF 20%, rgba(196,181,253,0.92) 100%)',
+   37 |   WebkitBackgroundClip: 'text',
+   38 |   WebkitTextFillColor: 'transparent',
+   39 |   backgroundClip: 'text',
+   40 | };
+   41 | 
+   42 | const STAGGER = { hidden: {}, show: { transition: { staggerChildren: 0.07, delayChildren: 0.12 } } };
+   43 | const ITEM    = {
+   44 |   hidden: { opacity: 0, y: 14, filter: 'blur(4px)' },
+   45 |   show:   { opacity: 1, y: 0,  filter: 'blur(0px)', transition: { duration: 0.5, ease: [0.22, 1, 0.36, 1] as any } },
+   46 | };
+   47 | 
+   48 | interface Props {
+   49 |   isOpen:         boolean;
+   50 |   hasNativelyKey: boolean;
+   51 |   hasTrialToken:  boolean;
+   52 |   onDismiss:      () => void;
+   53 |   onStartTrial:   () => Promise<void>;
+   54 |   onManualSetup:  () => void;   // dismiss + open settings
+   55 | }
+   56 | 
+   57 | export const TrialPromoToaster: React.FC<Props> = ({
+   58 |   isOpen, hasNativelyKey, hasTrialToken, onDismiss, onStartTrial, onManualSetup,
+   59 | }) => {
+   60 |   const [visible,  setVisible]  = useState(false);
+   61 |   const [starting, setStarting] = useState(false);
+   62 |   const [error,    setError]    = useState<string | null>(null);
+   63 |   const reduced = useReducedMotion() ?? false;
+   64 | 
+   65 |   useEffect(() => {
+   66 |     if (!isOpen) { setVisible(false); return; }
+   67 | 
+   68 |     // Don't show if user has a key or trial already
+   69 |     if (hasNativelyKey || hasTrialToken) return;
+   70 | 
+   71 |     // Don't show on very first launch (permissions toaster shows instead)
+   72 |     const permsShown = localStorage.getItem(PERMS_KEY);
+   73 |     if (!permsShown) return;
+   74 | 
+   75 |     // Cooldown check
+   76 |     const lastShown = parseInt(localStorage.getItem(STORAGE_KEY) || '0', 10);
+   77 |     if (lastShown && Date.now() - lastShown < COOLDOWN_DAYS * 86_400_000) return;
+   78 | 
+   79 |     const t = setTimeout(() => setVisible(true), STARTUP_DELAY_MS);
+   80 |     return () => clearTimeout(t);
+   81 |   }, [isOpen, hasNativelyKey, hasTrialToken]);
+   82 | 
+   83 |   const handleDismiss = () => {
+   84 |     localStorage.setItem(STORAGE_KEY, String(Date.now()));
+   85 |     setVisible(false);
+   86 |     onDismiss();
+   87 |   };
+   88 | 
+   89 |   const handleStartTrial = async () => {
+   90 |     setStarting(true);
+   91 |     setError(null);
+   92 |     try {
+   93 |       await onStartTrial();
+   94 |       localStorage.setItem(STORAGE_KEY, String(Date.now()));
+   95 |       setVisible(false);
+   96 |     } catch (e: any) {
+   97 |       setError(e.message || 'Could not start trial. Check your connection.');
+   98 |       setStarting(false);
+   99 |     }
+  100 |   };
+  101 | 
+  102 |   const handleManual = () => {
+  103 |     localStorage.setItem(STORAGE_KEY, String(Date.now()));
+  104 |     setVisible(false);
+  105 |     onManualSetup();
+  106 |   };
+  107 | 
+  108 |   if (!visible) return null;
+  109 | 
+  110 |   return (
+  111 |     <AnimatePresence>
+  112 |       <style>{`
+  113 |         @keyframes trial-border-flow {
+  114 |           0%, 100% { background-position: 0% 50%; }
+  115 |           50%       { background-position: 100% 50%; }
+  116 |         }
+  117 |         .trial-border {
+  118 |           background: linear-gradient(145deg,
+  119 |             rgba(139,92,246,0.80),
+  120 |             rgba(109,40,217,0.65),
+  121 |             rgba(167,139,250,0.72),
+  122 |             rgba(139,92,246,0.80)
+  123 |           );
+  124 |           background-size: 300% 300%;
+  125 |           animation: trial-border-flow 6s ease infinite;
+  126 |         }
+  127 |         .trial-border-reduced {
+  128 |           background: linear-gradient(145deg, rgba(139,92,246,0.65), rgba(109,40,217,0.5), rgba(167,139,250,0.58));
+  129 |         }
+  130 |       `}</style>
+  131 | 
+  132 |       {/* Backdrop */}
+  133 |       <motion.div
+  134 |         key="trial-backdrop"
+  135 |         initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}
+  136 |         transition={{ duration: 0.24 }}
+  137 |         style={{
+  138 |           position: 'fixed', inset: 0, zIndex: 9998,
+  139 |           display: 'flex', alignItems: 'center', justifyContent: 'center',
+  140 |           background: 'radial-gradient(ellipse 80% 70% at 50% 50%, rgba(139,92,246,0.08) 0%, rgba(0,0,0,0.84) 100%)',
+  141 |           backdropFilter: 'blur(8px)', WebkitBackdropFilter: 'blur(8px)',
+  142 |         } as React.CSSProperties}
+  143 |         onClick={e => { if (e.target === e.currentTarget) handleDismiss(); }}
+  144 |       >
+  145 |         {/* Border wrapper */}
+  146 |         <motion.div
+  147 |           key="trial-card"
+  148 |           initial={reduced ? { opacity: 0 } : { opacity: 0, scale: 0.93, y: 22, filter: 'blur(10px)' }}
+  149 |           animate={reduced ? { opacity: 1 } : { opacity: 1, scale: 1,    y: 0,  filter: 'blur(0px)' }}
+  150 |           exit={   reduced ? { opacity: 0 } : { opacity: 0, scale: 0.95, y: 14, filter: 'blur(4px)' }}
+  151 |           transition={{ type: 'spring', stiffness: 290, damping: 25, mass: 0.82 }}
+  152 |           className={reduced ? 'trial-border-reduced' : 'trial-border'}
+  153 |           style={{ padding: '1.5px', borderRadius: '23px', boxShadow: '0 48px 120px -20px rgba(0,0,0,0.95), 0 0 80px rgba(139,92,246,0.07)' }}
+  154 |         >
+  155 |           <div style={{
+  156 |             position: 'relative', width: '452px', borderRadius: '22px', overflow: 'hidden',
+  157 |             background: 'linear-gradient(155deg, rgba(11,8,20,0.99) 0%, rgba(6,5,12,1) 100%)',
+  158 |             fontFamily: T.font,
+  159 |           }}>
+  160 |             {/* Catch-light */}
+  161 |             <div aria-hidden style={{ position: 'absolute', top: 0, left: 0, right: 0, height: '1px', background: 'rgba(255,255,255,0.12)', pointerEvents: 'none', zIndex: 5 }} />
+  162 | 
+  163 |             {/* Aurora — violet pulse */}
+  164 |             {!reduced && (
+  165 |               <motion.div aria-hidden
+  166 |                 animate={{ opacity: [0.1, 0.22, 0.1] }}
+  167 |                 transition={{ duration: 6.5, repeat: Infinity, ease: 'easeInOut' }}
+  168 |                 style={{ position: 'absolute', top: '-110px', left: '50%', transform: 'translateX(-50%)', width: '460px', height: '320px', background: 'radial-gradient(ellipse, rgba(139,92,246,0.35) 0%, transparent 62%)', pointerEvents: 'none', zIndex: 1 }}
+  169 |               />
+  170 |             )}
+  171 | 
+  172 |             {/* Grain */}
+  173 |             <div aria-hidden style={{
+  174 |               position: 'absolute', inset: 0, borderRadius: '22px', pointerEvents: 'none', zIndex: 4, opacity: 0.028, mixBlendMode: 'overlay',
+  175 |               backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='300' height='300'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.8' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='300' height='300' filter='url(%23n)'/%3E%3C/svg%3E")`,
+  176 |               backgroundSize: '180px 180px',
+  177 |             }} />
+  178 | 
+  179 |             <div style={{ padding: '28px 30px 30px', position: 'relative', zIndex: 6 }}>
+  180 |               {/* Header */}
+  181 |               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '26px', paddingBottom: '16px', borderBottom: `1px solid ${T.rule}` }}>
+  182 |                 <span style={{ fontSize: '10.5px', fontWeight: 660, letterSpacing: '0.15em', textTransform: 'uppercase', color: T.t2 }}>
+  183 |                   Natively API
+  184 |                 </span>
+  185 |                 <button onClick={handleDismiss} aria-label="Dismiss"
+  186 |                   style={{ background: 'none', border: 'none', cursor: 'pointer', width: '28px', height: '28px', display: 'flex', alignItems: 'center', justifyContent: 'center', borderRadius: '50%', opacity: 0.35, padding: 0, transition: 'opacity 150ms, background 150ms' }}
+  187 |                   onMouseEnter={e => { e.currentTarget.style.opacity = '0.8'; e.currentTarget.style.background = 'rgba(255,255,255,0.1)'; }}
+  188 |                   onMouseLeave={e => { e.currentTarget.style.opacity = '0.35'; e.currentTarget.style.background = 'transparent'; }}>
+  189 |                   <X size={13} strokeWidth={2.3} color="#fff" />
+  190 |                 </button>
+  191 |               </div>
+  192 | 
+  193 |               <motion.div variants={STAGGER} initial="hidden" animate="show" style={{ display: 'flex', flexDirection: 'column', gap: '22px' }}>
+  194 | 
+  195 |                 {/* Hero — large "10" number */}
+  196 |                 <motion.div variants={ITEM} style={{ textAlign: 'center' }}>
+  197 |                   <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'center', gap: '10px', marginBottom: '16px' }}>
+  198 |                     <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px' }}>
+  199 |                       {/* Pulsing clock icon above number */}
+  200 |                       {!reduced && (
+  201 |                         <motion.div
+  202 |                           animate={{ opacity: [0.6, 1, 0.6] }}
+  203 |                           transition={{ duration: 3, repeat: Infinity, ease: 'easeInOut' }}
+  204 |                           style={{ position: 'absolute', marginTop: '-8px' }}
+  205 |                         />
+  206 |                       )}
+  207 |                       <span style={{
+  208 |                         fontSize: '88px', fontWeight: 800, lineHeight: 1, letterSpacing: '-0.055em',
+  209 |                         color: T.violet, fontFamily: T.font,
+  210 |                         textShadow: `0 0 64px ${T.violetG}, 0 0 120px rgba(139,92,246,0.2)`,
+  211 |                       }}>
+  212 |                         10
+  213 |                       </span>
+  214 |                       <div style={{ paddingBottom: '14px', display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: '2px' }}>
+  215 |                         <span style={{ fontSize: '16px', fontWeight: 700, color: 'rgba(167,139,250,0.9)', letterSpacing: '-0.02em', lineHeight: 1 }}>min</span>
+  216 |                         <span style={{ fontSize: '10px', fontWeight: 600, color: T.t4, textTransform: 'uppercase', letterSpacing: '0.1em' }}>free</span>
+  217 |                       </div>
+  218 |                     </div>
+  219 |                   </div>
+  220 | 
+  221 |                   <h2 style={{ ...GT, fontSize: '21px', fontWeight: 720, letterSpacing: '-0.03em', lineHeight: 1.2, margin: '0 0 9px' }}>
+  222 |                     Try everything. No card needed.
+  223 |                   </h2>
+  224 |                   <p style={{ fontSize: '13px', lineHeight: 1.66, color: T.t3, margin: '0 auto', maxWidth: '330px' }}>
+  225 |                     Full Natively API access — AI chat, meeting transcription, and company research — free for 30 minutes. Bound to this device. No sign-in.
+  226 |                   </p>
+  227 |                 </motion.div>
+  228 | 
+  229 |                 {/* Feature chips */}
+  230 |                 <motion.div variants={ITEM}>
+  231 |                   <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: '8px' }}>
+  232 |                     {[
+  233 |                       { icon: Zap,    label: 'AI Chat',       sub: '10 requests' },
+  234 |                       { icon: Mic,    label: 'Transcription', sub: '10 min STT' },
+  235 |                       { icon: Search, label: 'Research',      sub: '2 searches' },
+  236 |                     ].map(({ icon: Icon, label, sub }) => (
+  237 |                       <div key={label} style={{
+  238 |                         padding: '12px 14px', borderRadius: '12px',
+  239 |                         background: T.glass, border: `1px solid ${T.rule}`,
+  240 |                         display: 'flex', flexDirection: 'column', gap: '6px',
+  241 |                         position: 'relative', overflow: 'hidden',
+  242 |                       }}>
+  243 |                         {/* Violet top accent stripe */}
+  244 |                         <div aria-hidden style={{ position: 'absolute', top: 0, left: 0, right: 0, height: '2px', background: 'linear-gradient(90deg, rgba(139,92,246,0.7), transparent 70%)' }} />
+  245 |                         <div style={{ width: '28px', height: '28px', borderRadius: '8px', background: T.violet2, border: '1px solid rgba(139,92,246,0.22)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+  246 |                           <Icon size={13} strokeWidth={1.8} color={T.violet} />
+  247 |                         </div>
+  248 |                         <div>
+  249 |                           <div style={{ fontSize: '12px', fontWeight: 620, color: T.t1, letterSpacing: '-0.01em', fontFamily: T.font }}>{label}</div>
+  250 |                           <div style={{ fontSize: '10.5px', color: T.t4, marginTop: '1px', fontFamily: T.font }}>{sub}</div>
+  251 |                         </div>
+  252 |                       </div>
+  253 |                     ))}
+  254 |                   </div>
+  255 |                 </motion.div>
+  256 | 
+  257 |                 {/* CTAs */}
+  258 |                 <motion.div variants={ITEM} style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+  259 |                   <VioletCTA
+  260 |                     label={starting ? 'Starting trial…' : 'Start free trial'}
+  261 |                     onClick={handleStartTrial}
+  262 |                     disabled={starting}
+  263 |                     reduced={reduced}
+  264 |                   />
+  265 |                   {error && (
+  266 |                     <p style={{ fontSize: '11px', color: 'rgba(248,113,113,0.85)', textAlign: 'center', margin: 0, fontFamily: T.font }}>
+  267 |                       {error}
+  268 |                     </p>
+  269 |                   )}
+  270 |                   <button onClick={handleManual}
+  271 |                     style={{ background: 'none', border: 'none', cursor: 'pointer', fontSize: '12px', color: T.t4, fontFamily: T.font, padding: '4px 0', width: '100%', textAlign: 'center', transition: 'color 150ms' }}
+  272 |                     onMouseEnter={e => (e.currentTarget.style.color = T.t3)}
+  273 |                     onMouseLeave={e => (e.currentTarget.style.color = T.t4)}
+  274 |                   >
+  275 |                     I'll set up manually
+  276 |                   </button>
+  277 |                 </motion.div>
+  278 |               </motion.div>
+  279 |             </div>
+  280 |           </div>
+  281 |         </motion.div>
+  282 |       </motion.div>
+  283 |     </AnimatePresence>
+  284 |   );
+  285 | };
+  286 | 
+  287 | // ─── Violet CTA button ────────────────────────────────────────
+  288 | const VioletCTA: React.FC<{ label: string; onClick: () => void; disabled: boolean; reduced: boolean }> = ({ label, onClick, disabled, reduced }) => {
+  289 |   const [hovered, setHovered] = useState(false);
+  290 |   return (
+  291 |     <motion.button
+  292 |       onClick={onClick}
+  293 |       disabled={disabled}
+  294 |       onHoverStart={() => setHovered(true)}
+  295 |       onHoverEnd={() => setHovered(false)}
+  296 |       whileHover={reduced || disabled ? {} : { scale: 1.012, filter: 'brightness(1.06)' }}
+  297 |       whileTap={{ scale: 0.983 }}
+  298 |       style={{
+  299 |         position: 'relative', width: '100%', height: '54px', overflow: 'hidden',
+  300 |         display: 'flex', alignItems: 'center', justifyContent: 'space-between',
+  301 |         padding: '0 22px', borderRadius: '14px', border: 'none',
+  302 |         background: disabled
+  303 |           ? 'rgba(139,92,246,0.3)'
+  304 |           : 'linear-gradient(135deg, #8B5CF6 0%, #7C3AED 50%, #6D28D9 100%)',
+  305 |         boxShadow: disabled ? 'none' : `0 0 0 1px rgba(109,40,217,0.45), 0 10px 32px rgba(139,92,246,0.38), inset 0 1px 0 rgba(255,255,255,0.16)`,
+  306 |         cursor: disabled ? 'wait' : 'pointer', fontFamily: T.font, outline: 'none',
+  307 |         opacity: disabled ? 0.65 : 1,
+  308 |       }}
+  309 |     >
+  310 |       {/* Shimmer */}
+  311 |       {!reduced && !disabled && (
+  312 |         <motion.div aria-hidden
+  313 |           style={{
+  314 |             position: 'absolute', inset: 0, pointerEvents: 'none',
+  315 |             background: 'linear-gradient(90deg, transparent 0%, rgba(255,255,255,0.12) 50%, transparent 100%)',
+  316 |             transform: 'skewX(-14deg)',
+  317 |           }}
+  318 |           animate={{ x: ['-130%', '230%'] }}
+  319 |           transition={{ duration: 1.8, ease: 'easeInOut', repeat: Infinity, repeatDelay: 5.5 }}
+  320 |         />
+  321 |       )}
+  322 |       <span style={{ position: 'relative', zIndex: 1, fontSize: '14px', fontWeight: 660, color: '#fff', letterSpacing: '-0.016em' }}>
+  323 |         {label}
+  324 |       </span>
+  325 |       <motion.span
+  326 |         style={{ position: 'relative', zIndex: 1, display: 'flex', alignItems: 'center' }}
+  327 |         animate={reduced ? {} : { x: hovered ? 4 : 0 }}
+  328 |         transition={{ duration: 0.2, ease: 'easeOut' }}
+  329 |       >
+  330 |         <ArrowRight size={16} strokeWidth={2.4} color="rgba(255,255,255,0.9)" />
+  331 |       </motion.span>
+  332 |     </motion.button>
+  333 |   );
+  334 | };
+
+===== FILE: src/components/ui/ChannelCard.tsx | total lines: 151 =====
+    1 | import React, { useState } from 'react';
+    2 | import type { SttErrorCategory } from '../../lib/sttErrorMapper';
+    3 | 
+    4 | interface ChannelCardProps {
+    5 |     /** Channel name displayed in header */
+    6 |     name: string;
+    7 |     /** Channel status */
+    8 |     status: 'connected' | 'reconnecting' | 'failed';
+    9 |     /** STT provider name (e.g. 'google', 'openai', 'deepgram') */
+   10 |     provider?: string;
+   11 |     /** Raw error string */
+   12 |     error?: string;
+   13 |     /** Categorized error info (title + body) */
+   14 |     errorCategory?: SttErrorCategory | null;
+   15 |     /** SVG icon for each status */
+   16 |     iconConnected: React.ReactNode;
+   17 |     iconReconnecting: React.ReactNode;
+   18 |     iconFailed: React.ReactNode;
+   19 | }
+   20 | 
+   21 | /** Human-readable provider label */
+   22 | const providerLabel = (provider?: string): string => {
+   23 |     if (!provider || provider === 'none') return '';
+   24 |     const labels: Record<string, string> = {
+   25 |         google: 'Google',
+   26 |         groq: 'Groq',
+   27 |         openai: 'OpenAI',
+   28 |         deepgram: 'Deepgram',
+   29 |         elevenlabs: 'ElevenLabs',
+   30 |         azure: 'Azure',
+   31 |         ibmwatson: 'IBM Watson',
+   32 |         soniox: 'Soniox',
+   33 |         natively: 'Natively Pro',
+   34 |     };
+   35 |     return labels[provider.toLowerCase()] || provider;
+   36 | };
+   37 | 
+   38 | const ChannelCard: React.FC<ChannelCardProps> = ({
+   39 |     name, status, provider, error, errorCategory,
+   40 |     iconConnected, iconReconnecting, iconFailed,
+   41 | }) => {
+   42 |     const [copied, setCopied] = useState(false);
+   43 | 
+   44 |     const cleanedError = error?.replace(/\s*\(\d+ consecutive errors\):?/gi, '');
+   45 | 
+   46 |     const handleCopy = () => {
+   47 |         if (cleanedError) {
+   48 |             navigator.clipboard.writeText(cleanedError);
+   49 |             setCopied(true);
+   50 |             setTimeout(() => setCopied(false), 2000);
+   51 |         }
+   52 |     };
+   53 | 
+   54 |     const icon = status === 'failed' ? iconFailed : status === 'reconnecting' ? iconReconnecting : iconConnected;
+   55 | 
+   56 |     const statusLabel = status === 'connected' ? 'Operational' : status === 'reconnecting' ? 'Reconnecting...' : 'Error';
+   57 |     const label = providerLabel(provider);
+   58 | 
+   59 |     return (
+   60 |         <div className={`relative rounded-xl transition-all duration-300 ${
+   61 |             status === 'failed'
+   62 |                 ? 'bg-gradient-to-br from-red-500/8 to-red-500/3 border border-red-500/15'
+   63 |                 : status === 'reconnecting'
+   64 |                     ? 'bg-gradient-to-br from-amber-500/8 to-amber-500/3 border border-amber-500/15'
+   65 |                     : 'bg-gradient-to-br from-sky-500/4 to-sky-500/2 border border-sky-500/10'
+   66 |         }`}>
+   67 |             {/* Status indicator line */}
+   68 |             <div className={`absolute top-0 left-3 right-3 h-px ${
+   69 |                 status === 'failed' ? 'bg-gradient-to-r from-red-500/40 to-transparent' :
+   70 |                 status === 'reconnecting' ? 'bg-gradient-to-r from-amber-500/40 to-transparent' :
+   71 |                 'bg-gradient-to-r from-sky-500/40 to-transparent'
+   72 |             }`} />
+   73 | 
+   74 |             <div className="p-3.5 space-y-2.5">
+   75 |                 {/* Header */}
+   76 |                 <div className="flex items-center gap-2">
+   77 |                     <div className={`flex items-center justify-center w-8 h-8 rounded-lg ${
+   78 |                         status === 'failed' ? 'bg-red-500/15' :
+   79 |                         status === 'reconnecting' ? 'bg-amber-500/15' :
+   80 |                         'bg-sky-500/10'
+   81 |                     }`}>
+   82 |                         <div className={`w-4 h-4 ${
+   83 |                             status === 'failed' ? 'text-red-400' :
+   84 |                             status === 'reconnecting' ? 'text-amber-400 animate-spin' :
+   85 |                             'text-sky-400'
+   86 |                         }`}>
+   87 |                             {icon}
+   88 |                         </div>
+   89 |                     </div>
+   90 |                     <div className="flex-1 min-w-0">
+   91 |                         <p className={`text-[11px] font-semibold ${
+   92 |                             status === 'failed' ? 'text-red-400/90' :
+   93 |                             status === 'reconnecting' ? 'text-amber-400/90' :
+   94 |                             'overlay-text-primary'
+   95 |                         }`}>
+   96 |                             {name}
+   97 |                         </p>
+   98 |                         <p className="text-[10px] overlay-text-muted truncate">
+   99 |                             {statusLabel}
+  100 |                         </p>
+  101 |                         {label && (
+  102 |                             <p className="text-[9px] overlay-text-muted opacity-60 mt-0.5">
+  103 |                                 via {label}
+  104 |                             </p>
+  105 |                         )}
+  106 |                     </div>
+  107 |                 </div>
+  108 | 
+  109 |                 {/* Error details */}
+  110 |                 {status === 'failed' && errorCategory && (
+  111 |                     <div className="space-y-1">
+  112 |                         <p className="text-[12px] font-medium overlay-text-primary leading-snug">
+  113 |                             {errorCategory.title}
+  114 |                         </p>
+  115 |                         <p className="text-[10.5px] leading-relaxed overlay-text-secondary">
+  116 |                             {errorCategory.body}
+  117 |                         </p>
+  118 |                     </div>
+  119 |                 )}
+  120 | 
+  121 |                 {/* Tech details */}
+  122 |                 {error && (
+  123 |                     <div className="pt-1.5 border-t border-white/5">
+  124 |                         <div className="flex items-center justify-between mb-1">
+  125 |                             <span className="text-[9px] font-medium tracking-wide overlay-text-muted opacity-60">
+  126 |                                 Details
+  127 |                             </span>
+  128 |                             <button
+  129 |                                 onClick={(e) => {
+  130 |                                     e.stopPropagation();
+  131 |                                     handleCopy();
+  132 |                                 }}
+  133 |                                 className="p-1 rounded transition-all opacity-60 hover:opacity-100"
+  134 |                             >
+  135 |                                 <svg className="w-3 h-3 overlay-text-muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+  136 |                                     <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+  137 |                                     <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+  138 |                                 </svg>
+  139 |                             </button>
+  140 |                         </div>
+  141 |                         <code className="block text-[10px] font-mono leading-relaxed overlay-text-secondary bg-black/20 rounded-lg px-2 py-1.5 break-words overflow-wrap-anywhere max-h-12 overflow-y-auto scrollbar-none">
+  142 |                             {cleanedError}
+  143 |                         </code>
+  144 |                     </div>
+  145 |                 )}
+  146 |             </div>
+  147 |         </div>
+  148 |     );
+  149 | };
+  150 | 
+  151 | export default ChannelCard;
+

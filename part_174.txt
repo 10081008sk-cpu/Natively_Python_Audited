@@ -1,0 +1,1659 @@
+===== FILE: src/components/SettingsPopup.tsx | total lines: 418 =====
+    1 | import React, { useState, useEffect, useLayoutEffect, useRef } from 'react';
+    2 | import { MessageSquare, Link, Camera, Zap, Heart, User } from 'lucide-react';
+    3 | import { useShortcuts } from '../hooks/useShortcuts';
+    4 | import { useResolvedTheme } from '../hooks/useResolvedTheme';
+    5 | 
+    6 | const SettingsPopup = () => {
+    7 |     const { shortcuts } = useShortcuts();
+    8 |     const isLightTheme = useResolvedTheme() === 'light';
+    9 |     const [isUndetectable, setIsUndetectable] = useState(false);
+   10 |     const [useGroqFastText, setUseGroqFastText] = useState(() => {
+   11 |         return localStorage.getItem('natively_groq_fast_text') === 'true';
+   12 |     });
+   13 |     const [profileMode, setProfileMode] = useState(false);
+   14 |     const [hasProfile, setHasProfile] = useState(false);
+   15 |     const [isPremium, setIsPremium] = useState(false);
+   16 | 
+   17 |     const isFirstRender = React.useRef(true);
+   18 | 
+   19 |     const [hasStoredKey, setHasStoredKey] = useState<Record<string, boolean>>({});
+   20 | 
+   21 |     // Load credentials func
+   22 |     const loadCredentials = async () => {
+   23 |         try {
+   24 |             // @ts-ignore
+   25 |             const creds = await window.electronAPI?.getStoredCredentials?.();
+   26 |             if (creds) {
+   27 |                 setHasStoredKey({
+   28 |                     gemini: !!creds.hasGeminiKey,
+   29 |                     groq: !!creds.hasGroqKey,
+   30 |                     openai: !!creds.hasOpenaiKey,
+   31 |                     claude: !!creds.hasClaudeKey,
+   32 |                     natively: !!creds.hasNativelyKey
+   33 |                 });
+   34 |             }
+   35 |         } catch (e) {
+   36 |             console.error("Failed to load settings:", e);
+   37 |         }
+   38 |     };
+   39 | 
+   40 |     // Load Initial Data and refresh on focus
+   41 |     useEffect(() => {
+   42 |         loadCredentials();
+   43 |         const handleFocus = () => loadCredentials();
+   44 |         window.addEventListener('focus', handleFocus);
+   45 | 
+   46 |         // Load profile status
+   47 |         const loadProfile = async () => {
+   48 |             try {
+   49 |                 // @ts-ignore
+   50 |                 const status = await window.electronAPI?.profileGetStatus?.();
+   51 |                 if (status) {
+   52 |                     setHasProfile(status.hasProfile);
+   53 |                     setProfileMode(status.profileMode);
+   54 |                 }
+   55 |                 // Check premium status
+   56 |                 const premium = await window.electronAPI?.licenseCheckPremium?.();
+   57 |                 setIsPremium(!!premium);
+   58 |             } catch (e) { console.warn('[SettingsPopup] Failed to load profile/premium status:', e); }
+   59 | 
+   60 |         };
+   61 |         loadProfile();
+   62 | 
+   63 |         return () => window.removeEventListener('focus', handleFocus);
+   64 |     }, []);
+   65 | 
+   66 |     // Fetch initial undetectable state from main process (source of truth)
+   67 |     useEffect(() => {
+   68 |         if (window.electronAPI?.getUndetectable) {
+   69 |             window.electronAPI.getUndetectable().then((state: boolean) => {
+   70 |                 setIsUndetectable(state);
+   71 |             });
+   72 |         }
+   73 |     }, []);
+   74 | 
+   75 |     // One-way listener: receive state changes from main process, never echo back
+   76 |     useEffect(() => {
+   77 |         if (window.electronAPI?.onUndetectableChanged) {
+   78 |             const unsubscribe = window.electronAPI.onUndetectableChanged((newState: boolean) => {
+   79 |                 setIsUndetectable(newState);
+   80 |                 localStorage.setItem('natively_undetectable', String(newState));
+   81 |             });
+   82 |             return () => unsubscribe();
+   83 |         }
+   84 |     }, []);
+   85 | 
+   86 |     useEffect(() => {
+   87 |         // Listen for changes from other windows (2-way sync)
+   88 |         if (window.electronAPI?.onGroqFastTextChanged) {
+   89 |             const unsubscribe = window.electronAPI.onGroqFastTextChanged((enabled: boolean) => {
+   90 |                 setUseGroqFastText(enabled);
+   91 |                 localStorage.setItem('natively_groq_fast_text', String(enabled));
+   92 |             });
+   93 |             return () => unsubscribe();
+   94 |         }
+   95 |     }, []);
+   96 | 
+   97 |     useEffect(() => {
+   98 |         // Skip initial render to avoid unnecessary IPC calls
+   99 |         if (isFirstRender.current) {
+  100 |             isFirstRender.current = false;
+  101 |             // Ensure backend is synced on mount (even if no change)
+  102 |             try {
+  103 |                 // @ts-ignore
+  104 |                 window.electronAPI?.setGroqFastTextMode?.(useGroqFastText);
+  105 |             } catch (e) {
+  106 |                 console.error(e);
+  107 |             }
+  108 |             return;
+  109 |         }
+  110 | 
+  111 |         // Apply Groq Text Mode
+  112 |         localStorage.setItem('natively_groq_fast_text', String(useGroqFastText));
+  113 |         try {
+  114 |             window.electronAPI?.setGroqFastTextMode?.(useGroqFastText);
+  115 |         } catch (e) {
+  116 |             console.error(e);
+  117 |         }
+  118 |     }, [useGroqFastText]);
+  119 | 
+  120 |     const [actionButtonMode, setActionButtonModeState] = useState<'recap' | 'brainstorm'>('recap');
+  121 | 
+  122 |     const [showTranscript, setShowTranscript] = useState(() => {
+  123 |         const stored = localStorage.getItem('natively_interviewer_transcript');
+  124 |         return stored !== 'false'; // Default to true if not set
+  125 |     });
+  126 | 
+  127 |     useEffect(() => {
+  128 |         const handleStorage = () => {
+  129 |             const stored = localStorage.getItem('natively_interviewer_transcript');
+  130 |             setShowTranscript(stored !== 'false');
+  131 |         };
+  132 | 
+  133 |         window.addEventListener('storage', handleStorage);
+  134 |         return () => window.removeEventListener('storage', handleStorage);
+  135 |     }, []);
+  136 | 
+  137 |     // Load action button mode and subscribe to changes from other windows
+  138 |     useEffect(() => {
+  139 |         // @ts-ignore
+  140 |         window.electronAPI?.getActionButtonMode?.()?.then((mode: 'recap' | 'brainstorm') => {
+  141 |             setActionButtonModeState(mode ?? 'recap');
+  142 |         }).catch(() => {});
+  143 |         // @ts-ignore
+  144 |         if (!window.electronAPI?.onActionButtonModeChanged) return;
+  145 |         // @ts-ignore
+  146 |         const unsubscribe = window.electronAPI.onActionButtonModeChanged((mode: 'recap' | 'brainstorm') => {
+  147 |             setActionButtonModeState(mode);
+  148 |         });
+  149 |         return () => unsubscribe();
+  150 |     }, []);
+  151 | 
+  152 |     const contentRef = useRef<HTMLDivElement>(null);
+  153 | 
+  154 |     // Auto-resize Window
+  155 |     useLayoutEffect(() => {
+  156 |         if (!contentRef.current) return;
+  157 | 
+  158 |         const observer = new ResizeObserver((entries) => {
+  159 |             for (const entry of entries) {
+  160 |                 const rect = entry.target.getBoundingClientRect();
+  161 |                 // Send exact dimensions to Electron
+  162 |                 try {
+  163 |                     // @ts-ignore
+  164 |                     window.electronAPI?.updateContentDimensions({
+  165 |                         width: Math.ceil(rect.width),
+  166 |                         height: Math.ceil(rect.height)
+  167 |                     });
+  168 |                 } catch (e) {
+  169 |                     console.warn("Failed to update dimensions", e);
+  170 |                 }
+  171 |             }
+  172 |         });
+  173 | 
+  174 |         observer.observe(contentRef.current);
+  175 |         return () => observer.disconnect();
+  176 |     }, []);
+  177 | 
+  178 |     const popupPanelClass = isLightTheme
+  179 |         ? 'bg-[#F3F4F6]/92 border-black/10 shadow-black/10'
+  180 |         : 'bg-[#1E1E1E]/80 border-white/10 shadow-black/40';
+  181 |     const itemHoverClass = isLightTheme ? 'hover:bg-black/[0.04]' : 'hover:bg-white/5';
+  182 |     const labelInactiveClass = isLightTheme ? 'text-slate-700 group-hover:text-slate-900' : 'text-slate-400 group-hover:text-slate-200';
+  183 |     const iconInactiveClass = isLightTheme ? 'text-slate-500 group-hover:text-slate-700' : 'text-slate-500 group-hover:text-slate-300';
+  184 |     const dividerClass = isLightTheme ? 'bg-black/[0.06]' : 'bg-white/[0.04]';
+  185 |     const shortcutKeyClass = isLightTheme
+  186 |         ? 'border-black/10 bg-black/[0.04] text-slate-600'
+  187 |         : 'border-white/10 bg-white/5 text-slate-500';
+  188 |     const defaultToggleTrackClass = isLightTheme ? 'bg-black/[0.22]' : 'bg-white/10';
+  189 |     const toggleKnobClass = isLightTheme ? 'bg-white shadow-[0_1px_4px_rgba(0,0,0,0.18)]' : 'bg-black shadow-sm';
+  190 | 
+  191 |     return (
+  192 |         <div className="w-fit h-fit bg-transparent flex flex-col">
+  193 |             <div ref={contentRef} className={`w-[200px] max-h-[280px] backdrop-blur-md border rounded-[16px] overflow-hidden shadow-2xl p-2 flex flex-col animate-scale-in origin-bottom-left ${popupPanelClass}`}>
+  194 |                 <div className="flex-1 overflow-y-auto scrollbar-hide flex flex-col min-h-0">
+  195 | 
+  196 |                 {/* Undetectability */}
+  197 |                 <div className={`flex items-center justify-between px-3 py-2 rounded-lg transition-colors duration-200 group cursor-default ${itemHoverClass}`}>
+  198 |                     <div className="flex items-center gap-3">
+  199 |                         <CustomGhost
+  200 |                             className={`w-4 h-4 transition-colors ${isUndetectable ? (isLightTheme ? 'text-slate-900' : 'text-white') : iconInactiveClass}`}
+  201 |                             fill={isUndetectable ? "currentColor" : "none"}
+  202 |                             stroke={isUndetectable ? "none" : "currentColor"}
+  203 |                             eyeColor={isUndetectable ? (isLightTheme ? "white" : "black") : (isLightTheme ? "#334155" : "white")}
+  204 |                         />
+  205 |                         <span className={`text-[12px] font-medium transition-colors ${isUndetectable ? (isLightTheme ? 'text-slate-950' : 'text-white') : labelInactiveClass}`}>{isUndetectable ? 'Undetectable' : 'Detectable'}</span>
+  206 |                     </div>
+  207 |                     <button
+  208 |                         onClick={() => {
+  209 |                             const newState = !isUndetectable;
+  210 |                             setIsUndetectable(newState);
+  211 |                             localStorage.setItem('natively_undetectable', String(newState));
+  212 |                             window.electronAPI?.setUndetectable(newState);
+  213 |                         }}
+  214 |                         className={`w-[30px] h-[18px] rounded-full p-[1.5px] transition-all duration-300 ease-spring active:scale-[0.92] ${isUndetectable
+  215 |                             ? (isLightTheme ? 'bg-slate-900 shadow-[0_2px_8px_rgba(15,23,42,0.18)]' : 'bg-white shadow-[0_2px_8px_rgba(255,255,255,0.2)]')
+  216 |                             : defaultToggleTrackClass}`}
+  217 |                     >
+  218 |                         <div className={`w-[15px] h-[15px] rounded-full transition-transform duration-300 ease-spring ${toggleKnobClass} ${isUndetectable ? 'translate-x-[12px]' : 'translate-x-0'}`} />
+  219 |                     </button>
+  220 |                 </div>
+  221 | 
+  222 | 
+  223 |                 {/* Groq (Fast Text) Toggle — enabled with Groq key OR Natively API key */}
+  224 |                 <div className={`flex items-center justify-between px-3 py-2 rounded-lg transition-colors duration-200 group ${!(hasStoredKey.groq || hasStoredKey.natively) ? 'opacity-50 grayscale cursor-not-allowed' : `${itemHoverClass} cursor-default`}`} title={!(hasStoredKey.groq || hasStoredKey.natively) ? "Requires Groq or Natively API key" : ""}>
+  225 |                     <div className="flex items-center gap-3">
+  226 |                         <Zap
+  227 |                             className={`w-4 h-4 transition-colors ${useGroqFastText ? 'text-orange-500' : iconInactiveClass}`}
+  228 |                             fill={useGroqFastText ? "currentColor" : "none"}
+  229 |                         />
+  230 |                         <span className={`text-[12px] font-medium transition-colors ${useGroqFastText ? (isLightTheme ? 'text-slate-950' : 'text-white') : labelInactiveClass}`}>Fast Response</span>
+  231 |                     </div>
+  232 |                     <button
+  233 |                         onClick={() => {
+  234 |                             if (!(hasStoredKey.groq || hasStoredKey.natively)) return;
+  235 |                             setUseGroqFastText(!useGroqFastText);
+  236 |                         }}
+  237 |                         className={`w-[30px] h-[18px] rounded-full p-[1.5px] transition-all duration-300 ease-spring active:scale-[0.92] ${useGroqFastText ? 'bg-orange-500 shadow-[0_2px_10px_rgba(249,115,22,0.3)]' : defaultToggleTrackClass}`}
+  238 |                         disabled={!(hasStoredKey.groq || hasStoredKey.natively)}
+  239 |                     >
+  240 |                         <div className={`w-[15px] h-[15px] rounded-full transition-transform duration-300 ease-spring ${toggleKnobClass} ${useGroqFastText ? 'translate-x-[12px]' : 'translate-x-0'}`} />
+  241 |                     </button>
+  242 |                 </div>
+  243 | 
+  244 |                 {/* Interviewer Transcript Toggle */}
+  245 |                 <div className={`flex items-center justify-between px-3 py-2 rounded-lg transition-colors duration-200 group cursor-default ${itemHoverClass}`}>
+  246 |                     <div className="flex items-center gap-3">
+  247 |                         <MessageSquare
+  248 |                             className={`w-3.5 h-3.5 transition-colors ${showTranscript ? 'text-emerald-400' : iconInactiveClass}`}
+  249 |                             fill={showTranscript ? "currentColor" : "none"}
+  250 |                         />
+  251 |                         <span className={`text-[12px] font-medium transition-colors ${showTranscript ? (isLightTheme ? 'text-slate-950' : 'text-white') : labelInactiveClass}`}>Transcript</span>
+  252 |                     </div>
+  253 |                     <button
+  254 |                         onClick={() => {
+  255 |                             const newState = !showTranscript;
+  256 |                             setShowTranscript(newState);
+  257 |                             localStorage.setItem('natively_interviewer_transcript', String(newState));
+  258 |                             // Dispatch event for same-window listeners
+  259 |                             window.dispatchEvent(new Event('storage'));
+  260 |                         }}
+  261 |                         className={`w-[30px] h-[18px] rounded-full p-[1.5px] transition-all duration-300 ease-spring active:scale-[0.92] ${showTranscript ? 'bg-emerald-500 shadow-[0_2px_10px_rgba(16,185,129,0.3)]' : defaultToggleTrackClass}`}
+  262 |                     >
+  263 |                         <div className={`w-[15px] h-[15px] rounded-full transition-transform duration-300 ease-spring ${toggleKnobClass} ${showTranscript ? 'translate-x-[12px]' : 'translate-x-0'}`} />
+  264 |                     </button>
+  265 |                 </div>
+  266 | 
+  267 |                 {/* Interview Mode (Brainstorm) Toggle */}
+  268 |                 <div className={`flex items-center justify-between px-3 py-2 rounded-lg transition-colors duration-200 group cursor-default ${itemHoverClass}`}>
+  269 |                     <div className="flex items-center gap-3">
+  270 |                         <svg
+  271 |                             xmlns="http://www.w3.org/2000/svg"
+  272 |                             viewBox="0 0 24 24"
+  273 |                             fill="none"
+  274 |                             stroke="currentColor"
+  275 |                             strokeWidth="2"
+  276 |                             strokeLinecap="round"
+  277 |                             strokeLinejoin="round"
+  278 |                             className={`w-3.5 h-3.5 transition-colors ${actionButtonMode === 'brainstorm' ? 'text-violet-400' : iconInactiveClass}`}
+  279 |                         >
+  280 |                             <line x1="6" y1="3" x2="6" y2="15" />
+  281 |                             <circle cx="18" cy="6" r="3" />
+  282 |                             <circle cx="6" cy="18" r="3" />
+  283 |                             <path d="M18 9a9 9 0 0 1-9 9" />
+  284 |                         </svg>
+  285 |                         <span className={`text-[12px] font-medium transition-colors ${actionButtonMode === 'brainstorm' ? (isLightTheme ? 'text-slate-950' : 'text-white') : labelInactiveClass}`}>Interview Mode</span>
+  286 |                     </div>
+  287 |                     <button
+  288 |                         onClick={async () => {
+  289 |                             const newMode: 'recap' | 'brainstorm' = actionButtonMode === 'brainstorm' ? 'recap' : 'brainstorm';
+  290 |                             setActionButtonModeState(newMode);
+  291 |                             try {
+  292 |                                 // @ts-ignore
+  293 |                                 await window.electronAPI?.setActionButtonMode?.(newMode);
+  294 |                             } catch (e) { console.error(e); }
+  295 |                         }}
+  296 |                         className={`w-[30px] h-[18px] rounded-full p-[1.5px] transition-all duration-300 ease-spring active:scale-[0.92] ${actionButtonMode === 'brainstorm' ? 'bg-violet-500 shadow-[0_2px_10px_rgba(139,92,246,0.3)]' : defaultToggleTrackClass}`}
+  297 |                     >
+  298 |                         <div className={`w-[15px] h-[15px] rounded-full transition-transform duration-300 ease-spring ${toggleKnobClass} ${actionButtonMode === 'brainstorm' ? 'translate-x-[12px]' : 'translate-x-0'}`} />
+  299 |                     </button>
+  300 |                 </div>
+  301 | 
+  302 |                 {/* Profile Mode Toggle */}
+  303 |                 {hasProfile && (
+  304 |                     <div className={`flex items-center justify-between px-3 py-2 rounded-lg transition-colors duration-200 group ${!isPremium ? 'opacity-50 grayscale cursor-not-allowed' : `${itemHoverClass} cursor-default`}`} title={!isPremium ? 'Requires Pro license to be active' : ''}>
+  305 |                         <div className="flex items-center gap-3">
+  306 |                             <User
+  307 |                                 className={`w-3.5 h-3.5 transition-colors ${profileMode && isPremium ? 'text-accent-primary' : iconInactiveClass}`}
+  308 |                                 fill={profileMode && isPremium ? "currentColor" : "none"}
+  309 |                             />
+  310 |                             <span className={`text-[12px] font-medium transition-colors ${profileMode && isPremium ? (isLightTheme ? 'text-slate-950' : 'text-white') : labelInactiveClass}`}>Profile Mode</span>
+  311 |                         </div>
+  312 |                         <button
+  313 |                             onClick={async () => {
+  314 |                                 if (!isPremium) return;
+  315 |                                 const newState = !profileMode;
+  316 |                                 setProfileMode(newState);
+  317 |                                 try {
+  318 |                                     // @ts-ignore
+  319 |                                     await window.electronAPI?.profileSetMode?.(newState);
+  320 |                                 } catch (e) { console.error(e); }
+  321 |                             }}
+  322 |                             className={`w-[30px] h-[18px] rounded-full p-[1.5px] transition-all duration-300 ease-spring active:scale-[0.92] ${profileMode && isPremium ? 'bg-accent-primary shadow-[0_2px_10px_rgba(var(--color-accent-primary),0.3)]' : defaultToggleTrackClass}`}
+  323 |                             disabled={!isPremium}
+  324 |                         >
+  325 |                             <div className={`w-[15px] h-[15px] rounded-full transition-transform duration-300 ease-spring ${toggleKnobClass} ${profileMode && isPremium ? 'translate-x-[12px]' : 'translate-x-0'}`} />
+  326 |                         </button>
+  327 |                     </div>
+  328 |                 )}
+  329 | 
+  330 |                 <div className={`h-px my-0.5 mx-2 ${dividerClass}`} />
+  331 | 
+  332 |                 {/* Show/Hide Natively */}
+  333 |                 <div className={`flex items-center justify-between px-3 py-2 rounded-lg transition-colors duration-200 group interaction-base interaction-press ${itemHoverClass}`}>
+  334 |                     <div className="flex items-center gap-3">
+  335 |                         <MessageSquare className={`w-3.5 h-3.5 transition-colors ${iconInactiveClass}`} />
+  336 |                         <span className={`text-[12px] transition-colors ${labelInactiveClass}`}>Show/Hide</span>
+  337 |                     </div>
+  338 |                     <div className="flex gap-1 opacity-60 group-hover:opacity-100 transition-opacity">
+  339 |                         {/* Dynamic Keys for Toggle Visibility */}
+  340 |                         {(shortcuts.toggleVisibility || ['⌘', 'B']).map((key, index) => (
+  341 |                             <div key={index} className={`px-1.5 py-0.5 rounded border text-[10px] font-medium min-w-[20px] text-center ${shortcutKeyClass}`}>
+  342 |                                 {key}
+  343 |                             </div>
+  344 |                         ))}
+  345 |                     </div>
+  346 |                 </div>
+  347 | 
+  348 |                 {/* Screenshot */}
+  349 |                 <div className={`flex items-center justify-between px-3 py-2 rounded-lg transition-colors duration-200 group interaction-base interaction-press ${itemHoverClass}`}>
+  350 |                     <div className="flex items-center gap-3">
+  351 |                         <Camera className={`w-3.5 h-3.5 transition-colors ${iconInactiveClass}`} />
+  352 |                         <span className={`text-[12px] transition-colors ${labelInactiveClass}`}>Screenshot</span>
+  353 |                     </div>
+  354 |                     <div className="flex gap-1 opacity-60 group-hover:opacity-100 transition-opacity">
+  355 |                         {/* Dynamic Keys for Take Screenshot */}
+  356 |                         {(shortcuts.takeScreenshot || ['⌘', 'H']).map((key, index) => (
+  357 |                             <div key={index} className={`px-1.5 py-0.5 rounded border text-[10px] font-medium min-w-[20px] text-center ${shortcutKeyClass}`}>
+  358 |                                 {key}
+  359 |                             </div>
+  360 |                         ))}
+  361 |                     </div>
+  362 |                 </div>
+  363 | 
+  364 |                 <div className={`h-px my-0.5 mx-2 ${dividerClass}`} />
+  365 | 
+  366 |                 {/* Donate */}
+  367 |                 <div
+  368 |                     // @ts-ignore
+  369 |                     onClick={() => window.electronAPI.openExternal('https://buymeacoffee.com/evinjohnn')}
+  370 |                     className="flex items-center justify-between px-3 py-2 hover:bg-pink-500/10 rounded-lg transition-colors duration-200 group interaction-base interaction-press"
+  371 |                 >
+  372 |                     <div className="flex items-center gap-3">
+  373 |                         <Heart className="w-3.5 h-3.5 text-pink-400 group-hover:fill-pink-400 transition-all duration-300" />
+  374 |                         <span className={`text-[12px] transition-colors ${isLightTheme ? 'text-slate-700 group-hover:text-pink-700' : 'text-slate-400 group-hover:text-pink-100'}`}>Donate</span>
+  375 |                     </div>
+  376 |                     <div className="opacity-60 group-hover:opacity-100 transition-opacity">
+  377 |                         <Link className={`w-3 h-3 group-hover:text-pink-400 ${isLightTheme ? 'text-slate-600' : 'text-slate-500'}`} />
+  378 |                     </div>
+  379 |                 </div>
+  380 | 
+  381 |                 </div>
+  382 |             </div>
+  383 |         </div>
+  384 |     );
+  385 | };
+  386 | 
+  387 | interface CustomGhostProps {
+  388 |     className?: string;
+  389 |     fill?: string;
+  390 |     stroke?: string;
+  391 |     eyeColor?: string;
+  392 | }
+  393 | 
+  394 | // Custom Ghost with dynamic eye color support
+  395 | const CustomGhost = ({ className, fill, stroke, eyeColor }: CustomGhostProps) => (
+  396 |     <svg
+  397 |         xmlns="http://www.w3.org/2000/svg"
+  398 |         viewBox="0 0 24 24"
+  399 |         fill={fill || "none"}
+  400 |         stroke={stroke || "currentColor"}
+  401 |         strokeWidth="2"
+  402 |         strokeLinecap="round"
+  403 |         strokeLinejoin="round"
+  404 |         className={className}
+  405 |     >
+  406 |         {/* Body */}
+  407 |         <path d="M12 2a8 8 0 0 0-8 8v12l3-3 2.5 2.5L12 19l2.5 2.5L17 19l3 3V10a8 8 0 0 0-8-8z" />
+  408 |         {/* Eyes - No stroke, just fill */}
+  409 |         <path
+  410 |             d="M9 10h.01 M15 10h.01"
+  411 |             stroke={eyeColor || "currentColor"}
+  412 |             strokeWidth="2.5" // Slightly bolder for visibility
+  413 |             fill="none"
+  414 |         />
+  415 |     </svg>
+  416 | );
+  417 | 
+  418 | export default SettingsPopup;
+
+===== FILE: src/components/StartupSequence.tsx | total lines: 282 =====
+    1 | import React from 'react';
+    2 | import { motion } from 'framer-motion';
+    3 | import logoAsset from '../assets/logo.png';
+    4 | import celebFont from '../font/Masterfont - Celeb MF Medium.otf?url';
+    5 | import celebLightFont from '../font/Masterfont - Celeb MF Light.otf?url';
+    6 | import interFont from '../font/Inter-4.1/web/Inter-Medium.woff2?url';
+    7 | import interLightFont from '../font/Inter-4.1/web/Inter-Light.woff2?url';
+    8 | 
+    9 | import heroVideo from '../assets/hero.webm';
+   10 | import NativelyInterfaceCard from './NativelyInterfaceCard';
+   11 | 
+   12 | interface StartupSequenceProps {
+   13 |     onComplete: () => void;
+   14 | }
+   15 | 
+   16 | // ─── Design Tokens (Stitch Semantic System) ──────────────────────────────
+   17 | const COLORS = {
+   18 |     pureSurface: '#FFFFFF',
+   19 |     charcoalInk: '#18181B',  // Primary Text
+   20 |     mutedSteel: '#71717A',   // Secondary text
+   21 | };
+   22 | 
+   23 | const FONTS = {
+   24 |     display: "'Geist', ui-sans-serif, system-ui, sans-serif",
+   25 |     celebMedium: "'Celeb MF Medium', 'Geist', ui-sans-serif, system-ui, sans-serif",
+   26 |     celebLight: "'Celeb MF Light', 'Geist', ui-sans-serif, system-ui, sans-serif",
+   27 |     interMedium: "'Inter Medium', 'Geist', ui-sans-serif, system-ui, sans-serif",
+   28 |     interLight: "'Inter Light', 'Geist', ui-sans-serif, system-ui, sans-serif",
+   29 | };
+   30 | 
+   31 | // Premium Spring Physics
+   32 | const springEase = [0.23, 1, 0.32, 1] as [number, number, number, number];
+   33 | 
+   34 | const containerVariants = {
+   35 |     hidden: {},
+   36 |     visible: {
+   37 |         transition: {
+   38 |             staggerChildren: 0.1,
+   39 |             delayChildren: 0.1,
+   40 |         },
+   41 |     },
+   42 | };
+   43 | 
+   44 | const itemVariants = {
+   45 |     hidden: { opacity: 0, y: 16 },
+   46 |     visible: {
+   47 |         opacity: 1,
+   48 |         y: 0,
+   49 |         transition: { duration: 0.8, ease: springEase },
+   50 |     },
+   51 | };
+   52 | 
+   53 | // ─── Components ───────────────────────────────────────────────────────────
+   54 | 
+   55 | const PressLogos: React.FC = () => (
+   56 |     <div className="flex items-center justify-center gap-5 text-[#9ea3ab] opacity-90 select-none mb-10 translate-y-2">
+   57 |         {/* Hacker News */}
+   58 |         <div className="flex items-center gap-1.5 transition-opacity hover:opacity-100">
+   59 |             <div className="w-[18px] h-[18px] bg-current flex items-center justify-center rounded-[1.5px] transform -translate-y-[1px]">
+   60 |                 <span className="text-[13px] font-bold text-[#f3f3f4] leading-none pb-[1px]" style={{ fontFamily: 'Verdana, sans-serif' }}>Y</span>
+   61 |             </div>
+   62 |             <span className="text-[14px] font-bold tracking-tight text-current" style={{ fontFamily: 'Verdana, sans-serif' }}>Hacker News</span>
+   63 |         </div>
+   64 | 
+   65 |         {/* AlternativeTo */}
+   66 |         <div className="flex items-center gap-1.5 transition-opacity hover:opacity-100">
+   67 |             <svg className="w-[20px] h-[20px] fill-current" viewBox="0 0 24 24">
+   68 |                 <path d="M12 .416C18.398.416 23.584 5.602 23.584 12S18.398 23.584 12 23.584.416 18.397.416 12 5.602.416 12 .416M12 0C5.383 0 0 5.383 0 12s5.383 12 12 12 12-5.383 12-12S18.616 0 12 0m6.509 18.136-.056.012q.051.177.094.345l.202.812q.688-.639 1.249-1.394c-.305.036-.618.074-.923.117-.188.026-.372.066-.567.108zm.931-4.295c-3.783-.612-7.762.613-10.989 2.561-.757.457-1.59.91-2.129 1.632-.368.494-.561 1.081-.679 1.68q.464.381.975.704l.002-.099c.013-.41.064-.827.229-1.206.182-.42.478-.679.843-.938.756-.538 1.598-.967 2.412-1.392.055-.03.134-.029.202-.043.015.062.048.125.043.185-.02.283-.014.567-.007.85.022 1.016.088 2.032.157 3.047q.035.525.072 1.049.693.096 1.391.097a9.94 9.94 0 0 0 6.093-2.074l-.425-1.471q-.009-.032-.02-.063l-.064.017c-1.237.343-2.495.826-3.845 1.476l-.036.018c-.059.031-.14.074-.237.074h-.002c-.118 0-.278-.065-.34-.189-.064-.128-.017-.305.064-.398.066-.075.152-.121.22-.158l.038-.02a18.3 18.3 0 0 1 3.913-1.63l-.07-.179c-.101-.26-.205-.53-.32-.789-.148-.333-.317-.666-.48-.988l-.084-.167c-.054-.107-.109-.248-.055-.388a.34.34 0 0 1 .205-.192c.175-.064.436.065.511.214.415.816.77 1.546 1.087 2.23l.029.056.047-.008a9 9 0 0 1 2.342-.229 10 10 0 0 0 .886-1.91c-.545-.699-1.194-1.231-1.98-1.358zm2.428-2.827a8 8 0 0 0-.098-.649q-.046-.24-.096-.478c-.036-.171-.066-.344-.109-.514a9.2 9.2 0 0 0-1.158-2.73 9 9 0 0 0-.867-1.165 10 10 0 0 0-1.026-1.015 10.2 10.2 0 0 0-5.943-2.409 10 10 0 0 0-1.47.013 9.8 9.8 0 0 0-2.922.716 9 9 0 0 0-.709.33q-.164.085-.325.175a10.1 10.1 0 0 0-5.017 7.83c-.05.942.017 1.886.194 2.813h-.001s.191 1.124.298 1.334c.526 1.989 1.443 3.744 2.648 3.419a.167.167 0 0 0 .111-.208q-.003-.011-.008-.021a.95.95 0 0 1-.523-.377c-.666-1.117 2.723-3.509 7.351-5.269 4.252-1.619 8.091-2.144 8.965-1.285.173.141.24.376.168.588a3.03 3.03 0 0 1-.934 1.43.19.19 0 0 0 0 .269.18.18 0 0 0 .244.011 3.54 3.54 0 0 0 1.17-1.682c.028-.085.034-.187.045-.276a3.8 3.8 0 0 0 .011-.851zM6.253 14.668c-.566.402-1.553 1.122-1.967 1.925-.161.31-.312.069-.406-.107a10 10 0 0 1-.541-1.518l-.001-.003c-.066-.241-.282-1.04-.303-1.277l.001-.001a10.8 10.8 0 0 1-.187-2.638 9.35 9.35 0 0 1 4.635-7.227 10 10 0 0 1 .715-.362c.236-.107 1.191-.463.246.375a8.4 8.4 0 0 0-2.727 5.482c-.092 1.076.221 3.091.773 4.57.173.463.031.592-.238.782zM17.46 9.7a.44.44 0 0 1-.296.193c-1.068.149-2.12.398-3.14.745a.45.45 0 0 1-.356-.044.44.44 0 0 1-.203-.295l-.08-.369a.2.2 0 0 1 .114-.227 12.6 12.6 0 0 1 3.736-.863.19.19 0 0 1 .198.157l.084.354c.03.119.01.246-.057.349m2.032-1.876a.166.166 0 0 1-.183.106c-2.948-.438-7.069 1.073-7.069 1.073a17.7 17.7 0 0 0-4.049 1.912.493.493 0 0 1-.754-.319 8 8 0 0 1-.131-1.14 5.8 5.8 0 0 1 .575-3.012q.04-.078.087-.154a.1.1 0 0 1 .018-.037l.015-.025.035-.06.017-.027c1.429-2.34 4.636-3.273 7.197-2.511a7.43 7.43 0 0 1 3.335 2.123c.141.165 1.09 1.485.907 2.071m-1.533-1.599-.002.005a4 4 0 0 0-1.907-1.67 5.84 5.84 0 0 0-2.824-.43 3.8 3.8 0 0 0-1 .22.14.14 0 0 0-.097.148.135.135 0 0 0 .132.117 8.3 8.3 0 0 1 2.177.058c2.651.53 3.5 1.806 3.593 1.856.027.013.058-.013.045-.039a3 3 0 0 0-.117-.265"/>
+   69 |             </svg>
+   70 |             <span className="text-[14px] font-bold tracking-tight text-current" style={{ fontFamily: FONTS.interMedium }}>AlternativeTo</span>
+   71 |         </div>
+   72 | 
+   73 |         {/* Product Hunt */}
+   74 |         <div className="flex items-center gap-1.5 transition-opacity hover:opacity-100">
+   75 |             <svg className="w-[20px] h-[20px] fill-current transform -translate-y-[1px]" viewBox="0 0 24 24">
+   76 |                 <path d="M13.604 8.4h-3.405V12h3.405c.995 0 1.801-.806 1.801-1.801 0-.993-.805-1.799-1.801-1.799zM12 0C5.372 0 0 5.372 0 12s5.372 12 12 12 12-5.372 12-12S18.628 0 12 0zm1.604 14.4h-3.405V18H7.801V6h5.804c2.319 0 4.2 1.88 4.2 4.199 0 2.321-1.881 4.201-4.201 4.201z"/>
+   77 |             </svg>
+   78 |             <span className="text-[14.5px] font-black tracking-tight text-current" style={{ fontFamily: FONTS.interMedium, fontWeight: 900 }}>Product Hunt</span>
+   79 |         </div>
+   80 | 
+   81 |         {/* reddit */}
+   82 |         <div className="flex items-center gap-1.5 transition-opacity hover:opacity-100">
+   83 |             <svg className="w-[22px] h-[22px] fill-current transform -translate-y-[1px]" viewBox="0 0 24 24">
+   84 |                 <path d="M12 0C5.373 0 0 5.373 0 12c0 3.314 1.343 6.314 3.515 8.485l-2.286 2.286C.775 23.225 1.097 24 1.738 24H12c6.627 0 12-5.373 12-12S18.627 0 12 0Zm4.388 3.199c1.104 0 1.999.895 1.999 1.999 0 1.105-.895 2-1.999 2-.946 0-1.739-.657-1.947-1.539v.002c-1.147.162-2.032 1.15-2.032 2.341v.007c1.776.067 3.4.567 4.686 1.363.473-.363 1.064-.58 1.707-.58 1.547 0 2.802 1.254 2.802 2.802 0 1.117-.655 2.081-1.601 2.531-.088 3.256-3.637 5.876-7.997 5.876-4.361 0-7.905-2.617-7.998-5.87-.954-.447-1.614-1.415-1.614-2.538 0-1.548 1.255-2.802 2.803-2.802.645 0 1.239.218 1.712.585 1.275-.79 2.881-1.291 4.64-1.365v-.01c0-1.663 1.263-3.034 2.88-3.207.188-.911.993-1.595 1.959-1.595Zm-8.085 8.376c-.784 0-1.459.78-1.506 1.797-.047 1.016.64 1.429 1.426 1.429.786 0 1.371-.369 1.418-1.385.047-1.017-.553-1.841-1.338-1.841Zm7.406 0c-.786 0-1.385.824-1.338 1.841.047 1.017.634 1.385 1.418 1.385.785 0 1.473-.413 1.426-1.429-.046-1.017-.721-1.797-1.506-1.797Zm-3.703 4.013c-.974 0-1.907.048-2.77.135-.147.015-.241.168-.183.305.483 1.154 1.622 1.964 2.953 1.964 1.33 0 2.47-.81 2.953-1.964.057-.137-.037-.29-.184-.305-.863-.087-1.795-.135-2.769-.135Z"/>
+   85 |             </svg>
+   86 |             <span className="text-[16px] font-semibold tracking-tighter text-current" style={{ fontFamily: "'IBM Plex Sans', sans-serif" }}>reddit</span>
+   87 |         </div>
+   88 |     </div>
+   89 | );
+   90 | 
+   91 | // ─── Main Subsystem ───────────────────────────────────────────────────────
+   92 | const StartupSequence: React.FC<StartupSequenceProps> = ({ onComplete }) => {
+   93 |     return (
+   94 |         <div
+   95 |             className="fixed inset-0 z-[100] flex overflow-hidden lg:grid lg:grid-cols-[1fr_1fr]"
+   96 |             style={{ fontFamily: "'Inter', sans-serif", backgroundColor: '#f3f3f4', color: '#2f2f34' }}
+   97 |         >
+   98 |             <style>{`
+   99 |                 @font-face {
+  100 |                     font-family: 'Celeb MF Medium';
+  101 |                     src: url('${celebFont}') format('opentype');
+  102 |                     font-weight: 500;
+  103 |                     font-style: normal;
+  104 |                 }
+  105 |                 @font-face {
+  106 |                     font-family: 'Celeb MF Light';
+  107 |                     src: url('${celebLightFont}') format('opentype');
+  108 |                     font-weight: 300;
+  109 |                     font-style: normal;
+  110 |                 }
+  111 |                 @font-face {
+  112 |                     font-family: 'Inter Medium';
+  113 |                     src: url('${interFont}') format('woff2');
+  114 |                     font-weight: 500;
+  115 |                     font-style: normal;
+  116 |                 }
+  117 |                 @font-face {
+  118 |                     font-family: 'Inter Light';
+  119 |                     src: url('${interLightFont}') format('woff2');
+  120 |                     font-weight: 300;
+  121 |                     font-style: normal;
+  122 |                 }
+  123 |                 @import url('https://fonts.googleapis.com/css2?family=Geist:wght@400;500;600;700&family=IBM+Plex+Sans:wght@500;600&display=swap');
+  124 |                 * { box-sizing: border-box; -webkit-font-smoothing: antialiased; }
+  125 |             `}</style>
+  126 | 
+  127 |             {/* ── LEFT PANEL: Editorial Welcome Structure ── */}
+  128 |             <motion.div
+  129 |                 className="relative flex flex-col items-center justify-center w-full h-full p-12 bg-white"
+  130 |                 initial="hidden"
+  131 |                 animate="visible"
+  132 |                 variants={containerVariants}
+  133 |             >
+  134 |                 <div className="flex flex-col items-center w-full mt-auto wrap" style={{ transform: 'translateY(-4px)' }}>
+  135 |                     {/* Typography Architecture (High-Fidelity) */}
+  136 |                     <motion.h1
+  137 |                         variants={itemVariants}
+  138 |                         className="text-[44px] font-semibold tracking-[-0.5px] text-center mb-3"
+  139 |                         style={{
+  140 |                             background: 'linear-gradient(180deg, #2f2f34 0%, #50505a 100%)',
+  141 |                             WebkitBackgroundClip: 'text',
+  142 |                             WebkitTextFillColor: 'transparent',
+  143 |                             lineHeight: '1.2',
+  144 |                             fontFamily: FONTS.interMedium,
+  145 |                             fontWeight: 500
+  146 |                         }}
+  147 |                     >
+  148 |                         Welcome to Natively
+  149 |                     </motion.h1>
+  150 | 
+  151 |                     <motion.p
+  152 |                         variants={itemVariants}
+  153 |                         className="text-[25px] text-center mb-12 text-[#a7a7ad]"
+  154 |                         style={{ fontFamily: FONTS.celebLight, fontWeight: 300 }}
+  155 |                     >
+  156 |                         The ultimate AI meeting assistant
+  157 |                     </motion.p>
+  158 | 
+  159 |                     {/* High-Fidelity "Continue" Button */}
+  160 |                     <motion.div variants={itemVariants} className="w-full flex justify-center">
+  161 |                         <motion.button
+  162 |                             onClick={onComplete}
+  163 |                             whileHover={{ scale: 1.02 }}
+  164 |                             whileTap={{ scale: 0.98 }}
+  165 |                             className="relative w-full max-w-[320px] h-[64px] rounded-[20px] text-[20px] font-medium text-[#eef3ff] flex items-center justify-center cursor-pointer outline-none overflow-hidden"
+  166 |                             style={{
+  167 |                                 background: 'linear-gradient(100deg, #5f7ee8 0%, #6f97ee 50%, #88b6f7 100%)',
+  168 |                                 boxShadow: '0 10px 24px rgba(80,110,255,0.22)',
+  169 |                             }}
+  170 |                         >
+  171 |                             {/* Gloss (Very Subtle) */}
+  172 |                             <span className="absolute inset-0 rounded-[20px] pointer-events-none" style={{
+  173 |                                 background: 'linear-gradient(to bottom, rgba(255,255,255,0.22), rgba(255,255,255,0.06) 35%, transparent 60%)'
+  174 |                             }} />
+  175 | 
+  176 |                             <span className="relative z-10 flex items-center">
+  177 |                                 Continue <span className="ml-[10px] text-[22px] opacity-90">›</span>
+  178 |                             </span>
+  179 |                         </motion.button>
+  180 |                     </motion.div>
+  181 |                 </div>
+  182 | 
+  183 |                 {/* Footer Component */}
+  184 |                 <motion.div variants={itemVariants} className="mt-auto flex flex-col items-center w-full">
+  185 |                     <p className="text-[12px] opacity-60 mb-6 text-center" style={{ color: '#a7a7ad' }}>
+  186 |                         By clicking Continue, you agree to our{' '}
+  187 |                         <span
+  188 |                             onClick={() => (window.electronAPI as any)?.openExternal?.('https://natively.software/termsandconditions')}
+  189 |                             className="font-semibold text-[#2f2f34] underline underline-offset-[3px] decoration-[#2f2f34]/30 hover:decoration-[#2f2f34]/70 cursor-pointer transition-colors"
+  190 |                         >
+  191 |                             Terms &amp; Conditions
+  192 |                         </span>
+  193 |                         {' '}and{' '}
+  194 |                         <span
+  195 |                             onClick={() => (window.electronAPI as any)?.openExternal?.('https://natively.software/privacy')}
+  196 |                             className="font-semibold text-[#2f2f34] underline underline-offset-[3px] decoration-[#2f2f34]/30 hover:decoration-[#2f2f34]/70 cursor-pointer transition-colors"
+  197 |                         >
+  198 |                             Privacy Policy
+  199 |                         </span>
+  200 |                         .
+  201 |                     </p>
+  202 |                     <PressLogos />
+  203 |                 </motion.div>
+  204 |             </motion.div>
+  205 | 
+  206 |             {/* ── RIGHT PANEL: Grid Background + Video Composition ── */}
+  207 |             <div
+  208 |                 className="hidden lg:flex flex-col relative items-center justify-center overflow-hidden w-full h-full"
+  209 |                 style={{ backgroundColor: '#F0F2F6' }}
+  210 |             >
+  211 |                 {/* 1. Subtle Grid Pattern */}
+  212 |                 <div
+  213 |                     className="absolute inset-0 z-0 pointer-events-none"
+  214 |                     style={{
+  215 |                         backgroundImage: `
+  216 |                             linear-gradient(to right, rgba(0,0,0,0.025) 1px, transparent 1px),
+  217 |                             linear-gradient(to bottom, rgba(0,0,0,0.025) 1px, transparent 1px)
+  218 |                         `,
+  219 |                         backgroundSize: '48px 48px',
+  220 |                         backgroundPosition: 'center center'
+  221 |                     }}
+  222 |                 />
+  223 | 
+  224 |                 {/* Optional radial fade on the grid to make center pop */}
+  225 |                 <div className="absolute inset-0 bg-[radial-gradient(ellipse_80%_80%_at_50%_50%,transparent_40%,#F0F2F6_100%)] z-0 pointer-events-none" />
+  226 | 
+  227 |                 {/* 2. Content layers — stacked vertically, card overlaps video top */}
+  228 |                 <div className="relative z-10 w-full flex flex-col items-center justify-center px-8" style={{ paddingBottom: '80px' }}>
+  229 | 
+  230 |                     {/* A. NativelyInterfaceCard — slightly wider, on top */}
+  231 |                     <motion.div
+  232 |                         initial={{ opacity: 0, y: -12 }}
+  233 |                         animate={{ opacity: 1, y: 0 }}
+  234 |                         transition={{ delay: 0.3, duration: 1, ease: springEase }}
+  235 |                         className="relative w-[95%] drop-shadow-[0_24px_48px_rgba(0,0,0,0.25)]"
+  236 |                         style={{ zIndex: 2 }}
+  237 |                     >
+  238 |                         <NativelyInterfaceCard isStatic={true} isMobile={false} spreadHotkeys />
+  239 |                     </motion.div>
+  240 | 
+  241 |                     {/* B. Hero Video — slightly narrower, below; negative margin to overlap under card */}
+  242 |                     <motion.div
+  243 |                         initial={{ opacity: 0, y: 20 }}
+  244 |                         animate={{ opacity: 1, y: 0 }}
+  245 |                         transition={{ delay: 0.15, duration: 1, ease: springEase }}
+  246 |                         className="w-[92%] rounded-[14px] overflow-hidden shadow-[0_16px_40px_rgba(0,0,0,0.18)] ring-1 ring-black/5 -mt-[160px]"
+  247 |                         style={{ aspectRatio: '16/9', zIndex: 1 }}
+  248 |                     >
+  249 |                         <video
+  250 |                             src={heroVideo}
+  251 |                             autoPlay
+  252 |                             muted
+  253 |                             loop
+  254 |                             playsInline
+  255 |                             className="w-full h-full object-cover bg-black"
+  256 |                         />
+  257 |                     </motion.div>
+  258 | 
+  259 |                 </div>
+  260 | 
+  261 |                 {/* 3. Bottom Tagline */}
+  262 |                 <motion.div
+  263 |                     initial={{ opacity: 0, y: 10 }}
+  264 |                     animate={{ opacity: 1, y: 0 }}
+  265 |                     transition={{ delay: 0.6, duration: 1, ease: springEase }}
+  266 |                     className="absolute bottom-16 z-20 text-center px-12"
+  267 |                 >
+  268 |                     <h2
+  269 |                         className="text-[36px] font-medium leading-[1.25] tracking-tight"
+  270 |                         style={{ color: COLORS.charcoalInk }}
+  271 |                     >
+  272 |                         Real-time meeting assistant,<br />
+  273 |                         always ready to help
+  274 |                     </h2>
+  275 |                 </motion.div>
+  276 | 
+  277 |             </div>
+  278 |         </div>
+  279 |     );
+  280 | };
+  281 | 
+  282 | export default StartupSequence;
+
+===== FILE: src/components/SuggestionOverlay.tsx | total lines: 160 =====
+    1 | import React, { useState, useEffect } from 'react';
+    2 | 
+    3 | interface SuggestionOverlayProps {
+    4 |     className?: string;
+    5 | }
+    6 | 
+    7 | interface Transcript {
+    8 |     speaker: string;
+    9 |     text: string;
+   10 |     final: boolean;
+   11 | }
+   12 | 
+   13 | interface GeneratedSuggestion {
+   14 |     question: string;
+   15 |     suggestion: string;
+   16 |     confidence: number;
+   17 | }
+   18 | 
+   19 | /**
+   20 |  * Natively-style suggestion overlay component
+   21 |  * Displays real-time transcripts and AI-generated suggestions
+   22 |  */
+   23 | export const SuggestionOverlay: React.FC<SuggestionOverlayProps> = ({ className }) => {
+   24 |     const [isConnected, setIsConnected] = useState(false);
+   25 |     const [isProcessing, setIsProcessing] = useState(false);
+   26 |     const [currentTranscript, setCurrentTranscript] = useState<Transcript | null>(null);
+   27 |     const [suggestion, setSuggestion] = useState<GeneratedSuggestion | null>(null);
+   28 |     const [error, setError] = useState<string | null>(null);
+   29 | 
+   30 |     useEffect(() => {
+   31 |         // Subscribe to native audio events
+   32 |         const cleanups: (() => void)[] = [];
+   33 | 
+   34 |         // Connection status
+   35 |         cleanups.push(
+   36 |             window.electronAPI.onNativeAudioConnected(() => {
+   37 |                 setIsConnected(true);
+   38 |                 console.log('[SuggestionOverlay] Native audio connected');
+   39 |             })
+   40 |         );
+   41 | 
+   42 |         cleanups.push(
+   43 |             window.electronAPI.onNativeAudioDisconnected(() => {
+   44 |                 setIsConnected(false);
+   45 |                 console.log('[SuggestionOverlay] Native audio disconnected');
+   46 |             })
+   47 |         );
+   48 | 
+   49 |         // Real-time transcripts
+   50 |         cleanups.push(
+   51 |             window.electronAPI.onNativeAudioTranscript((transcript) => {
+   52 |                 setCurrentTranscript(transcript);
+   53 |                 // Clear after a delay if it's a final transcript
+   54 |                 if (transcript.final) {
+   55 |                     setTimeout(() => setCurrentTranscript(null), 3000);
+   56 |                 }
+   57 |             })
+   58 |         );
+   59 | 
+   60 |         // Processing status
+   61 |         cleanups.push(
+   62 |             window.electronAPI.onSuggestionProcessingStart(() => {
+   63 |                 setIsProcessing(true);
+   64 |                 setError(null);
+   65 |             })
+   66 |         );
+   67 | 
+   68 |         // Generated suggestions
+   69 |         cleanups.push(
+   70 |             window.electronAPI.onSuggestionGenerated((data) => {
+   71 |                 setSuggestion(data);
+   72 |                 setIsProcessing(false);
+   73 |             })
+   74 |         );
+   75 | 
+   76 |         // Errors
+   77 |         cleanups.push(
+   78 |             window.electronAPI.onSuggestionError((err) => {
+   79 |                 setError(err.error);
+   80 |                 setIsProcessing(false);
+   81 |             })
+   82 |         );
+   83 | 
+   84 |         return () => {
+   85 |             cleanups.forEach(cleanup => cleanup());
+   86 |         };
+   87 |     }, []);
+   88 | 
+   89 |     // Don't render if not connected
+   90 |     if (!isConnected && !suggestion && !currentTranscript) {
+   91 |         return null;
+   92 |     }
+   93 | 
+   94 |     return (
+   95 |         <div className={`suggestion-overlay ${className || ''}`}>
+   96 |             {/* Connection indicator */}
+   97 |             <div className="flex items-center gap-2 mb-2">
+   98 |                 <div className={`w-2 h-2 rounded-full ${isConnected ? 'bg-green-500' : 'bg-red-500'}`} />
+   99 |                 <span className="text-xs text-gray-400">
+  100 |                     {isConnected ? 'Live' : 'Disconnected'}
+  101 |                 </span>
+  102 |             </div>
+  103 | 
+  104 |             {/* Current transcript (interviewer's speech) */}
+  105 |             {currentTranscript && (
+  106 |                 <div className="transcript-bubble mb-3 p-3 rounded-lg bg-gray-800/80 backdrop-blur-sm border border-gray-700">
+  107 |                     <div className="flex items-center gap-2 mb-1">
+  108 |                         <span className="text-xs font-medium text-blue-400">
+  109 |                             {currentTranscript.speaker === 'interviewer' ? '🎤 Interviewer' : '👤 You'}
+  110 |                         </span>
+  111 |                         {!currentTranscript.final && (
+  112 |                             <span className="text-xs text-gray-500 animate-pulse">listening...</span>
+  113 |                         )}
+  114 |                     </div>
+  115 |                     <p className="text-sm text-gray-200">{currentTranscript.text}</p>
+  116 |                 </div>
+  117 |             )}
+  118 | 
+  119 |             {/* Processing indicator */}
+  120 |             {isProcessing && (
+  121 |                 <div className="processing-indicator flex items-center gap-2 p-3 rounded-lg bg-purple-900/30 border border-purple-700">
+  122 |                     <div className="w-4 h-4 border-2 border-purple-400 border-t-transparent rounded-full animate-spin" />
+  123 |                     <span className="text-sm text-purple-300">Generating suggestion...</span>
+  124 |                 </div>
+  125 |             )}
+  126 | 
+  127 |             {/* AI Suggestion */}
+  128 |             {suggestion && !isProcessing && (
+  129 |                 <div className="suggestion-card p-4 rounded-lg bg-gradient-to-br from-indigo-900/80 to-purple-900/80 backdrop-blur-sm border border-indigo-500/50 shadow-lg shadow-indigo-500/20">
+  130 |                     <div className="flex items-center justify-between mb-2">
+  131 |                         <span className="text-xs font-medium text-indigo-300">💡 Suggested Response</span>
+  132 |                         <span className="text-xs text-gray-400">
+  133 |                             {Math.round(suggestion.confidence * 100)}% confidence
+  134 |                         </span>
+  135 |                     </div>
+  136 |                     <p className="text-sm text-gray-100 leading-relaxed">{suggestion.suggestion}</p>
+  137 |                     <div className="mt-2 pt-2 border-t border-indigo-700/50">
+  138 |                         <p className="text-xs text-gray-400 italic">
+  139 |                             Re: "{suggestion.question.substring(0, 50)}..."
+  140 |                         </p>
+  141 |                     </div>
+  142 |                 </div>
+  143 |             )}
+  144 | 
+  145 |             {/* Error state */}
+  146 |             {error && (
+  147 |                 <div className="error-card p-3 rounded-lg bg-red-900/30 border border-red-700">
+  148 |                     <span className="text-sm text-red-300">⚠️ {error}</span>
+  149 |                 </div>
+  150 |             )}
+  151 | 
+  152 |             {/* Instructions */}
+  153 |             <div className="mt-3 text-xs text-gray-500 text-center">
+  154 |                 <p>Say "rephrase that" or "make it shorter" for follow-ups</p>
+  155 |             </div>
+  156 |         </div>
+  157 |     );
+  158 | };
+  159 | 
+  160 | export default SuggestionOverlay;
+
+===== FILE: src/components/SupportToaster.tsx | total lines: 220 =====
+    1 | 
+    2 | import React, { useState, useEffect } from 'react';
+    3 | import { motion, AnimatePresence } from 'framer-motion';
+    4 | import { Heart, X, ExternalLink } from 'lucide-react';
+    5 | import { cn } from '../lib/utils';
+    6 | 
+    7 | interface SupportToasterProps {
+    8 |     className?: string;
+    9 | }
+   10 | 
+   11 | export const SupportToaster: React.FC<SupportToasterProps> = ({ className }) => {
+   12 |     const [isVisible, setIsVisible] = useState(false);
+   13 |     const [hasDonated, setHasDonated] = useState(false);
+   14 |     const [isButtonHovered, setIsButtonHovered] = useState(false);
+   15 | 
+   16 |     useEffect(() => {
+   17 |         let mounted = true;
+   18 | 
+   19 |         const checkStatus = async () => {
+   20 |             // Wait 10s before checking
+   21 |             await new Promise(resolve => setTimeout(resolve, 10000));
+   22 | 
+   23 |             try {
+   24 |                 if (!window.electronAPI?.getDonationStatus) return;
+   25 | 
+   26 |                 const status = await window.electronAPI.getDonationStatus();
+   27 |                 if (mounted) {
+   28 |                     setHasDonated(status.hasDonated);
+   29 |                     if (status.shouldShow) {
+   30 |                         setIsVisible(true);
+   31 |                         window.electronAPI.markDonationToastShown();
+   32 |                     }
+   33 |                 }
+   34 |             } catch (e) {
+   35 |                 console.error("Failed to check donation status:", e);
+   36 |             }
+   37 |         };
+   38 | 
+   39 |         checkStatus();
+   40 | 
+   41 |         return () => { mounted = false; };
+   42 |     }, []);
+   43 | 
+   44 |     useEffect(() => {
+   45 |         const handleKeyDown = (e: KeyboardEvent) => {
+   46 |             if (!import.meta.env.DEV) return;
+   47 |             if ((e.metaKey || e.ctrlKey) && e.key === 's') {
+   48 |                 e.preventDefault();
+   49 |                 console.log("Debug: Toggling Donation Toaster");
+   50 |                 setIsVisible(prev => !prev);
+   51 |             }
+   52 |         };
+   53 | 
+   54 |         window.addEventListener('keydown', handleKeyDown);
+   55 |         return () => window.removeEventListener('keydown', handleKeyDown);
+   56 |     }, []);
+   57 | 
+   58 |     const clickTimeRef = React.useRef<number | null>(null);
+   59 | 
+   60 |     useEffect(() => {
+   61 |         const handleFocus = async () => {
+   62 |             if (clickTimeRef.current) {
+   63 |                 const elapsed = Date.now() - clickTimeRef.current;
+   64 |                 if (elapsed > 20000) { // 20 seconds
+   65 |                     console.log("User returned from support link after >20s. Presuming donation.");
+   66 |                     await window.electronAPI?.setDonationComplete();
+   67 |                     setHasDonated(true);
+   68 |                     setIsVisible(false);
+   69 |                 }
+   70 |                 clickTimeRef.current = null;
+   71 |             }
+   72 |         };
+   73 |         window.addEventListener('focus', handleFocus);
+   74 |         return () => window.removeEventListener('focus', handleFocus);
+   75 |     }, []);
+   76 | 
+   77 |     const handleDismiss = () => {
+   78 |         setIsVisible(false);
+   79 |     };
+   80 | 
+   81 |     const handleSupport = () => {
+   82 |         clickTimeRef.current = Date.now();
+   83 |         if (window.electronAPI?.openExternal) {
+   84 |             window.electronAPI.openExternal('https://buymeacoffee.com/evinjohnn');
+   85 |         } else {
+   86 |             window.open('https://buymeacoffee.com/evinjohnn', '_blank');
+   87 |         }
+   88 |     };
+   89 | 
+   90 |     if (!isVisible) return null;
+   91 | 
+   92 |     return (
+   93 |         <AnimatePresence>
+   94 |             {isVisible && (
+   95 |                 <div className="fixed inset-0 z-[9999] flex items-center justify-center bg-black/60 backdrop-blur-[2px]">
+   96 |                     <motion.div
+   97 |                         initial={{ opacity: 0, scale: 0.98, y: 4 }}
+   98 |                         animate={{ opacity: 1, scale: 1, y: 0 }}
+   99 |                         exit={{ opacity: 0, scale: 0.98, y: 4 }}
+  100 |                         transition={{ duration: 0.2, ease: [0.2, 0, 0, 1] }}
+  101 |                         className={cn(
+  102 |                             "relative w-[510px] h-[380px] overflow-hidden",
+  103 |                             "rounded-[28px]",
+  104 |                             "bg-gradient-to-b from-[#16171A] to-[#111214]",
+  105 |                             "border border-white/[0.08]",
+  106 |                             "shadow-[0_32px_64px_-16px_rgba(0,0,0,0.6),0_8px_24px_-8px_rgba(0,0,0,0.4),inset_0_1px_0_rgba(255,255,255,0.08)]",
+  107 |                             "flex flex-col items-center",
+  108 |                             className
+  109 |                         )}
+  110 |                     >
+  111 |                         {/* 1. Header Section (Top Stack) */}
+  112 |                         <div className="pt-[42px] flex flex-col items-center w-full px-[40px]">
+  113 |                             {/* Icon - Liquid Fill Effect */}
+  114 |                             <div className="relative mb-[28px] w-[32px] h-[32px]">
+  115 |                                 <style>
+  116 |                                     {`
+  117 |                                         @keyframes waveMove {
+  118 |                                             from { background-position-x: 0; }
+  119 |                                             to { background-position-x: -32px; } /* Must match background size width */
+  120 |                                         }
+  121 |                                     `}
+  122 |                                 </style>
+  123 | 
+  124 |                                 <div className="absolute inset-0 bg-[#FF6A5C] blur-[32px] opacity-15 rounded-full" />
+  125 | 
+  126 |                                 {/* 1. The Liquid Container (Masked to Heart Shape) */}
+  127 |                                 <div
+  128 |                                     className="absolute inset-0 z-10"
+  129 |                                     style={{
+  130 |                                         // Standard Lucide Heart Path Mask
+  131 |                                         maskImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='black'%3E%3Cpath d='M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z'/%3E%3C/svg%3E")`,
+  132 |                                         WebkitMaskImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='black'%3E%3Cpath d='M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z'/%3E%3C/svg%3E")`,
+  133 |                                         maskSize: 'contain',
+  134 |                                         WebkitMaskSize: 'contain',
+  135 |                                         maskRepeat: 'no-repeat',
+  136 |                                         WebkitMaskRepeat: 'no-repeat',
+  137 |                                         maskPosition: 'center',
+  138 |                                         WebkitMaskPosition: 'center',
+  139 |                                     }}
+  140 |                                 >
+  141 |                                     {/* The Water */}
+  142 |                                     <motion.div
+  143 |                                         initial={{ height: "0%" }}
+  144 |                                         animate={{ height: isButtonHovered ? "100%" : "0%" }}
+  145 |                                         transition={{ duration: 1.5, ease: "easeInOut" }}
+  146 |                                         className="absolute bottom-0 left-0 right-0 w-full bg-[#FF6A5C]"
+  147 |                                         style={{
+  148 |                                             backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' height='20' viewBox='0 0 100 20' preserveAspectRatio='none'%3E%3Cpath d='M0 20 V10 Q25 0 50 10 T100 10 V20 H0 Z' fill='%23FF6A5C' /%3E%3C/svg%3E")`,
+  149 |                                             backgroundSize: '32px 100%', // Match width of icon approx
+  150 |                                             backgroundRepeat: 'repeat-x',
+  151 |                                         }}
+  152 |                                     >
+  153 |                                         {/* Inner Wave Top - Sits at the top of the filling column */}
+  154 |                                         <div
+  155 |                                             className="absolute -top-[5px] left-0 right-0 h-[10px] w-full"
+  156 |                                             style={{
+  157 |                                                 backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='100' height='20' viewBox='0 0 100 20' preserveAspectRatio='none'%3E%3Cpath d='M0 20 V10 Q25 0 50 10 T100 10 V20 H0 Z' fill='%23FF6A5C' /%3E%3C/svg%3E")`,
+  158 |                                                 backgroundSize: '32px 100%',
+  159 |                                                 animation: 'waveMove 1s linear infinite',
+  160 |                                             }}
+  161 |                                         />
+  162 |                                     </motion.div>
+  163 |                                 </div>
+  164 | 
+  165 |                                 {/* 2. Outline Overlay (Sit on top) */}
+  166 |                                 <Heart
+  167 |                                     size={32}
+  168 |                                     className="text-[#FF6A5C] drop-shadow-[0_0_12px_rgba(255,106,92,0.4)] relative z-20 pointer-events-none"
+  169 |                                     strokeWidth={1.5}
+  170 |                                 />
+  171 |                             </div>
+  172 | 
+  173 |                             {/* Typography Stack */}
+  174 |                             <div className="flex flex-col items-center text-center">
+  175 |                                 {/* Headline */}
+  176 |                                 <h3 className="text-[26px] font-[600] leading-[1.2] text-[#F3F3F3] tracking-[-0.01em] mb-[12px] antialiased">
+  177 |                                     Built by one.<br />
+  178 |                                     Used by thousands.
+  179 |                                 </h3>
+  180 |                                 {/* Body */}
+  181 |                                 <p className="text-[14px] leading-[1.6] text-white/60 max-w-[480px] font-medium antialiased">
+  182 |                                     Natively is built and maintained by one developer.<br />
+  183 |                                     If it’s part of your daily workflow, your support keeps<br />
+  184 |                                     it moving forward.
+  185 |                                 </p>
+  186 |                             </div>
+  187 |                         </div>
+  188 | 
+  189 |                         {/* 2. Actions Footer (Bottom Stack) */}
+  190 |                         {/* Changed pb-[42px] to pb-[32px] to move button down closer to edge */}
+  191 |                         <div className="mt-auto w-full flex flex-col items-center pb-[32px]">
+  192 | 
+  193 |                             {/* Primary Button */}
+  194 |                             <button
+  195 |                                 onClick={handleSupport}
+  196 |                                 onMouseEnter={() => setIsButtonHovered(true)}
+  197 |                                 onMouseLeave={() => setIsButtonHovered(false)}
+  198 |                                 className="group relative w-[320px] h-[48px] rounded-[16px] overflow-hidden transition-all duration-300 hover:scale-[1.01] active:scale-[0.99] shadow-[0_4px_16px_rgba(255,106,92,0.1)] hover:shadow-[0_8px_24px_rgba(255,106,92,0.2)] mb-[16px] border border-white/5"
+  199 |                             >
+  200 |                                 <div className="absolute inset-0 bg-gradient-to-b from-[#FF6A5C] to-[#E55B4D] opacity-100 transition-all" />
+  201 |                                 <div className="absolute inset-0 bg-white/10 opacity-0 group-hover:opacity-100 transition-opacity duration-300" />
+  202 |                                 <span className="relative z-10 text-[15px] font-[600] text-white/95 group-hover:text-white flex items-center justify-center gap-2 tracking-wide">
+  203 |                                     Support the Builder
+  204 |                                 </span>
+  205 |                             </button>
+  206 | 
+  207 |                             {/* Secondary Button */}
+  208 |                             <button
+  209 |                                 onClick={handleDismiss}
+  210 |                                 className="text-[14px] text-white/30 font-medium hover:text-white/60 transition-colors duration-200"
+  211 |                             >
+  212 |                                 Not now
+  213 |                             </button>
+  214 |                         </div>
+  215 |                     </motion.div>
+  216 |                 </div>
+  217 |             )}
+  218 |         </AnimatePresence>
+  219 |     );
+  220 | };
+
+===== FILE: src/components/TopSearchPill.tsx | total lines: 438 =====
+    1 | import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+    2 | import { createPortal } from 'react-dom';
+    3 | import { Search, Sparkles, FileText } from 'lucide-react';
+    4 | import { motion, AnimatePresence } from 'framer-motion';
+    5 | import { useResolvedTheme } from '../hooks/useResolvedTheme';
+    6 | 
+    7 | // ============================================
+    8 | // Types
+    9 | // ============================================
+   10 | 
+   11 | type PillState = 'idle' | 'focused' | 'typing' | 'results';
+   12 | 
+   13 | interface Meeting {
+   14 |     id: string;
+   15 |     title: string;
+   16 |     date: string;
+   17 |     summary?: string;
+   18 | }
+   19 | 
+   20 | interface SearchResult {
+   21 |     id: string;
+   22 |     type: 'meeting';
+   23 |     title: string;
+   24 |     subtitle?: string;
+   25 |     meetingId: string;
+   26 | }
+   27 | 
+   28 | interface TopSearchPillProps {
+   29 |     meetings: Meeting[];
+   30 |     onAIQuery: (query: string) => void;
+   31 |     onLiteralSearch: (query: string) => void;
+   32 |     onOpenMeeting: (meetingId: string) => void;
+   33 |     onExpansionChange?: (isExpanded: boolean) => void;
+   34 | }
+   35 | 
+   36 | // ============================================
+   37 | // Fuzzy Search Helper
+   38 | // ============================================
+   39 | 
+   40 | function fuzzyMatch(text: string, query: string): boolean {
+   41 |     const normalizedText = text.toLowerCase();
+   42 |     const normalizedQuery = query.toLowerCase();
+   43 | 
+   44 |     // Simple contains match for now
+   45 |     if (normalizedText.includes(normalizedQuery)) return true;
+   46 | 
+   47 |     // Fuzzy character match
+   48 |     // Fuzzy match removed for stricter accuracy
+   49 |     // Only return true if exact substring match (already checked above)
+   50 |     return false;
+   51 | }
+   52 | 
+   53 | function searchMeetings(meetings: Meeting[], query: string): SearchResult[] {
+   54 |     if (!query.trim()) return [];
+   55 | 
+   56 |     const results: SearchResult[] = [];
+   57 |     const seen = new Set<string>();
+   58 | 
+   59 |     for (const meeting of meetings) {
+   60 |         if (seen.has(meeting.id)) continue;
+   61 | 
+   62 |         // Match against title and summary
+   63 |         const titleMatch = fuzzyMatch(meeting.title, query);
+   64 |         const summaryMatch = meeting.summary && fuzzyMatch(meeting.summary, query);
+   65 | 
+   66 |         if (titleMatch || summaryMatch) {
+   67 |             seen.add(meeting.id);
+   68 |             results.push({
+   69 |                 id: meeting.id,
+   70 |                 type: 'meeting',
+   71 |                 title: meeting.title,
+   72 |                 subtitle: new Date(meeting.date).toLocaleDateString('en-US', {
+   73 |                     month: 'short',
+   74 |                     day: 'numeric'
+   75 |                 }),
+   76 |                 meetingId: meeting.id
+   77 |             });
+   78 |         }
+   79 | 
+   80 |         if (results.length >= 5) break;
+   81 |     }
+   82 | 
+   83 |     return results;
+   84 | }
+   85 | 
+   86 | // ============================================
+   87 | // Main Component
+   88 | // ============================================
+   89 | 
+   90 | const TopSearchPill: React.FC<TopSearchPillProps> = ({
+   91 |     meetings,
+   92 |     onAIQuery,
+   93 |     onLiteralSearch,
+   94 |     onOpenMeeting,
+   95 |     onExpansionChange
+   96 | }) => {
+   97 |     const isLight = useResolvedTheme() === 'light';
+   98 |     const [state, setState] = useState<PillState>('idle');
+   99 |     const [query, setQuery] = useState('');
+  100 |     const [selectedIndex, setSelectedIndex] = useState(-1);
+  101 | 
+  102 |     const inputRef = useRef<HTMLInputElement>(null);
+  103 |     const containerRef = useRef<HTMLDivElement>(null);
+  104 | 
+  105 |     // Notify parent of expansion changes
+  106 |     useEffect(() => {
+  107 |         onExpansionChange?.(state !== 'idle');
+  108 |     }, [state, onExpansionChange]);
+  109 | 
+  110 |     // Compute results
+  111 |     const sessionResults = useMemo(() => {
+  112 |         if (state !== 'results' || !query.trim()) return [];
+  113 |         return searchMeetings(meetings, query);
+  114 |     }, [meetings, query, state]);
+  115 | 
+  116 |     // Total selectable items: 2 (Explore section) + sessions
+  117 |     const totalItems = 2 + sessionResults.length;
+  118 | 
+  119 |     // State transitions
+  120 |     const open = useCallback(() => {
+  121 |         setState('focused');
+  122 |         setTimeout(() => inputRef.current?.focus(), 50);
+  123 |     }, []);
+  124 | 
+  125 |     const close = useCallback(() => {
+  126 |         setState('idle');
+  127 |         // Delay clearing query to allow exit animation to complete
+  128 |         setTimeout(() => {
+  129 |             setQuery('');
+  130 |             setSelectedIndex(-1);
+  131 |         }, 150);
+  132 |         inputRef.current?.blur();
+  133 |     }, []);
+  134 | 
+  135 |     const handleInputChange = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
+  136 |         const value = e.target.value;
+  137 |         setQuery(value);
+  138 |         setSelectedIndex(-1);
+  139 | 
+  140 |         if (value.trim()) {
+  141 |             setState('results');
+  142 |         } else {
+  143 |             setState('focused');
+  144 |         }
+  145 |     }, []);
+  146 | 
+  147 |     const handleSelect = useCallback((index: number) => {
+  148 |         if (index === 0) {
+  149 |             // AI Query
+  150 |             onAIQuery(query);
+  151 |             close();
+  152 |         } else if (index === 1) {
+  153 |             // Literal search
+  154 |             onLiteralSearch(query);
+  155 |             close();
+  156 |         } else {
+  157 |             // Session result
+  158 |             const sessionIndex = index - 2;
+  159 |             const result = sessionResults[sessionIndex];
+  160 |             if (result) {
+  161 |                 onOpenMeeting(result.meetingId);
+  162 |                 close();
+  163 |             }
+  164 |         }
+  165 |     }, [query, sessionResults, onAIQuery, onLiteralSearch, onOpenMeeting, close]);
+  166 | 
+  167 |     // Keyboard handling
+  168 |     useEffect(() => {
+  169 |         const handleKeyDown = (e: KeyboardEvent) => {
+  170 |             // ⌘K to open
+  171 |             if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
+  172 |                 e.preventDefault();
+  173 |                 if (state === 'idle') {
+  174 |                     open();
+  175 |                 } else {
+  176 |                     close();
+  177 |                 }
+  178 |                 return;
+  179 |             }
+  180 | 
+  181 |             if (state === 'idle') return;
+  182 | 
+  183 |             // ESC to close
+  184 |             if (e.key === 'Escape') {
+  185 |                 e.preventDefault();
+  186 |                 close();
+  187 |                 return;
+  188 |             }
+  189 | 
+  190 |             // Arrow navigation
+  191 |             if (state === 'results') {
+  192 |                 if (e.key === 'ArrowDown') {
+  193 |                     e.preventDefault();
+  194 |                     setSelectedIndex(prev => Math.min(prev + 1, totalItems - 1));
+  195 |                 } else if (e.key === 'ArrowUp') {
+  196 |                     e.preventDefault();
+  197 |                     setSelectedIndex(prev => Math.max(prev - 1, -1));
+  198 |                 } else if (e.key === 'Enter') {
+  199 |                     e.preventDefault();
+  200 |                     handleSelect(selectedIndex);
+  201 |                 }
+  202 |             }
+  203 |         };
+  204 | 
+  205 |         window.addEventListener('keydown', handleKeyDown);
+  206 |         return () => window.removeEventListener('keydown', handleKeyDown);
+  207 |     }, [state, open, close, selectedIndex, totalItems, handleSelect]);
+  208 | 
+  209 |     // Click outside to close
+  210 |     useEffect(() => {
+  211 |         if (state === 'idle') return;
+  212 | 
+  213 |         const handleClickOutside = (e: MouseEvent) => {
+  214 |             if (containerRef.current && !containerRef.current.contains(e.target as Node)) {
+  215 |                 close();
+  216 |             }
+  217 |         };
+  218 | 
+  219 |         // Delay to prevent immediate close on open click
+  220 |         const timer = setTimeout(() => {
+  221 |             document.addEventListener('mousedown', handleClickOutside);
+  222 |         }, 100);
+  223 | 
+  224 |         return () => {
+  225 |             clearTimeout(timer);
+  226 |             document.removeEventListener('mousedown', handleClickOutside);
+  227 |         };
+  228 |     }, [state, close]);
+  229 | 
+  230 |     const isExpanded = state !== 'idle';
+  231 |     const showResults = state === 'results' && query.trim();
+  232 | 
+  233 |     return (
+  234 |         <>
+  235 |             {/* Backdrop blur overlay */}
+  236 |             {createPortal(
+  237 |                 <AnimatePresence>
+  238 |                     {isExpanded && (
+  239 |                         <motion.div
+  240 |                             initial={{ opacity: 0 }}
+  241 |                             animate={{ opacity: 1 }}
+  242 |                             exit={{ opacity: 0 }}
+  243 |                             transition={{ duration: 0.15 }}
+  244 |                             className="fixed inset-0 bg-black/30 backdrop-blur-[8px] z-[90]"
+  245 |                             onClick={close}
+  246 |                         />
+  247 |                     )}
+  248 |                 </AnimatePresence>,
+  249 |                 document.body
+  250 |             )}
+  251 | 
+  252 |             {/* Search Pill Container */}
+  253 |             <div
+  254 |                 ref={containerRef}
+  255 |                 className="absolute left-1/2 -translate-x-1/2 top-[7px] no-drag z-40"
+  256 |             >
+  257 |                 <div className="relative">
+  258 |                     <motion.div
+  259 |                         initial={false}
+  260 |                         animate={{
+  261 |                             width: isExpanded ? 480 : 340,
+  262 |                         }}
+  263 |                         transition={{
+  264 |                             type: "spring",
+  265 |                             stiffness: 150,
+  266 |                             damping: 25
+  267 |                         }}
+  268 |                         className="relative transform-gpu"
+  269 |                     >
+  270 |                         {/* Main Pill */}
+  271 |                         <div className="relative">
+  272 |                             <div
+  273 |                                 className={`
+  274 |                                     relative overflow-hidden
+  275 |                                     ${isLight ? 'bg-[#F2F2F7]/90' : 'bg-[#161618]/90'}
+  276 |                                     backdrop-blur-xl backdrop-saturate-150
+  277 |                                     rounded-2xl
+  278 |                                     shadow-sm
+  279 |                                 `}
+  280 |                             >
+  281 |                                 {/* Input Row */}
+  282 |                                 <div
+  283 |                                     className="relative flex items-center"
+  284 |                                     onClick={() => state === 'idle' && open()}
+  285 |                                 >
+  286 |                                     <div className="absolute left-3 flex items-center pointer-events-none">
+  287 |                                         <Search size={14} className="text-text-tertiary" />
+  288 |                                     </div>
+  289 |                                     <input
+  290 |                                         ref={inputRef}
+  291 |                                         type="text"
+  292 |                                         value={query}
+  293 |                                         onChange={handleInputChange}
+  294 |                                         onFocus={() => state === 'idle' && setState('focused')}
+  295 |                                         className={`
+  296 |                                         w-full bg-transparent
+  297 |                                         pl-9 pr-4 py-1
+  298 |                                         text-[13px] text-text-primary
+  299 |                                         placeholder-text-tertiary
+  300 |                                         focus:outline-none
+  301 |                                         ${state === 'idle' ? 'cursor-default' : 'cursor-text'}
+  302 |                                     `}
+  303 |                                         placeholder="Search or ask anything..."
+  304 |                                     />
+  305 |                                 </div>
+  306 | 
+  307 |                                 {/* Results Panel */}
+  308 |                                 <AnimatePresence>
+  309 |                                     {showResults && (
+  310 |                                         <motion.div
+  311 |                                             initial={{ height: 0, opacity: 0 }}
+  312 |                                             animate={{ height: 'auto', opacity: 1 }}
+  313 |                                             exit={{ height: 0, opacity: 0 }}
+  314 |                                             transition={{
+  315 |                                                 type: "spring",
+  316 |                                                 stiffness: 150,
+  317 |                                                 damping: 25,
+  318 |                                                 opacity: { duration: 0.3 }
+  319 |                                             }}
+  320 |                                             className="overflow-hidden"
+  321 |                                         >
+  322 |                                             <div className="w-[480px]">
+  323 |                                                 <div className="border-t border-border-muted py-2">
+  324 |                                                     {/* Explore Section */}
+  325 |                                                     <div className="px-3 py-1">
+  326 |                                                         <div className="text-[10px] font-semibold text-text-tertiary uppercase tracking-wider mb-1">
+  327 |                                                             Explore
+  328 |                                                         </div>
+  329 | 
+  330 |                                                         {/* AI Query Option */}
+  331 |                                                         <motion.button
+  332 |                                                             initial={{ opacity: 0, scale: 0.95 }}
+  333 |                                                             animate={{ opacity: 1, scale: 1 }}
+  334 |                                                             transition={{ duration: 0.2 }}
+  335 |                                                             className={`
+  336 |                                                             w-full flex items-center gap-3 px-2 py-1.5 rounded-lg text-left
+  337 |                                                             transition-colors duration-100
+  338 |                                                             ${selectedIndex === 0
+  339 |                                                                     ? 'bg-bg-item-active'
+  340 |                                                                     : 'hover:bg-bg-item-hover'
+  341 |                                                                 }
+  342 |                                                         `}
+  343 |                                                             onClick={() => handleSelect(0)}
+  344 |                                                             onMouseEnter={() => setSelectedIndex(0)}
+  345 |                                                         >
+  346 |                                                             <div className="w-6 h-6 rounded-md bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center shrink-0">
+  347 |                                                                 <Sparkles size={12} className="text-white" />
+  348 |                                                             </div>
+  349 |                                                             <span className="text-[13px] text-text-primary truncate">
+  350 |                                                                 {query}
+  351 |                                                             </span>
+  352 |                                                         </motion.button>
+  353 | 
+  354 |                                                         {/* Literal Search Option */}
+  355 |                                                         <motion.button
+  356 |                                                             initial={{ opacity: 0, scale: 0.95 }}
+  357 |                                                             animate={{ opacity: 1, scale: 1 }}
+  358 |                                                             transition={{ duration: 0.2 }}
+  359 |                                                             className={`
+  360 |                                                             w-full flex items-center gap-3 px-2 py-1.5 rounded-lg text-left
+  361 |                                                             transition-colors duration-100
+  362 |                                                             ${selectedIndex === 1
+  363 |                                                                     ? 'bg-bg-item-active'
+  364 |                                                                     : 'hover:bg-bg-item-hover'
+  365 |                                                                 }
+  366 |                                                         `}
+  367 |                                                             onClick={() => handleSelect(1)}
+  368 |                                                             onMouseEnter={() => setSelectedIndex(1)}
+  369 |                                                         >
+  370 |                                                             <div className="w-6 h-6 rounded-md bg-bg-item-surface flex items-center justify-center shrink-0">
+  371 |                                                                 <Search size={12} className="text-text-secondary" />
+  372 |                                                             </div>
+  373 |                                                             <span className="text-[13px] text-text-secondary">
+  374 |                                                                 Search for <span className="text-text-primary">"{query}"</span>
+  375 |                                                             </span>
+  376 |                                                         </motion.button>
+  377 |                                                     </div>
+  378 | 
+  379 |                                                     {/* Sessions Section */}
+  380 |                                                     {sessionResults.length > 0 && (
+  381 |                                                         <div className="px-3 py-1 mt-1">
+  382 |                                                             <div className="text-[10px] font-semibold text-text-tertiary uppercase tracking-wider mb-1">
+  383 |                                                                 Sessions
+  384 |                                                             </div>
+  385 | 
+  386 |                                                             <AnimatePresence initial={false} mode="popLayout">
+  387 |                                                                 {sessionResults.map((result, index) => (
+  388 |                                                                     <motion.button
+  389 |                                                                         layout="position"
+  390 |                                                                         key={result.id}
+  391 |                                                                         initial={{ opacity: 0, height: 0 }}
+  392 |                                                                         animate={{ opacity: 1, height: 'auto' }}
+  393 |                                                                         exit={{ opacity: 0, height: 0 }}
+  394 |                                                                         transition={{ duration: 0.2 }}
+  395 |                                                                         className={`
+  396 |                                                                         w-full flex items-center gap-3 px-2 py-1.5 rounded-lg text-left
+  397 |                                                                         transition-colors duration-100
+  398 |                                                                         ${selectedIndex === index + 2
+  399 |                                                                                 ? 'bg-bg-item-active'
+  400 |                                                                                 : 'hover:bg-bg-item-hover'
+  401 |                                                                             }
+  402 |                                                                     `}
+  403 |                                                                         onClick={() => handleSelect(index + 2)}
+  404 |                                                                         onMouseEnter={() => setSelectedIndex(index + 2)}
+  405 |                                                                     >
+  406 |                                                                         <div className="w-6 h-6 rounded-md bg-bg-item-surface flex items-center justify-center shrink-0">
+  407 |                                                                             <FileText size={12} className="text-text-secondary" />
+  408 |                                                                         </div>
+  409 |                                                                         <div className="flex-1 min-w-0">
+  410 |                                                                             <div className="text-[13px] text-text-primary truncate">
+  411 |                                                                                 {result.title}
+  412 |                                                                             </div>
+  413 |                                                                             {result.subtitle && (
+  414 |                                                                                 <div className="text-[11px] text-text-tertiary">
+  415 |                                                                                     {result.subtitle}
+  416 |                                                                                 </div>
+  417 |                                                                             )}
+  418 |                                                                         </div>
+  419 |                                                                     </motion.button>
+  420 |                                                                 ))}
+  421 |                                                             </AnimatePresence>
+  422 |                                                         </div>
+  423 |                                                     )}
+  424 |                                                 </div>
+  425 |                                             </div>
+  426 |                                         </motion.div>
+  427 |                                     )}
+  428 |                                 </AnimatePresence>
+  429 |                             </div>
+  430 |                         </div>
+  431 |                     </motion.div>
+  432 |                 </div >
+  433 |             </div >
+  434 |         </>
+  435 |     );
+  436 | };
+  437 | 
+  438 | export default TopSearchPill;
+
+===== FILE: src/components/UpdateBanner.tsx | total lines: 129 =====
+    1 | import React, { useEffect, useState } from 'react';
+    2 | import UpdateModal from './UpdateModal';
+    3 | 
+    4 | const UpdateBanner: React.FC = () => {
+    5 |     const [updateInfo, setUpdateInfo] = useState<any>(null);
+    6 |     const [parsedNotes, setParsedNotes] = useState<any>(null);
+    7 |     const [isVisible, setIsVisible] = useState(false);
+    8 |     const [downloadProgress, setDownloadProgress] = useState(0);
+    9 |     const [status, setStatus] = useState<'idle' | 'downloading' | 'ready' | 'error' | 'instructions'>('idle');
+   10 |     const [errorMessage, setErrorMessage] = useState<string | null>(null);
+   11 |     const [instructionsArch, setInstructionsArch] = useState<'arm64' | 'x64' | null>(null);
+   12 | 
+   13 |     useEffect(() => {
+   14 |         // Listen for update available
+   15 |         const unsubAvailable = window.electronAPI.onUpdateAvailable((info: any) => {
+   16 |             console.log('[UpdateBanner] Update available:', info);
+   17 |             setUpdateInfo(info);
+   18 |             setErrorMessage(null);
+   19 |             setStatus('idle'); // Reset from any prior error/state before showing update info
+   20 |             // If parsed notes are included in the info object (from our backend change)
+   21 |             if (info.parsedNotes) {
+   22 |                 setParsedNotes(info.parsedNotes);
+   23 |             }
+   24 |             setIsVisible(true);
+   25 |         });
+   26 | 
+   27 |         // Listen for download progress
+   28 |         const unsubProgress = window.electronAPI.onDownloadProgress((progressObj) => {
+   29 |             // Ensure modal is visible if download starts
+   30 |             setIsVisible(true);
+   31 |             setStatus('downloading');
+   32 |             setDownloadProgress(progressObj.percent);
+   33 |         });
+   34 | 
+   35 |         // Listen for update-downloaded event
+   36 |         const unsubDownloaded = window.electronAPI.onUpdateDownloaded((info) => {
+   37 |             console.log('[UpdateBanner] Update downloaded:', info);
+   38 |             setUpdateInfo(info); // Update info again just in case
+   39 |             if (info.parsedNotes) setParsedNotes(info.parsedNotes);
+   40 | 
+   41 |             setStatus('ready');
+   42 |             setIsVisible(true);
+   43 |         });
+   44 | 
+   45 |         // Listen for update errors
+   46 |         const unsubError = window.electronAPI.onUpdateError((err: string) => {
+   47 |             console.error('[UpdateBanner] Update error:', err);
+   48 |             setStatus('error');
+   49 |             setErrorMessage(err);
+   50 |         });
+   51 | 
+   52 |         return () => {
+   53 |             unsubAvailable();
+   54 |             unsubProgress();
+   55 |             unsubDownloaded();
+   56 |             unsubError();
+   57 |         };
+   58 |     }, []);
+   59 | 
+   60 |     // Demo/Test mode: Press Cmd+I to trigger backend test-fetch or Cmd+J for UI mock
+   61 |     useEffect(() => {
+   62 |         const handleKeyDown = (e: KeyboardEvent) => {
+   63 |             if (!import.meta.env.DEV) return;
+   64 |             
+   65 |             if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'i') {
+   66 |                 e.preventDefault();
+   67 |                 console.log("[UpdateBanner] Cmd+I pressed: Triggering Test Release Fetch...");
+   68 |                 window.electronAPI.testReleaseFetch().catch(console.error);
+   69 |             }
+   70 |             
+   71 |             if (e.metaKey && !e.shiftKey && e.key.toLowerCase() === 'j') {
+   72 |                 e.preventDefault();
+   73 |                 console.log("[UpdateBanner] Cmd+J pressed: Triggering Instruction UI mock...");
+   74 |                 setUpdateInfo({ version: '2.0.8' });
+   75 |                 setParsedNotes({ summary: 'Test Update', fullBody: 'Testing', sections: [{ title: 'Notes', items: ['UI Test'] }] });
+   76 |                 setStatus('idle');
+   77 |                 setIsVisible(true);
+   78 |             }
+   79 |         };
+   80 |         window.addEventListener('keydown', handleKeyDown);
+   81 |         return () => window.removeEventListener('keydown', handleKeyDown);
+   82 |     }, []);
+   83 | 
+   84 |     const handleInstall = async () => {
+   85 |         if (window.electronAPI.platform === 'darwin') {
+   86 |             try {
+   87 |                 const arch = await window.electronAPI.getArch();
+   88 |                 const isArm = arch === 'arm64';
+   89 |                 const dmgSuffix = isArm ? 'arm64' : 'x64';
+   90 |                 setInstructionsArch(dmgSuffix);
+   91 |                 const version = updateInfo?.version ? updateInfo.version.replace('v', '') : '2.0.8';
+   92 |                 const url = `https://github.com/Natively-AI-assistant/natively-cluely-ai-assistant/releases/download/v${version}/Natively-${version}-${dmgSuffix}.dmg`;
+   93 |                 window.electronAPI.openExternal(url);
+   94 |                 setStatus('instructions');
+   95 |             } catch (err) {
+   96 |                 console.error("Failed to get arch", err);
+   97 |                 setStatus('downloading');
+   98 |                 window.electronAPI.downloadUpdate();
+   99 |             }
+  100 |         } else {
+  101 |             setStatus('downloading');
+  102 |             // Trigger download via IPC
+  103 |             window.electronAPI.downloadUpdate();
+  104 |         }
+  105 |     };
+  106 | 
+  107 |     const handleDismiss = () => {
+  108 |         setIsVisible(false);
+  109 |         setStatus('idle'); // Reset error/downloading state so next event starts clean
+  110 |     };
+  111 | 
+  112 |     if (!isVisible) return null;
+  113 | 
+  114 |     return (
+  115 |         <UpdateModal
+  116 |             isOpen={isVisible}
+  117 |             updateInfo={updateInfo}
+  118 |             parsedNotes={parsedNotes}
+  119 |             onDismiss={handleDismiss}
+  120 |             onInstall={handleInstall}
+  121 |             downloadProgress={downloadProgress}
+  122 |             status={status}
+  123 |             errorMessage={errorMessage}
+  124 |             instructionsArch={instructionsArch}
+  125 |         />
+  126 |     );
+  127 | };
+  128 | 
+  129 | export default UpdateBanner;
+
